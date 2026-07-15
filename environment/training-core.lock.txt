@@ -1,0 +1,26 @@
+# Known-good core packages for the 2-train-GPU side of the 4xH800 setup.
+# Install PyTorch from the CUDA 12.4 index before installing this file.
+accelerate==1.14.0
+codetiming==1.4.0
+datasets==5.0.0
+hydra-core==1.3.3
+numpy==2.1.3
+omegaconf==2.3.1
+openai==2.42.0
+opencv-python-headless==4.13.0.92
+pandas==2.3.3
+peft==0.19.1
+pyarrow==24.0.0
+pybind11==3.0.1
+pylatexenc==2.10
+qwen-vl-utils==0.0.14
+ray[default]==2.55.1
+scipy==1.15.3
+setuptools==80.9.0
+tensordict==0.6.2
+tokenizers==0.21.4
+torchdata==0.11.0
+transformers==4.51.3
+vllm==0.8.3
+wandb==0.27.2
+xformers==0.0.29.post2

@@ -1,0 +1,3801 @@
+from collections import defaultdict
+import math
+import re
+import io
+import uuid
+import torch
+import numpy as np
+from copy import deepcopy
+from verl import DataProto
+from verl.models.transformers.qwen2_vl import get_rope_index
+from verl.utils.model import compute_position_id_with_mask
+from verl.utils import hf_tokenizer, hf_processor
+from verl.utils.dataset.vision_utils import process_image
+from verl.utils.torch_functional import pad_2d_list_to_length
+from vlnce_server.client import BatchEnvClient
+from vlnce_server.env_config import VLNCEEnvConfig
+from vlnce_server.replay import validate_replay_model_context
+from vlnce_server.utils.parse_utils import extract_action_content, parse_action
+from dataclasses import asdict
+from types import SimpleNamespace
+from verl.workers.agent.recovery_sampling import (
+    compute_local_recovery_bonus,
+    compute_counterfactual_suffix_score,
+    compute_counterfactual_preference_signal,
+    compute_regret_reduction_bonus,
+    compute_sgca_priority,
+    compute_suffix_credit_weights,
+    evaluate_state_action_consistency,
+    evaluate_state_guided_hard_state,
+    evaluate_recoverable_drift,
+    format_state_action_target,
+    parse_predicted_navigation_state,
+    score_predicted_navigation_state,
+    select_recovery_candidates,
+    VALID_PROGRESS_BUCKETS,
+    VALID_ROUTE_OFFSETS,
+    VALID_TARGET_DIRECTIONS,
+    VALID_STOP_READINESS,
+)
+from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
+ 
+def _strip_system_block(text: str) -> str:
+    """
+    删除 text 中第一个 <|im_start|>system ... <|im_end|> 区块（含标签），
+    并返回删除后的字符串。
+    如果找不到匹配的开始或结束标签，则返回原文。
+    """
+    # 非贪婪匹配，匹配跨行
+    pattern = r"<\|im_start\|>system.*?<\|im_end\|>"
+    # 替换为空
+    result = re.sub(pattern, "", text, flags=re.S)
+    return result
+
+
+def _parse_free_actions(
+    text: str,
+    *,
+    action_sep: str,
+    max_actions: int,
+    action_space: str = "r2r",
+) -> tuple[list[str], bool]:
+    action_content = extract_action_content(str(text or ""))
+    actions = [
+        action.strip()
+        for action in action_content.split(action_sep)
+        if action.strip()
+    ][: int(max_actions)]
+    if not actions:
+        return [], False
+    valid = True
+    for action in actions:
+        try:
+            parse_action(action, action_space=action_space)
+        except ValueError:
+            valid = False
+            break
+    return actions, bool(valid)
+
+
+def _actions_exact_match(actions: list[str], expected_actions: list[str]) -> float:
+    if not actions or len(actions) != len(expected_actions):
+        return 0.0
+    lhs = [str(action).strip().lower() for action in actions]
+    rhs = [str(action).strip().lower() for action in expected_actions]
+    return float(lhs == rhs)
+
+
+def _concat_vllm_input(prompt_token_ids, response_token_ids, tokenizer=None):
+    # NOTE: temporarily fix qwen-base oov issue
+    if tokenizer is not None:
+        max_token_id = max(tokenizer.get_vocab().values())
+        tokenizer_size = len(tokenizer)
+        max_token_id = max(max_token_id, tokenizer_size)
+        valid_token_mask = torch.le(response_token_ids, max_token_id)
+        response_token_ids = torch.masked_select(response_token_ids, valid_token_mask)
+
+    if isinstance(prompt_token_ids, torch.Tensor):
+        output_tensor = torch.cat([
+            prompt_token_ids,
+            response_token_ids.to(prompt_token_ids.device),
+        ], dim=-1)
+        return output_tensor.cpu().numpy().flatten().tolist()
+    else:
+        output_array = np.concatenate([
+            prompt_token_ids,
+            response_token_ids.cpu().numpy(),
+        ], axis=-1)
+        return output_array.flatten().tolist()
+
+
+def _merge_multi_modal_inputs(mm_input, other):
+    if not mm_input and not other:
+        return {}
+    elif len(mm_input) == 0 and len(other) > 0:
+        return other
+    elif len(mm_input) > 0 and len(other) == 0:
+        return mm_input
+
+    output_dict = {}
+    for key in mm_input.keys():
+        if key not in other.keys():
+            output_dict[key] = mm_input[key]
+            continue
+
+        mm_value = mm_input[key]
+        other_value = other.pop(key)
+        if isinstance(mm_value, np.ndarray) and isinstance(other_value, np.ndarray):
+            merged_value = np.concatenate([mm_value, other_value], axis=0)
+        elif isinstance(mm_value, torch.Tensor) and isinstance(other_value, torch.Tensor):
+            merged_value = torch.cat([mm_value, other_value], dim=0)
+        else:
+            raise ValueError(f"Invalid {type(mm_value)=}, {type(other_value)=}")
+
+        output_dict[key] = merged_value
+    return dict(**output_dict, **other)
+
+
+def _preprocess_multi_modal_inputs(prompt_str, processor, **kwargs):
+    if processor is None or "multi_modal_data" not in kwargs:
+        return prompt_str, prompt_str, {}
+
+    vllm_input_prompt = prompt_str.replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')
+    input_mm_data = kwargs.get("multi_modal_data", {"image": []})
+    max_pixels = kwargs.get("max_pixels", 76800)
+    min_pixels = kwargs.get("min_pixels", 1024)
+    
+    image_info_list = []
+    for img in input_mm_data["image"]:
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        png_bytes = buf.getvalue()
+        buf.close()
+        img_info = {"bytes": png_bytes, "max_pixels": max_pixels, "min_pixels": min_pixels}
+        image_info_list.append(img_info)
+
+    input_mm_data["image"] = [process_image(img) for img in image_info_list]
+    model_inputs = processor(text=[vllm_input_prompt], images=input_mm_data["image"], return_tensors="pt")
+    input_ids = model_inputs.pop("input_ids")[0]
+    attention_mask = model_inputs.pop("attention_mask")[0]
+
+    if "second_per_grid_ts" in model_inputs:
+        model_inputs.pop("second_per_grid_ts")
+
+    mm_inputs = dict(model_inputs)
+    return vllm_input_prompt, input_ids, mm_inputs
+
+
+def _capture_recovery_snapshot(
+    *,
+    state_id,
+    distance_to_goal,
+    env_local_step,
+    env_local_turn,
+    navigation_state=None,
+    vllm_input,
+    running_state,
+    running_action_mask,
+    running_attn_mask,
+    reward_tensor,
+    mm_input,
+    tool_call_cnt,
+    episode_len,
+):
+    if not state_id:
+        raise ValueError("Recovery snapshot requires a valid environment state ID")
+    return {
+        "state_id": state_id,
+        "distance_to_goal": float(distance_to_goal),
+        "env_local_step": int(env_local_step),
+        "env_local_turn": int(env_local_turn),
+        "navigation_state": deepcopy(navigation_state or {}),
+        "vllm_input": deepcopy(vllm_input),
+        "running_state": running_state.clone(),
+        "running_action_mask": running_action_mask.clone(),
+        "running_attn_mask": running_attn_mask.clone(),
+        "reward_tensor": reward_tensor.clone(),
+        "mm_input": deepcopy(mm_input),
+        "tool_call_cnt": int(tool_call_cnt),
+        "episode_len": int(episode_len),
+    }
+
+
+def _select_sgca_pair_insertion_target(
+    *,
+    source_idx,
+    rollout_n,
+    task_success_list,
+    reward_tensor_list,
+    protected_indices,
+    reserved_indices,
+):
+    """Keep the original bad suffix and insert the recovery into a sibling slot.
+
+    This makes the same-hard-state counterfactual comparison visible to GRPO
+    when the group has a non-successful spare rollout. If no safe sibling exists,
+    callers should fall back to replacing the source rollout.
+    """
+
+    source_idx = int(source_idx)
+    rollout_n = int(rollout_n)
+    if rollout_n <= 1:
+        return source_idx
+    group_start = (source_idx // rollout_n) * rollout_n
+    group_end = min(len(task_success_list), group_start + rollout_n)
+    candidates = []
+    protected_indices = set(protected_indices)
+    reserved_indices = set(reserved_indices)
+    for candidate_idx in range(group_start, group_end):
+        if candidate_idx == source_idx:
+            continue
+        if candidate_idx in protected_indices or candidate_idx in reserved_indices:
+            continue
+        if bool(task_success_list[candidate_idx]):
+            continue
+        score = float(reward_tensor_list[candidate_idx].sum().item())
+        candidates.append((score, candidate_idx))
+    if not candidates:
+        return source_idx
+    return min(candidates, key=lambda item: (item[0], item[1]))[1]
+
+
+def _apply_suffix_level_signal(
+    *,
+    reward_tensor,
+    action_mask,
+    start_index,
+    total_signal,
+    decay=0.9,
+    normalize=True,
+    max_tokens=256,
+):
+    """Distribute bounded local credit over sampled suffix action tokens."""
+
+    total_signal = float(total_signal)
+    if total_signal == 0.0:
+        return 0
+    start_index = max(0, int(start_index))
+    if start_index >= int(action_mask.shape[-1]):
+        return 0
+    suffix_mask = action_mask[start_index:] > 0
+    relative_positions = torch.where(suffix_mask)[0]
+    if relative_positions.numel() == 0:
+        return 0
+    if int(max_tokens) > 0 and relative_positions.numel() > int(max_tokens):
+        relative_positions = relative_positions[: int(max_tokens)]
+    positions = relative_positions + start_index
+    weights = compute_suffix_credit_weights(
+        int(positions.numel()),
+        decay=float(decay),
+        normalize=bool(normalize),
+    )
+    for position, weight in zip(positions.tolist(), weights):
+        reward_tensor[int(position)] += total_signal * float(weight)
+    return int(positions.numel())
+
+
+def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_inputs, sampling_params):
+    from vllm.distributed import parallel_state as vllm_ps
+
+    agent_sampling_params = sampling_params.clone()
+    agent_sampling_params.detokenize = True
+    agent_sampling_params.skip_special_tokens = False
+    agent_sampling_params.spaces_between_special_tokens = False
+    agent_sampling_params.n = 1
+    agent_sampling_params.include_stop_str_in_output = True
+    max_generated_tokens = min(config.agent.single_response_max_tokens, config.response_length)
+    agent_sampling_params.max_tokens = max_generated_tokens
+
+    # support custom stop specified in dataset, like </search>, ```, etc.
+    custom_stop = list(config.agent.custom_stop)
+    if custom_stop:
+        prev_stop = sampling_params.stop if sampling_params.stop else []
+        agent_sampling_params.stop = prev_stop + custom_stop
+        print(f' [DEBUG stop] {type(prev_stop)=}, {type(custom_stop)=}, {type(agent_sampling_params.stop)=}')
+
+    # Refer to: https://github.com/vllm-project/vllm/issues/1728
+    # and https://github.com/vllm-project/vllm/issues/15976
+    # def process_bad_tokens(token_ids, logits, exclude_token_ids=[]):
+    #     for token_id in exclude_token_ids:
+    #         logits[token_id] = -9999.999
+    #     return logits
+
+    # # NOTE: tmp for visual agent!
+    # exclude_func = partial(process_bad_tokens, exclude_token_ids=[
+    #     151643,    # <|endoftext|>
+    #     151644,    # <|im_start|>
+    # ])
+    # agent_sampling_params.logits_processors = [exclude_func]
+    # agent_sampling_params.bad_words = ["<|endoftext|>", "<|im_start|>"]
+
+    tokenizer = hf_tokenizer(config.agent.vl_model_path)
+    processor = hf_processor(config.agent.vl_model_path)
+    is_validate = prompts.meta_info.get("validate", False)
+    recovery_cfg = config.agent.get("recovery_sampling", {})
+    rbs_cfg = config.agent.get("rbs", {})
+    rbs_pair_enabled = bool(rbs_cfg.get("enable", False)) and not is_validate
+    prompt_rbs_state_types = [
+        str(prompts[i].non_tensor_batch.get("rbs_state_type", "normal")).lower()
+        for i in range(len(prompts))
+    ]
+    if rbs_pair_enabled:
+        unknown_types = set(prompt_rbs_state_types) - {
+            "normal",
+            "recoverable_best",
+        }
+        if unknown_types:
+            raise ValueError(f"unknown RBS state types: {sorted(unknown_types)}")
+        if bool(config.agent.get("unmask_gt_actions", False)):
+            raise ValueError("RBS requires unmask_gt_actions=false")
+        if bool(config.agent.get("enable_fallback", False)):
+            raise ValueError("RBS forbids expert fallback in the GRPO rollout")
+        if bool(rbs_cfg.get("require_success_group", True)) and not bool(
+            config.agent.get("enable_dynamic_sampling", False)
+        ):
+            raise ValueError(
+                "RBS require_success_group=true requires dynamic sampling"
+            )
+    recovery_enabled = bool(recovery_cfg.get("enable", False)) and not is_validate
+    recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
+    sgca_enabled = recovery_enabled and recovery_strategy in {
+        "sgca",
+        "sgca_grpo",
+        "state_guided",
+    }
+    sgca_cfg = config.agent.get("sgca", {})
+    use_clause_state = bool(sgca_cfg.get("use_clause_state", False))
+    sgca_state_prompt_cfg = sgca_cfg.get("state_prompt", {})
+    predicted_state_prompt_enabled = bool(
+        sgca_state_prompt_cfg.get("enable", False)
+        and str(sgca_state_prompt_cfg.get("source", "none")).lower() == "predicted"
+    )
+    state_aux_cfg = sgca_cfg.get("state_auxiliary", {})
+    state_aux_enabled = bool(state_aux_cfg.get("enable", False))
+    state_aux_scale = float(state_aux_cfg.get("scale", 0.2))
+    state_aux_invalid_penalty = float(state_aux_cfg.get("invalid_penalty", 0.05))
+    state_consistency_cfg = sgca_cfg.get("state_consistency", {})
+    state_consistency_enabled = bool(state_consistency_cfg.get("enable", False))
+    state_consistency_scale = float(state_consistency_cfg.get("scale", 0.05))
+    state_consistency_clause_mono_scale = float(
+        state_consistency_cfg.get("clause_mono_scale", 0.05)
+    )
+    state_action_il_cfg = config.agent.get("state_action_imitation", {})
+    state_action_il_enabled = bool(
+        state_action_il_cfg.get("enable", False)
+    ) and not is_validate
+    state_action_il_token_reward = float(
+        state_action_il_cfg.get("token_reward", 0.0)
+    )
+    state_action_il_include_env_reward = bool(
+        state_action_il_cfg.get("include_env_reward", False)
+    )
+    state_action_free_eval_cfg = state_action_il_cfg.get("free_run_eval", {})
+    state_action_free_eval_enabled = bool(
+        state_action_free_eval_cfg.get("enable", False)
+    )
+    state_action_free_eval_interval = max(
+        1, int(state_action_free_eval_cfg.get("interval", 8))
+    )
+    state_action_free_eval_max_items = max(
+        0, int(state_action_free_eval_cfg.get("max_items_per_turn", 2))
+    )
+    if state_action_il_enabled:
+        # Phase-1 is supervised warmup.  Recovery/CCA stays a Phase-2 mechanism
+        # so the source of learning signal is clean and easy to ablate.
+        recovery_enabled = False
+        sgca_enabled = False
+    if multi_modal_inputs is not None:
+        multi_modal_inputs = multi_modal_inputs.tolist()
+    else:
+        multi_modal_inputs = [{}] * len(vllm_inputs)
+
+    batch_size = len(vllm_inputs)
+    progress_labels = sorted(VALID_PROGRESS_BUCKETS)
+    route_labels = sorted(VALID_ROUTE_OFFSETS)
+    target_labels = sorted(VALID_TARGET_DIRECTIONS)
+    stop_labels = sorted(VALID_STOP_READINESS)
+    vllm_input_list = []
+    running_states = []
+    running_action_masks = []
+    running_attn_masks = []
+    reward_tensor_list = []
+    active_mask = []
+    mm_input_list = []
+    tool_call_cnt_list = []
+    task_success_list = []
+    info_list = []
+    episode_len = [] # equals to the number of gt actions plus the number of generated actions
+    recovery_records = []
+    recovery_triggered_list = []
+    recovery_accepted_list = []
+    recovery_branch_success_list = []
+    recovery_attempted_branches_list = []
+    recovery_successful_branches_list = []
+    recovery_regret_reduction_list = []
+    recovery_extra_steps_list = []
+    recovery_original_failed_list = []
+    sgca_hard_score_list = []
+    sgca_route_offset_risk_list = []
+    sgca_preference_bonus_list = []
+    sgca_counterfactual_delta_list = []
+    sgca_preference_advantage_list = []
+    sgca_original_penalty_list = []
+    sgca_preference_margin_hit_list = []
+    sgca_pair_retained_list = []
+    sgca_suffix_credit_tokens_list = []
+    sgca_suffix_credit_applied_list = []
+    state_prediction_steps_list = []
+    state_prediction_valid_list = []
+    state_prediction_comparable_list = []
+    state_progress_correct_list = []
+    state_clause_correct_list = []
+    state_route_offset_correct_list = []
+    state_target_direction_correct_list = []
+    state_stop_readiness_correct_list = []
+    state_aux_reward_list = []
+    free_state_steps_list = []
+    free_state_valid_list = []
+    free_state_comparable_list = []
+    free_state_clause_correct_list = []
+    free_state_progress_correct_list = []
+    free_state_route_offset_correct_list = []
+    free_state_target_direction_correct_list = []
+    free_state_stop_readiness_correct_list = []
+    free_action_steps_list = []
+    free_action_valid_list = []
+    free_action_expert_match_list = []
+    label_progress_counts = {label: [] for label in progress_labels}
+    label_route_counts = {label: [] for label in route_labels}
+    label_target_counts = {label: [] for label in target_labels}
+    label_stop_counts = {label: [] for label in stop_labels}
+    label_num_clauses_sum_list = []
+    label_num_clauses_count_list = []
+    route_label_counts = {label: [] for label in route_labels}
+    route_correct_counts = {label: [] for label in route_labels}
+    target_label_counts = {label: [] for label in target_labels}
+    target_pred_counts = {label: [] for label in target_labels}
+    target_tp_counts = {label: [] for label in target_labels}
+    stop_yes_label_list = []
+    stop_yes_pred_list = []
+    stop_yes_tp_list = []
+    state_consistency_wrong_stop_list = []
+    state_consistency_premature_stop_list = []
+    state_consistency_direction_mismatch_list = []
+    state_consistency_clause_regression_list = []
+    state_consistency_reward_list = []
+    sgca_semantic_stagnation_list = []
+    sgca_semantic_regression_list = []
+    sgca_premature_stop_by_clause_list = []
+    sgca_semantic_hard_score_list = []
+    sgca_semantic_progress_gain_original_list = []
+    sgca_semantic_progress_gain_recovery_list = []
+    sgca_semantic_progress_delta_list = []
+    current_navigation_state_list = []
+    last_predicted_clause_idx_list = []
+    reference_action_list = []
+    state_action_il_loss_mask_list = []
+    state_action_il_steps_list = []
+    state_action_il_tokens_list = []
+    state_action_il_active_list = []
+    replay_prefix_token_count_list = []
+    rbs_is_sample_list = []
+    rbs_group_accepted_list = []
+    dynamic_resample_rounds_list = []
+    discarded_sampling_policy_tokens_list = []
+    discarded_simulator_actions_list = []
+
+    env = ParallelVlnceEnv(config.agent, tokenizer, processor)
+    observations, rewards, dones, infos = env.reset(prompts, vllm_inputs, n=sampling_params.n)
+
+    # interleaving inputs if sampling_params.n > 1
+    for i in range(batch_size):
+        for _ in range(sampling_params.n):
+            vllm_input_list.append(deepcopy(vllm_inputs[i]))
+            prompt_ids = prompts.batch['input_ids'][i, :].clone()
+            running_states.append(prompt_ids)
+            prompt_mask = prompts.batch['attention_mask'][i, :].clone()
+            running_action_masks.append(prompt_mask)
+            running_attn_masks.append(prompt_mask)
+            reward_tensor = torch.zeros_like(prompt_ids, dtype=torch.float)
+            reward_tensor_list.append(reward_tensor)
+            active_mask.append(True)
+            mm_input_list.append(deepcopy(multi_modal_inputs[i]))
+            tool_call_cnt_list.append(0)
+            task_success_list.append(False)
+            info_list.append({})
+            episode_len.append(len(prompts[i].non_tensor_batch.get('history_actions')))
+            recovery_records.append(None)
+            recovery_triggered_list.append(False)
+            recovery_accepted_list.append(False)
+            recovery_branch_success_list.append(False)
+            recovery_attempted_branches_list.append(0)
+            recovery_successful_branches_list.append(0)
+            recovery_regret_reduction_list.append(0.0)
+            recovery_extra_steps_list.append(0)
+            recovery_original_failed_list.append(False)
+            sgca_hard_score_list.append(0.0)
+            sgca_route_offset_risk_list.append(0.0)
+            sgca_preference_bonus_list.append(0.0)
+            sgca_counterfactual_delta_list.append(0.0)
+            sgca_preference_advantage_list.append(0.0)
+            sgca_original_penalty_list.append(0.0)
+            sgca_preference_margin_hit_list.append(0.0)
+            sgca_pair_retained_list.append(0.0)
+            sgca_suffix_credit_tokens_list.append(0)
+            sgca_suffix_credit_applied_list.append(0.0)
+            state_prediction_steps_list.append(0)
+            state_prediction_valid_list.append(0)
+            state_prediction_comparable_list.append(0)
+            state_progress_correct_list.append(0.0)
+            state_clause_correct_list.append(0.0)
+            state_route_offset_correct_list.append(0.0)
+            state_target_direction_correct_list.append(0.0)
+            state_stop_readiness_correct_list.append(0.0)
+            state_aux_reward_list.append(0.0)
+            free_state_steps_list.append(0)
+            free_state_valid_list.append(0)
+            free_state_comparable_list.append(0)
+            free_state_clause_correct_list.append(0.0)
+            free_state_progress_correct_list.append(0.0)
+            free_state_route_offset_correct_list.append(0.0)
+            free_state_target_direction_correct_list.append(0.0)
+            free_state_stop_readiness_correct_list.append(0.0)
+            free_action_steps_list.append(0)
+            free_action_valid_list.append(0)
+            free_action_expert_match_list.append(0.0)
+            for label in progress_labels:
+                label_progress_counts[label].append(0)
+            for label in route_labels:
+                label_route_counts[label].append(0)
+                route_label_counts[label].append(0)
+                route_correct_counts[label].append(0)
+            for label in target_labels:
+                label_target_counts[label].append(0)
+                target_label_counts[label].append(0)
+                target_pred_counts[label].append(0)
+                target_tp_counts[label].append(0)
+            for label in stop_labels:
+                label_stop_counts[label].append(0)
+            label_num_clauses_sum_list.append(0.0)
+            label_num_clauses_count_list.append(0.0)
+            stop_yes_label_list.append(0)
+            stop_yes_pred_list.append(0)
+            stop_yes_tp_list.append(0)
+            state_consistency_wrong_stop_list.append(0.0)
+            state_consistency_premature_stop_list.append(0.0)
+            state_consistency_direction_mismatch_list.append(0.0)
+            state_consistency_clause_regression_list.append(0.0)
+            state_consistency_reward_list.append(0.0)
+            sgca_semantic_stagnation_list.append(0.0)
+            sgca_semantic_regression_list.append(0.0)
+            sgca_premature_stop_by_clause_list.append(0.0)
+            sgca_semantic_hard_score_list.append(0.0)
+            sgca_semantic_progress_gain_original_list.append(0.0)
+            sgca_semantic_progress_gain_recovery_list.append(0.0)
+            sgca_semantic_progress_delta_list.append(0.0)
+            current_navigation_state_list.append({})
+            last_predicted_clause_idx_list.append(None)
+            full_gt_actions = prompts[i].non_tensor_batch.get("full_gt_action_seqs")
+            if isinstance(full_gt_actions, np.ndarray):
+                full_gt_actions = full_gt_actions.tolist()
+            reference_action_list.append(
+                [str(action) for action in (full_gt_actions or [])]
+            )
+            state_action_il_loss_mask_list.append(
+                torch.zeros_like(prompt_ids, dtype=torch.int64)
+            )
+            state_action_il_steps_list.append(0)
+            state_action_il_tokens_list.append(0)
+            state_action_il_active_list.append(0.0)
+            replay_prefix_token_count_list.append(0)
+            is_rbs_sample = prompt_rbs_state_types[i] == "recoverable_best"
+            rbs_is_sample_list.append(is_rbs_sample)
+            rbs_group_accepted_list.append(not is_rbs_sample)
+            dynamic_resample_rounds_list.append(0)
+            discarded_sampling_policy_tokens_list.append(0)
+            discarded_simulator_actions_list.append(0)
+
+    def _record_label_distribution(idx, oracle_state):
+        oracle_state = dict(oracle_state or {})
+        progress = str(oracle_state.get("progress_bucket", "")).upper()
+        route = str(oracle_state.get("route_offset", "")).lower()
+        target = str(oracle_state.get("target_direction", "")).lower()
+        stop = str(oracle_state.get("stop_readiness", "")).lower()
+        if progress in label_progress_counts:
+            label_progress_counts[progress][idx] += 1
+        if route in label_route_counts:
+            label_route_counts[route][idx] += 1
+        if target in label_target_counts:
+            label_target_counts[target][idx] += 1
+        if stop in label_stop_counts:
+            label_stop_counts[stop][idx] += 1
+        num_clauses = oracle_state.get("num_clauses")
+        try:
+            num_clauses = int(num_clauses)
+        except (TypeError, ValueError):
+            num_clauses = 0
+        if num_clauses > 0:
+            label_num_clauses_sum_list[idx] += float(num_clauses)
+            label_num_clauses_count_list[idx] += 1.0
+
+    def _record_free_prediction(
+        idx,
+        text,
+        oracle_state,
+        *,
+        expected_actions=None,
+        parsed_actions=None,
+        actions_valid=None,
+    ):
+        predicted_state = parse_predicted_navigation_state(text)
+        score = score_predicted_navigation_state(
+            predicted_state=predicted_state,
+            oracle_state=oracle_state,
+            reward_scale=0.0,
+            invalid_penalty=0.0,
+        )
+        free_state_steps_list[idx] += 1
+        free_state_valid_list[idx] += int(score.valid)
+        free_state_comparable_list[idx] += int(score.comparable)
+        free_state_clause_correct_list[idx] += score.clause_correct
+        free_state_progress_correct_list[idx] += score.progress_correct
+        free_state_route_offset_correct_list[idx] += score.route_offset_correct
+        free_state_target_direction_correct_list[idx] += score.target_direction_correct
+        free_state_stop_readiness_correct_list[idx] += score.stop_readiness_correct
+        _record_label_distribution(idx, oracle_state)
+
+        oracle_state = dict(oracle_state or {})
+        route = str(oracle_state.get("route_offset", "")).lower()
+        if route in route_label_counts:
+            route_label_counts[route][idx] += 1
+            route_correct_counts[route][idx] += int(
+                str(predicted_state.get("route_offset", "")).lower() == route
+            )
+        target = str(oracle_state.get("target_direction", "")).lower()
+        pred_target = str(predicted_state.get("target_direction", "")).lower()
+        if target in target_label_counts:
+            target_label_counts[target][idx] += 1
+        if pred_target in target_pred_counts:
+            target_pred_counts[pred_target][idx] += 1
+        if target in target_tp_counts and pred_target == target:
+            target_tp_counts[target][idx] += 1
+        stop_label_yes = str(oracle_state.get("stop_readiness", "")).lower() == "stop_yes"
+        stop_pred_yes = str(predicted_state.get("stop_readiness", "")).lower() == "stop_yes"
+        stop_yes_label_list[idx] += int(stop_label_yes)
+        stop_yes_pred_list[idx] += int(stop_pred_yes)
+        stop_yes_tp_list[idx] += int(stop_label_yes and stop_pred_yes)
+
+        if parsed_actions is None or actions_valid is None:
+            parsed_actions, actions_valid = _parse_free_actions(
+                text,
+                action_sep=str(config.agent.action_sep),
+                max_actions=int(config.agent.max_actions_per_step),
+                action_space="r2r",
+            )
+        if expected_actions is not None:
+            expected_actions = [str(action) for action in expected_actions]
+            free_action_steps_list[idx] += 1
+            free_action_valid_list[idx] += int(bool(actions_valid))
+            free_action_expert_match_list[idx] += _actions_exact_match(
+                list(parsed_actions or []),
+                expected_actions,
+            )
+        return predicted_state
+
+    def _reset_rollout_diagnostics(idx):
+        state_prediction_steps_list[idx] = 0
+        state_prediction_valid_list[idx] = 0
+        state_prediction_comparable_list[idx] = 0
+        state_progress_correct_list[idx] = 0.0
+        state_clause_correct_list[idx] = 0.0
+        state_route_offset_correct_list[idx] = 0.0
+        state_target_direction_correct_list[idx] = 0.0
+        state_stop_readiness_correct_list[idx] = 0.0
+        state_aux_reward_list[idx] = 0.0
+        free_state_steps_list[idx] = 0
+        free_state_valid_list[idx] = 0
+        free_state_comparable_list[idx] = 0
+        free_state_clause_correct_list[idx] = 0.0
+        free_state_progress_correct_list[idx] = 0.0
+        free_state_route_offset_correct_list[idx] = 0.0
+        free_state_target_direction_correct_list[idx] = 0.0
+        free_state_stop_readiness_correct_list[idx] = 0.0
+        free_action_steps_list[idx] = 0
+        free_action_valid_list[idx] = 0
+        free_action_expert_match_list[idx] = 0.0
+        for counts in (
+            label_progress_counts,
+            label_route_counts,
+            label_target_counts,
+            label_stop_counts,
+            route_label_counts,
+            route_correct_counts,
+            target_label_counts,
+            target_pred_counts,
+            target_tp_counts,
+        ):
+            for values in counts.values():
+                values[idx] = 0
+        label_num_clauses_sum_list[idx] = 0.0
+        label_num_clauses_count_list[idx] = 0.0
+        stop_yes_label_list[idx] = 0
+        stop_yes_pred_list[idx] = 0
+        stop_yes_tp_list[idx] = 0
+        state_consistency_wrong_stop_list[idx] = 0.0
+        state_consistency_premature_stop_list[idx] = 0.0
+        state_consistency_direction_mismatch_list[idx] = 0.0
+        state_consistency_clause_regression_list[idx] = 0.0
+        state_consistency_reward_list[idx] = 0.0
+        sgca_semantic_stagnation_list[idx] = 0.0
+        sgca_semantic_regression_list[idx] = 0.0
+        sgca_premature_stop_by_clause_list[idx] = 0.0
+        sgca_semantic_hard_score_list[idx] = 0.0
+        sgca_semantic_progress_gain_original_list[idx] = 0.0
+        sgca_semantic_progress_gain_recovery_list[idx] = 0.0
+        sgca_semantic_progress_delta_list[idx] = 0.0
+        last_predicted_clause_idx_list[idx] = None
+
+    pg = vllm_ps.get_tp_group()
+    max_total_length = config.prompt_length + config.response_length
+
+    # handle gt actions
+    for idx, obs in enumerate(observations):
+        assert 'prompt_token_ids_vllm' in obs.keys() and 'prompt_token_ids_model' in obs.keys()
+        obs_token_ids_vllm = obs['prompt_token_ids_vllm']
+        obs_token_ids_model = obs['prompt_token_ids_model'].to(running_states[idx].device)
+
+        if len(vllm_input_list[idx]['prompt_token_ids']) + len(obs_token_ids_vllm) >= max_total_length:
+            assert False
+        if running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+            assert False
+
+        vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+            vllm_input_list[idx]['prompt_token_ids'], 
+            obs_token_ids_vllm,
+            tokenizer=tokenizer,
+        )
+
+        prefix_start = running_states[idx].shape[-1]
+        running_states[idx] = torch.cat([running_states[idx], obs_token_ids_model])
+        obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=reward_tensor_list[idx].device)
+        reward_tensor_list[idx] = torch.cat([reward_tensor_list[idx], obs_reward], dim=-1)
+        state_action_il_loss_mask_list[idx] = torch.cat(
+            [
+                state_action_il_loss_mask_list[idx],
+                torch.zeros(
+                    len(obs_token_ids_model),
+                    dtype=torch.int64,
+                    device=state_action_il_loss_mask_list[idx].device,
+                ),
+            ]
+        )
+        if not config.agent.get('unmask_gt_actions', False):
+            obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=running_action_masks[idx].device)
+            running_action_masks[idx] = torch.cat([running_action_masks[idx], obs_mask])
+        else:
+            running_action_masks[idx] = torch.cat([running_action_masks[idx], obs["response_mask"].to(running_action_masks[idx].device)])
+        attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=running_attn_masks[idx].device)
+        running_attn_masks[idx] = torch.cat([running_attn_masks[idx], attn_mask])
+        prefix_end = running_states[idx].shape[-1]
+        if rbs_pair_enabled:
+            replay_prefix_token_count_list[idx] = int(prefix_end - prefix_start)
+            if torch.any(running_action_masks[idx][prefix_start:prefix_end] != 0):
+                raise RuntimeError(
+                    "Replay prefix tokens must be masked before rollout generation"
+                )
+
+        mm_data = obs.get('multi_modal_data', {})
+        if 'image' in mm_data.keys():
+            if 'multi_modal_data' not in vllm_input_list[idx].keys():
+                vllm_input_list[idx]['multi_modal_data'] = {"image": []}
+            if 'image' not in vllm_input_list[idx]['multi_modal_data'].keys():
+                vllm_input_list[idx]['multi_modal_data']['image'] = []
+            vllm_input_list[idx]['multi_modal_data']['image'] += mm_data['image']
+
+        mm_input = obs.get('multi_modal_inputs', {})
+        if mm_input:
+            mm_input_list[idx] = _merge_multi_modal_inputs(mm_input_list[idx], mm_input)
+
+        if running_states[idx].shape[-1] >= max_total_length or len(vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+            assert False
+
+        if recovery_enabled:
+            reset_info = infos[idx]
+            initial_navigation_state = reset_info.get("navigation_state", {})
+            current_navigation_state_list[idx] = initial_navigation_state
+            snapshot = _capture_recovery_snapshot(
+                state_id=reset_info["state_id"],
+                distance_to_goal=reset_info["distance_to_goal"],
+                env_local_step=reset_info["env_local_step"],
+                env_local_turn=reset_info["env_local_turn"],
+                navigation_state=initial_navigation_state,
+                vllm_input=vllm_input_list[idx],
+                running_state=running_states[idx],
+                running_action_mask=running_action_masks[idx],
+                running_attn_mask=running_attn_masks[idx],
+                reward_tensor=reward_tensor_list[idx],
+                mm_input=mm_input_list[idx],
+                tool_call_cnt=tool_call_cnt_list[idx],
+                episode_len=episode_len[idx],
+            )
+            recovery_records[idx] = {
+                "start_distance": float(reset_info["distance_to_goal"]),
+                "best_distance": float(reset_info["distance_to_goal"]),
+                "best_step": int(reset_info["env_local_step"]),
+                "best_snapshot": snapshot,
+                "latest_snapshot": snapshot,
+                "hard_snapshot": None,
+                "hard_decision": None,
+                "last_distance": float(reset_info["distance_to_goal"]),
+                "last_progress": float(
+                    initial_navigation_state.get("progress_ratio", 0.0)
+                ),
+                "last_navigation_state": initial_navigation_state,
+                "final_info": None,
+            }
+        elif infos[idx].get("navigation_state"):
+            current_navigation_state_list[idx] = infos[idx]["navigation_state"]
+
+    if state_action_il_enabled:
+        max_actions_per_step = int(config.agent.max_actions_per_step)
+        action_sep = str(config.agent.action_sep)
+        expert_action_list = []
+        expert_cursor_list = []
+        n_rollouts = int(sampling_params.n)
+
+        for idx in range(batch_size * n_rollouts):
+            source_prompt_idx = idx // n_rollouts
+            prompt_item = prompts[source_prompt_idx]
+            full_gt_actions = prompt_item.non_tensor_batch.get("full_gt_action_seqs")
+            history_actions = prompt_item.non_tensor_batch.get("history_actions")
+            if full_gt_actions is None or history_actions is None:
+                raise RuntimeError(
+                    "state_action_imitation requires full_gt_action_seqs and history_actions"
+                )
+            if isinstance(full_gt_actions, np.ndarray):
+                full_gt_actions = full_gt_actions.tolist()
+            if isinstance(history_actions, np.ndarray):
+                history_actions = history_actions.tolist()
+            full_gt_actions = [str(action) for action in full_gt_actions]
+            history_actions = [str(action) for action in history_actions]
+            remaining_actions = full_gt_actions[len(history_actions):]
+            if not remaining_actions or remaining_actions[-1] != "stop":
+                remaining_actions = list(remaining_actions) + ["stop"]
+            expert_action_list.append(remaining_actions)
+            expert_cursor_list.append(0)
+            state_action_il_active_list[idx] = 1.0
+
+        for il_turn in range(config.agent.max_turn_budget + 1):
+            print(
+                " [Trajectory Rollout (State-Action IL)] "
+                f"turn={il_turn}, bz={batch_size}, n={sampling_params.n}, "
+                f"num_active={sum(active_mask)}"
+            )
+            if sum(active_mask) == 0:
+                break
+
+            active_indices = [
+                idx for idx, is_active in enumerate(active_mask) if is_active
+            ]
+            if (
+                state_action_free_eval_enabled
+                and state_action_free_eval_max_items > 0
+                and il_turn % state_action_free_eval_interval == 0
+            ):
+                eval_indices = active_indices[:state_action_free_eval_max_items]
+                eval_inputs = [vllm_input_list[idx] for idx in eval_indices]
+                eval_outputs = vllm_engine.generate(
+                    prompts=eval_inputs,
+                    sampling_params=agent_sampling_params,
+                    use_tqdm=False,
+                )
+                for idx, free_act in zip(eval_indices, eval_outputs):
+                    cursor = int(expert_cursor_list[idx])
+                    expected_actions = expert_action_list[idx][
+                        cursor: cursor + max_actions_per_step
+                    ]
+                    if not expected_actions:
+                        expected_actions = ["stop"]
+                    _record_free_prediction(
+                        idx,
+                        free_act.outputs[0].text,
+                        current_navigation_state_list[idx],
+                        expected_actions=expected_actions,
+                    )
+            target_texts = []
+            il_actions = []
+            for idx in active_indices:
+                actions = expert_action_list[idx]
+                cursor = int(expert_cursor_list[idx])
+                if cursor >= len(actions):
+                    actions = list(actions) + ["stop"]
+                    expert_action_list[idx] = actions
+                step_actions = actions[cursor: cursor + max_actions_per_step]
+                if not step_actions:
+                    step_actions = ["stop"]
+                target_text = format_state_action_target(
+                    oracle_state=current_navigation_state_list[idx],
+                    actions=step_actions,
+                    action_sep=action_sep,
+                    eos_token="<|im_end|>",
+                    use_clause_state=use_clause_state,
+                )
+                token_ids = tokenizer.encode(target_text, add_special_tokens=False)
+                if len(token_ids) == 0:
+                    raise RuntimeError("State-action IL target produced empty token ids")
+                target_texts.append(target_text)
+                il_actions.append(
+                    SimpleNamespace(
+                        outputs=[
+                            SimpleNamespace(
+                                token_ids=token_ids,
+                                text=target_text,
+                                finish_reason="teacher_forced",
+                            )
+                        ]
+                    )
+                )
+
+                parsed_target_state = parse_predicted_navigation_state(target_text)
+                target_score = score_predicted_navigation_state(
+                    predicted_state=parsed_target_state,
+                    oracle_state=current_navigation_state_list[idx],
+                    reward_scale=0.0,
+                    invalid_penalty=0.0,
+                )
+                state_prediction_steps_list[idx] += 1
+                state_prediction_valid_list[idx] += int(target_score.valid)
+                state_prediction_comparable_list[idx] += int(target_score.comparable)
+                state_progress_correct_list[idx] += target_score.progress_correct
+                state_clause_correct_list[idx] += target_score.clause_correct
+                state_route_offset_correct_list[idx] += target_score.route_offset_correct
+                state_target_direction_correct_list[
+                    idx
+                ] += target_score.target_direction_correct
+                state_stop_readiness_correct_list[
+                    idx
+                ] += target_score.stop_readiness_correct
+                _record_label_distribution(idx, current_navigation_state_list[idx])
+
+            if pg.is_first_rank:
+                obs_results = env.step(active_indices, il_actions)
+            else:
+                obs_results = None
+            obs_results = pg.broadcast_object(obs_results)
+            observations, rewards, dones, infos = obs_results
+
+            for idx, obs, act, rew, done, info in zip(
+                active_indices,
+                observations,
+                il_actions,
+                rewards,
+                dones,
+                infos,
+            ):
+                response_token_ids = torch.tensor(
+                    act.outputs[0].token_ids,
+                    dtype=torch.int64,
+                    device=running_states[idx].device,
+                )
+                running_states[idx] = torch.cat([running_states[idx], response_token_ids])
+                vllm_input_list[idx]["prompt_token_ids"] = _concat_vllm_input(
+                    vllm_input_list[idx]["prompt_token_ids"],
+                    response_token_ids,
+                    tokenizer=tokenizer,
+                )
+
+                action_reward = torch.zeros_like(
+                    response_token_ids,
+                    dtype=torch.float,
+                    device=reward_tensor_list[idx].device,
+                )
+                if state_action_il_token_reward != 0.0:
+                    action_reward += state_action_il_token_reward
+                if state_action_il_include_env_reward:
+                    action_reward[-1] += rew
+                reward_tensor_list[idx] = torch.cat([reward_tensor_list[idx], action_reward])
+
+                action_mask = torch.ones_like(
+                    response_token_ids,
+                    dtype=torch.int64,
+                    device=running_action_masks[idx].device,
+                )
+                running_action_masks[idx] = torch.cat(
+                    [running_action_masks[idx], action_mask]
+                )
+                running_attn_masks[idx] = torch.cat(
+                    [running_attn_masks[idx], action_mask]
+                )
+                state_action_il_loss_mask_list[idx] = torch.cat(
+                    [
+                        state_action_il_loss_mask_list[idx],
+                        torch.ones_like(
+                            response_token_ids,
+                            dtype=torch.int64,
+                            device=state_action_il_loss_mask_list[idx].device,
+                        ),
+                    ]
+                )
+                state_action_il_steps_list[idx] += 1
+                state_action_il_tokens_list[idx] += int(response_token_ids.numel())
+
+                expert_cursor_list[idx] = min(
+                    int(expert_cursor_list[idx]) + max_actions_per_step,
+                    len(expert_action_list[idx]),
+                )
+
+                if running_states[idx].shape[-1] >= max_total_length:
+                    raise RuntimeError(
+                        "State-action IL sequence exceeded max_total_length after target"
+                    )
+
+                if info["task_success"]:
+                    task_success_list[idx] = True
+                    if not done:
+                        raise RuntimeError("Successful expert IL step must terminate")
+
+                if done:
+                    active_mask[idx] = False
+                    info_list[idx] = {
+                        **info,
+                        "state_action_imitation": True,
+                        "state_action_il_steps": state_action_il_steps_list[idx],
+                        "state_action_il_tokens": state_action_il_tokens_list[idx],
+                    }
+                    continue
+
+                tool_call_cnt_list[idx] += len(info["actions"])
+                episode_len[idx] += len(info["actions"])
+
+                if "prompt_token_ids_vllm" in obs and "prompt_token_ids_model" in obs:
+                    obs_token_ids_vllm = obs["prompt_token_ids_vllm"]
+                    obs_token_ids_model = obs["prompt_token_ids_model"].to(
+                        running_states[idx].device
+                    )
+                    if (
+                        len(vllm_input_list[idx]["prompt_token_ids"])
+                        + len(obs_token_ids_vllm)
+                        >= max_total_length
+                        or running_states[idx].shape[-1] + len(obs_token_ids_model)
+                        >= max_total_length
+                    ):
+                        raise RuntimeError(
+                            "State-action IL sequence exceeded max_total_length after observation"
+                        )
+
+                    vllm_input_list[idx]["prompt_token_ids"] = _concat_vllm_input(
+                        vllm_input_list[idx]["prompt_token_ids"],
+                        obs_token_ids_vllm,
+                        tokenizer=tokenizer,
+                    )
+                    running_states[idx] = torch.cat([running_states[idx], obs_token_ids_model])
+                    obs_reward = torch.zeros(
+                        len(obs_token_ids_model),
+                        dtype=torch.float,
+                        device=reward_tensor_list[idx].device,
+                    )
+                    reward_tensor_list[idx] = torch.cat(
+                        [reward_tensor_list[idx], obs_reward],
+                        dim=-1,
+                    )
+                    obs_mask = torch.zeros(
+                        len(obs_token_ids_model),
+                        dtype=torch.int64,
+                        device=running_action_masks[idx].device,
+                    )
+                    running_action_masks[idx] = torch.cat(
+                        [running_action_masks[idx], obs_mask]
+                    )
+                    running_attn_masks[idx] = torch.cat(
+                        [running_attn_masks[idx], torch.ones_like(obs_mask)]
+                    )
+                    state_action_il_loss_mask_list[idx] = torch.cat(
+                        [
+                            state_action_il_loss_mask_list[idx],
+                            torch.zeros_like(
+                                obs_mask,
+                                dtype=torch.int64,
+                                device=state_action_il_loss_mask_list[idx].device,
+                            ),
+                        ]
+                    )
+
+                    mm_data = obs.get("multi_modal_data", {})
+                    if "image" in mm_data:
+                        if "multi_modal_data" not in vllm_input_list[idx]:
+                            vllm_input_list[idx]["multi_modal_data"] = {"image": []}
+                        vllm_input_list[idx]["multi_modal_data"].setdefault("image", [])
+                        vllm_input_list[idx]["multi_modal_data"]["image"] += mm_data[
+                            "image"
+                        ]
+
+                    mm_input = obs.get("multi_modal_inputs", {})
+                    if mm_input:
+                        mm_input_list[idx] = _merge_multi_modal_inputs(
+                            mm_input_list[idx],
+                            mm_input,
+                        )
+
+                if info.get("navigation_state"):
+                    current_navigation_state_list[idx] = info["navigation_state"]
+
+        if any(active_mask):
+            unfinished = [idx for idx, is_active in enumerate(active_mask) if is_active]
+            raise RuntimeError(
+                f"State-action IL did not finish within max_turn_budget; unfinished={unfinished[:8]}"
+            )
+
+    for step in range(config.agent.max_turn_budget + 1):
+        print(f' [Trajectory Rollout] turn={step}, bz={batch_size}, n={sampling_params.n}, num_active={sum(active_mask)}')
+        if sum(active_mask) == 0:
+            break
+
+        active_indices = [idx for idx, is_active in enumerate(active_mask) if is_active]
+        active_vllm_inputs = [vinput for vinput, is_active in zip(vllm_input_list, active_mask) if is_active]
+        active_pre_navigation_states = {
+            idx: deepcopy(current_navigation_state_list[idx])
+            for idx in active_indices
+        }
+        actions = vllm_engine.generate(
+            prompts=active_vllm_inputs,
+            sampling_params=agent_sampling_params,
+            use_tqdm=False
+        )
+        state_aux_reward_by_idx = {}
+        predicted_state_by_idx = {}
+        if predicted_state_prompt_enabled:
+            for idx, act in zip(active_indices, actions):
+                predicted_state = parse_predicted_navigation_state(
+                    act.outputs[0].text
+                )
+                predicted_state_by_idx[idx] = predicted_state
+                score = score_predicted_navigation_state(
+                    predicted_state=predicted_state,
+                    oracle_state=active_pre_navigation_states.get(idx, {}),
+                    reward_scale=state_aux_scale,
+                    invalid_penalty=state_aux_invalid_penalty,
+                )
+                state_prediction_steps_list[idx] += 1
+                state_prediction_valid_list[idx] += int(score.valid)
+                state_prediction_comparable_list[idx] += int(score.comparable)
+                state_progress_correct_list[idx] += score.progress_correct
+                state_clause_correct_list[idx] += score.clause_correct
+                state_route_offset_correct_list[idx] += score.route_offset_correct
+                state_target_direction_correct_list[idx] += score.target_direction_correct
+                state_stop_readiness_correct_list[idx] += score.stop_readiness_correct
+                state_aux_reward_list[idx] += score.aux_reward
+                if state_aux_enabled and not is_validate:
+                    state_aux_reward_by_idx[idx] = score.aux_reward
+        if pg.is_first_rank:
+            obs_results = env.step(active_indices, actions)
+        else:
+            obs_results = None
+
+        obs_results = pg.broadcast_object(obs_results)
+        observations, rewards, dones, infos = obs_results
+
+
+        for idx, obs, act, rew, done, info in zip(active_indices, observations, actions, rewards, dones, infos):
+            # process response token ids
+            response_token_ids = torch.tensor(act.outputs[0].token_ids, dtype=torch.int64, device=running_states[idx].device)
+            running_states[idx] = torch.cat([running_states[idx], response_token_ids])
+            vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+                vllm_input_list[idx]['prompt_token_ids'], 
+                response_token_ids,
+                tokenizer=tokenizer,
+            )
+
+            action_reward = torch.zeros_like(response_token_ids, dtype=torch.float, device=reward_tensor_list[idx].device)
+            reward_tensor_list[idx] = torch.cat([reward_tensor_list[idx], action_reward])
+            reward_tensor_list[idx][-1] += rew
+            if idx in state_aux_reward_by_idx:
+                reward_tensor_list[idx][-1] += float(state_aux_reward_by_idx[idx])
+            if predicted_state_prompt_enabled:
+                parsed_actions = [str(action) for action in info.get("actions", [])]
+                expected_start = int(episode_len[idx])
+                expected_actions = reference_action_list[idx][
+                    expected_start: expected_start + len(parsed_actions)
+                ]
+                _record_free_prediction(
+                    idx,
+                    act.outputs[0].text,
+                    active_pre_navigation_states.get(idx, {}),
+                    expected_actions=expected_actions if expected_actions else None,
+                    parsed_actions=parsed_actions,
+                    actions_valid=bool(info.get("format_correct", True))
+                    and len(parsed_actions) > 0,
+                )
+                consistency = evaluate_state_action_consistency(
+                    predicted_state=predicted_state_by_idx.get(idx, {}),
+                    actions=parsed_actions,
+                    previous_clause_idx=last_predicted_clause_idx_list[idx],
+                    scale=state_consistency_scale,
+                    clause_mono_scale=state_consistency_clause_mono_scale,
+                )
+                if state_consistency_enabled and not is_validate:
+                    reward_tensor_list[idx][-1] += consistency.reward
+                state_consistency_wrong_stop_list[
+                    idx
+                ] += consistency.wrong_stop_by_stop_readiness
+                state_consistency_premature_stop_list[
+                    idx
+                ] += consistency.premature_stop_by_clause
+                state_consistency_direction_mismatch_list[
+                    idx
+                ] += consistency.target_direction_action_mismatch
+                state_consistency_clause_regression_list[
+                    idx
+                ] += consistency.clause_regression
+                state_consistency_reward_list[idx] += consistency.reward
+                if predicted_state_by_idx.get(idx, {}).get("clause_valid"):
+                    last_predicted_clause_idx_list[idx] = int(
+                        predicted_state_by_idx[idx].get("clause_idx", 0)
+                    )
+
+            action_mask = torch.ones_like(response_token_ids, dtype=torch.int64, device=running_action_masks[idx].device)
+            running_action_masks[idx] = torch.cat([running_action_masks[idx], action_mask])
+            running_attn_masks[idx] = torch.cat([running_attn_masks[idx], action_mask])
+
+            # Ensure the last token is not obs
+            if running_states[idx].shape[-1] >= max_total_length or len(vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+                assert False
+            
+            if info['task_success']:
+                task_success_list[idx] = True
+                assert done
+
+            if recovery_enabled:
+                recovery_records[idx]["final_info"] = deepcopy(info)
+
+            if done:
+                active_mask[idx] = False
+                info_list[idx] = info
+                continue
+            
+            tool_call_cnt_list[idx] += len(info['actions'])
+            episode_len[idx] += len(info['actions'])
+
+            # process obs tokens and images
+            if 'prompt_token_ids_vllm' in obs.keys() and 'prompt_token_ids_model' in obs.keys():
+                obs_token_ids_vllm = obs['prompt_token_ids_vllm']
+                obs_token_ids_model = obs['prompt_token_ids_model'].to(running_states[idx].device)
+
+                if len(vllm_input_list[idx]['prompt_token_ids']) + len(obs_token_ids_vllm) >= max_total_length:
+                    assert False
+                if running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+                    assert False
+
+                vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+                    vllm_input_list[idx]['prompt_token_ids'], 
+                    obs_token_ids_vllm,
+                    tokenizer=tokenizer,
+                )
+
+                running_states[idx] = torch.cat([running_states[idx], obs_token_ids_model])
+                obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=reward_tensor_list[idx].device)
+                reward_tensor_list[idx] = torch.cat([reward_tensor_list[idx], obs_reward], dim=-1)
+
+                obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=running_action_masks[idx].device)
+                running_action_masks[idx] = torch.cat([running_action_masks[idx], obs_mask])
+                attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=running_attn_masks[idx].device)
+                running_attn_masks[idx] = torch.cat([running_attn_masks[idx], attn_mask])
+
+                mm_data = obs.get('multi_modal_data', {})
+                if 'image' in mm_data.keys():
+                    if 'multi_modal_data' not in vllm_input_list[idx].keys():
+                        vllm_input_list[idx]['multi_modal_data'] = {"image": []}
+                    vllm_input_list[idx]['multi_modal_data']['image'] += mm_data['image']
+
+                mm_input = obs.get('multi_modal_inputs', {})
+                if mm_input:
+                    mm_input_list[idx] = _merge_multi_modal_inputs(mm_input_list[idx], mm_input)
+
+            if running_states[idx].shape[-1] >= max_total_length or len(vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+                assert False
+
+            if recovery_enabled and info.get("state_id"):
+                distance_to_goal = float(info["distance_to_goal"])
+                current_snapshot = _capture_recovery_snapshot(
+                    state_id=info["state_id"],
+                    distance_to_goal=distance_to_goal,
+                    env_local_step=info["env_local_step"],
+                    env_local_turn=info["env_local_turn"],
+                    navigation_state=info.get("navigation_state", {}),
+                    vllm_input=vllm_input_list[idx],
+                    running_state=running_states[idx],
+                    running_action_mask=running_action_masks[idx],
+                    running_attn_mask=running_attn_masks[idx],
+                    reward_tensor=reward_tensor_list[idx],
+                    mm_input=mm_input_list[idx],
+                    tool_call_cnt=tool_call_cnt_list[idx],
+                    episode_len=episode_len[idx],
+                )
+                recovery_records[idx]["latest_snapshot"] = current_snapshot
+                if distance_to_goal < recovery_records[idx]["best_distance"]:
+                    recovery_records[idx]["best_distance"] = distance_to_goal
+                    recovery_records[idx]["best_step"] = int(info["env_local_step"])
+                    recovery_records[idx]["best_snapshot"] = current_snapshot
+                if sgca_enabled and info.get("navigation_state"):
+                    navigation_state = info["navigation_state"]
+                    previous_navigation_state = recovery_records[idx].get(
+                        "last_navigation_state",
+                        {},
+                    )
+                    hard_decision = evaluate_state_guided_hard_state(
+                        navigation_state=navigation_state,
+                        actions=info.get("actions", []),
+                        previous_distance=recovery_records[idx]["last_distance"],
+                        current_distance=distance_to_goal,
+                        previous_progress=recovery_records[idx]["last_progress"],
+                        current_progress=float(
+                            navigation_state.get("progress_ratio", 0.0)
+                        ),
+                        best_distance=recovery_records[idx]["best_distance"],
+                        current_step=info["env_local_step"],
+                        min_step=int(recovery_cfg.get("sgca_min_step", 2)),
+                        stagnation_epsilon_m=float(
+                            recovery_cfg.get("sgca_stagnation_epsilon_m", 0.25)
+                        ),
+                        progress_epsilon=float(
+                            recovery_cfg.get("sgca_progress_epsilon", 0.01)
+                        ),
+                        regression_normalization_m=float(
+                            recovery_cfg.get("sgca_regression_normalization_m", 2.0)
+                        ),
+                        min_hard_score=float(
+                            recovery_cfg.get("sgca_min_hard_score", 1.0)
+                        ),
+                        stagnation_weight=float(
+                            recovery_cfg.get("sgca_stagnation_weight", 1.0)
+                        ),
+                        route_offset_weight=float(
+                            recovery_cfg.get("sgca_route_offset_weight", 1.0)
+                        ),
+                        wrong_stop_weight=float(
+                            recovery_cfg.get("sgca_wrong_stop_weight", 1.2)
+                        ),
+                        direction_mismatch_weight=float(
+                            recovery_cfg.get("sgca_direction_mismatch_weight", 0.7)
+                        ),
+                        regression_weight=float(
+                            recovery_cfg.get("sgca_regression_weight", 0.5)
+                        ),
+                        previous_clause_idx=previous_navigation_state.get(
+                            "clause_idx"
+                        ),
+                        current_clause_idx=navigation_state.get("clause_idx"),
+                        num_clauses=navigation_state.get("num_clauses"),
+                        semantic_stagnation_weight=float(
+                            recovery_cfg.get("sgca_semantic_stagnation_weight", 0.0)
+                        ),
+                        semantic_regression_weight=float(
+                            recovery_cfg.get("sgca_semantic_regression_weight", 0.0)
+                        ),
+                        premature_stop_clause_weight=float(
+                            recovery_cfg.get("sgca_premature_stop_clause_weight", 0.0)
+                        ),
+                    )
+                    old_decision = recovery_records[idx].get("hard_decision")
+                    if hard_decision.triggered and (
+                        old_decision is None
+                        or compute_sgca_priority(hard_decision.to_dict())
+                        > compute_sgca_priority(old_decision)
+                    ):
+                        recovery_records[idx]["hard_decision"] = hard_decision.to_dict()
+                        recovery_records[idx]["hard_snapshot"] = current_snapshot
+                if info.get("navigation_state"):
+                    recovery_records[idx]["last_progress"] = float(
+                        info["navigation_state"].get("progress_ratio", 0.0)
+                    )
+                    recovery_records[idx]["last_navigation_state"] = info[
+                        "navigation_state"
+                    ]
+                    current_navigation_state_list[idx] = info["navigation_state"]
+                recovery_records[idx]["last_distance"] = distance_to_goal
+            elif info.get("navigation_state"):
+                current_navigation_state_list[idx] = info["navigation_state"]
+    
+    recovery_original_failed_list = [
+        not bool(task_success) for task_success in task_success_list
+    ]
+
+    if recovery_enabled:
+        recovery_candidates = []
+        for idx, record in enumerate(recovery_records):
+            final_info = record["final_info"]
+            if final_info is None:
+                continue
+            if sgca_enabled:
+                decision = record.get("hard_decision")
+                if (
+                    decision is None
+                    and not task_success_list[idx]
+                    and str(final_info.get("end_reason", "")).lower().find("goal not reached") >= 0
+                    and record.get("latest_snapshot") is not None
+                ):
+                    navigation_state = final_info.get(
+                        "navigation_state",
+                        record.get("last_navigation_state", {}),
+                    )
+                    wrong_stop_decision = evaluate_state_guided_hard_state(
+                        navigation_state=navigation_state,
+                        actions=final_info.get("actions", ["stop"]),
+                        previous_distance=record["last_distance"],
+                        current_distance=float(final_info["distance_to_goal"]),
+                        previous_progress=record["last_progress"],
+                        current_progress=float(
+                            navigation_state.get(
+                                "progress_ratio",
+                                record["last_progress"],
+                            )
+                        ),
+                        best_distance=record["best_distance"],
+                        current_step=final_info["env_local_step"],
+                        min_step=0,
+                        min_hard_score=0.0,
+                    ).to_dict()
+                    wrong_stop_decision["triggered"] = True
+                    record["hard_decision"] = wrong_stop_decision
+                    record["hard_snapshot"] = record["latest_snapshot"]
+                    decision = wrong_stop_decision
+
+                if decision is not None and not task_success_list[idx]:
+                    record["decision"] = decision
+                else:
+                    fallback_decision = evaluate_recoverable_drift(
+                        task_success=task_success_list[idx],
+                        start_distance=record["start_distance"],
+                        best_distance=record["best_distance"],
+                        final_distance=final_info["distance_to_goal"],
+                        best_step=record["best_step"],
+                        final_step=final_info["env_local_step"],
+                        min_progress_m=float(recovery_cfg.get("min_progress_m", 1.0)),
+                        min_progress_ratio=float(recovery_cfg.get("min_progress_ratio", 0.15)),
+                        min_regression_m=float(recovery_cfg.get("min_regression_m", 1.5)),
+                        min_regression_ratio=float(recovery_cfg.get("min_regression_ratio", 0.20)),
+                        min_steps_after_best=int(recovery_cfg.get("min_steps_after_best", 2)),
+                        success_distance=float(recovery_cfg.get("success_distance", 3.0)),
+                    )
+                    record["decision"] = fallback_decision.to_dict()
+                    if fallback_decision.triggered:
+                        record["hard_snapshot"] = record["best_snapshot"]
+            else:
+                decision = evaluate_recoverable_drift(
+                    task_success=task_success_list[idx],
+                    start_distance=record["start_distance"],
+                    best_distance=record["best_distance"],
+                    final_distance=final_info["distance_to_goal"],
+                    best_step=record["best_step"],
+                    final_step=final_info["env_local_step"],
+                    min_progress_m=float(recovery_cfg.get("min_progress_m", 1.0)),
+                    min_progress_ratio=float(recovery_cfg.get("min_progress_ratio", 0.15)),
+                    min_regression_m=float(recovery_cfg.get("min_regression_m", 1.5)),
+                    min_regression_ratio=float(recovery_cfg.get("min_regression_ratio", 0.20)),
+                    min_steps_after_best=int(recovery_cfg.get("min_steps_after_best", 2)),
+                    success_distance=float(recovery_cfg.get("success_distance", 3.0)),
+                )
+                record["decision"] = decision.to_dict()
+
+            if record["decision"].get("triggered", False):
+                recovery_triggered_list[idx] = True
+                if sgca_enabled and "hard_score" in record["decision"]:
+                    sgca_hard_score_list[idx] = float(
+                        record["decision"].get("hard_score", 0.0)
+                    )
+                    sgca_route_offset_risk_list[idx] = float(
+                        record["decision"].get("route_offset_risk", 0.0)
+                    )
+                    sgca_semantic_stagnation_list[idx] = float(
+                        record["decision"].get("semantic_stagnation", 0.0)
+                    )
+                    sgca_semantic_regression_list[idx] = float(
+                        record["decision"].get("semantic_regression", 0.0)
+                    )
+                    sgca_premature_stop_by_clause_list[idx] = float(
+                        record["decision"].get("premature_stop_by_clause", 0.0)
+                    )
+                    sgca_semantic_hard_score_list[idx] = float(
+                        record["decision"].get("semantic_hard_score", 0.0)
+                    )
+                recovery_candidates.append(idx)
+
+        if recovery_candidates:
+            max_branches_per_group = int(
+                recovery_cfg.get("max_branches_per_group", 2)
+            )
+            recovery_candidates = select_recovery_candidates(
+                candidate_indices=recovery_candidates,
+                decisions=[
+                    record.get("decision", {}) for record in recovery_records
+                ],
+                rollout_n=sampling_params.n,
+                max_branches_per_group=max_branches_per_group,
+            )
+            for idx in recovery_candidates:
+                recovery_attempted_branches_list[idx] = 1
+
+            branch_snapshots = [
+                recovery_records[idx].get("hard_snapshot")
+                or recovery_records[idx]["best_snapshot"]
+                for idx in recovery_candidates
+            ]
+            if pg.is_first_rank:
+                restore_infos = env.restore(
+                    recovery_candidates,
+                    [snapshot["state_id"] for snapshot in branch_snapshots],
+                )
+            else:
+                restore_infos = None
+            restore_infos = pg.broadcast_object(restore_infos)
+            for snapshot, restore_info in zip(branch_snapshots, restore_infos):
+                if not math.isclose(
+                    float(snapshot["distance_to_goal"]),
+                    float(restore_info["distance_to_goal"]),
+                    rel_tol=0.0,
+                    abs_tol=1e-4,
+                ):
+                    raise RuntimeError(
+                        "Restored recovery state does not match the saved prefix: "
+                        f"{snapshot['distance_to_goal']=}, {restore_info['distance_to_goal']=}"
+                    )
+
+            branch_vllm_inputs = [deepcopy(snapshot["vllm_input"]) for snapshot in branch_snapshots]
+            branch_running_states = [snapshot["running_state"].clone() for snapshot in branch_snapshots]
+            branch_running_action_masks = [
+                snapshot["running_action_mask"].clone() for snapshot in branch_snapshots
+            ]
+            branch_running_attn_masks = [
+                snapshot["running_attn_mask"].clone() for snapshot in branch_snapshots
+            ]
+            branch_reward_tensor_list = [
+                snapshot["reward_tensor"].clone() for snapshot in branch_snapshots
+            ]
+            branch_mm_input_list = [deepcopy(snapshot["mm_input"]) for snapshot in branch_snapshots]
+            branch_tool_call_cnt_list = [snapshot["tool_call_cnt"] for snapshot in branch_snapshots]
+            branch_episode_len = [snapshot["episode_len"] for snapshot in branch_snapshots]
+            branch_active_mask = [True] * len(recovery_candidates)
+            branch_task_success = [False] * len(recovery_candidates)
+            branch_info_list = [{} for _ in recovery_candidates]
+            branch_last_action_reward_index = [None] * len(recovery_candidates)
+            branch_current_navigation_state_list = [
+                deepcopy(snapshot.get("navigation_state", {}))
+                for snapshot in branch_snapshots
+            ]
+
+            branch_max_turns = int(recovery_cfg.get("branch_max_turns", 3))
+            if branch_max_turns <= 0:
+                raise ValueError("recovery_sampling.branch_max_turns must be positive")
+            branch_sampling_params = agent_sampling_params.clone()
+            branch_temperature = float(
+                recovery_cfg.get(
+                    "branch_temperature",
+                    agent_sampling_params.temperature,
+                )
+            )
+            if branch_temperature <= 0:
+                raise ValueError(
+                    "recovery_sampling.branch_temperature must be positive"
+                )
+            branch_sampling_params.temperature = branch_temperature
+
+            for branch_turn in range(branch_max_turns):
+                if not any(branch_active_mask):
+                    break
+                active_branch_indices = [
+                    branch_idx
+                    for branch_idx, is_active in enumerate(branch_active_mask)
+                    if is_active
+                ]
+                active_env_indices = [
+                    recovery_candidates[branch_idx]
+                    for branch_idx in active_branch_indices
+                ]
+                active_branch_inputs = [
+                    branch_vllm_inputs[branch_idx]
+                    for branch_idx in active_branch_indices
+                ]
+                print(
+                    " [Recovery Branch] "
+                    f"turn={branch_turn}, candidates={len(recovery_candidates)}, "
+                    f"num_active={len(active_branch_indices)}"
+                )
+                branch_actions = vllm_engine.generate(
+                    prompts=active_branch_inputs,
+                    sampling_params=branch_sampling_params,
+                    use_tqdm=False,
+                )
+                branch_state_aux_reward_by_branch_idx = {}
+                branch_predicted_state_by_branch_idx = {}
+                if predicted_state_prompt_enabled:
+                    for branch_idx, act in zip(active_branch_indices, branch_actions):
+                        source_idx = recovery_candidates[branch_idx]
+                        predicted_state = parse_predicted_navigation_state(
+                            act.outputs[0].text
+                        )
+                        branch_predicted_state_by_branch_idx[branch_idx] = predicted_state
+                        score = score_predicted_navigation_state(
+                            predicted_state=predicted_state,
+                            oracle_state=branch_current_navigation_state_list[
+                                branch_idx
+                            ],
+                            reward_scale=state_aux_scale,
+                            invalid_penalty=state_aux_invalid_penalty,
+                        )
+                        state_prediction_steps_list[source_idx] += 1
+                        state_prediction_valid_list[source_idx] += int(score.valid)
+                        state_prediction_comparable_list[source_idx] += int(
+                            score.comparable
+                        )
+                        state_progress_correct_list[
+                            source_idx
+                        ] += score.progress_correct
+                        state_clause_correct_list[source_idx] += score.clause_correct
+                        state_route_offset_correct_list[
+                            source_idx
+                        ] += score.route_offset_correct
+                        state_target_direction_correct_list[
+                            source_idx
+                        ] += score.target_direction_correct
+                        state_stop_readiness_correct_list[
+                            source_idx
+                        ] += score.stop_readiness_correct
+                        state_aux_reward_list[source_idx] += score.aux_reward
+                        if state_aux_enabled and not is_validate:
+                            branch_state_aux_reward_by_branch_idx[branch_idx] = (
+                                score.aux_reward
+                            )
+                if pg.is_first_rank:
+                    branch_results = env.step(active_env_indices, branch_actions)
+                else:
+                    branch_results = None
+                branch_results = pg.broadcast_object(branch_results)
+                branch_observations, branch_rewards, branch_dones, branch_infos = branch_results
+
+                for (
+                    branch_idx,
+                    obs,
+                    act,
+                    rew,
+                    done,
+                    info,
+                ) in zip(
+                    active_branch_indices,
+                    branch_observations,
+                    branch_actions,
+                    branch_rewards,
+                    branch_dones,
+                    branch_infos,
+                ):
+                    response_token_ids = torch.tensor(
+                        act.outputs[0].token_ids,
+                        dtype=torch.int64,
+                        device=branch_running_states[branch_idx].device,
+                    )
+                    if response_token_ids.numel() == 0:
+                        raise RuntimeError("Recovery branch generated an empty response")
+                    branch_running_states[branch_idx] = torch.cat(
+                        [branch_running_states[branch_idx], response_token_ids]
+                    )
+                    branch_vllm_inputs[branch_idx]["prompt_token_ids"] = _concat_vllm_input(
+                        branch_vllm_inputs[branch_idx]["prompt_token_ids"],
+                        response_token_ids,
+                        tokenizer=tokenizer,
+                    )
+
+                    action_reward = torch.zeros_like(
+                        response_token_ids,
+                        dtype=torch.float,
+                        device=branch_reward_tensor_list[branch_idx].device,
+                    )
+                    action_reward[-1] += rew
+                    if branch_idx in branch_state_aux_reward_by_branch_idx:
+                        action_reward[-1] += float(
+                            branch_state_aux_reward_by_branch_idx[branch_idx]
+                        )
+                    if predicted_state_prompt_enabled:
+                        source_idx = recovery_candidates[branch_idx]
+                        parsed_actions = [str(action) for action in info.get("actions", [])]
+                        consistency = evaluate_state_action_consistency(
+                            predicted_state=branch_predicted_state_by_branch_idx.get(
+                                branch_idx,
+                                {},
+                            ),
+                            actions=parsed_actions,
+                            previous_clause_idx=last_predicted_clause_idx_list[
+                                source_idx
+                            ],
+                            scale=state_consistency_scale,
+                            clause_mono_scale=state_consistency_clause_mono_scale,
+                        )
+                        if state_consistency_enabled and not is_validate:
+                            action_reward[-1] += consistency.reward
+                        state_consistency_wrong_stop_list[
+                            source_idx
+                        ] += consistency.wrong_stop_by_stop_readiness
+                        state_consistency_premature_stop_list[
+                            source_idx
+                        ] += consistency.premature_stop_by_clause
+                        state_consistency_direction_mismatch_list[
+                            source_idx
+                        ] += consistency.target_direction_action_mismatch
+                        state_consistency_clause_regression_list[
+                            source_idx
+                        ] += consistency.clause_regression
+                        state_consistency_reward_list[source_idx] += consistency.reward
+                        if branch_predicted_state_by_branch_idx.get(
+                            branch_idx,
+                            {},
+                        ).get("clause_valid"):
+                            last_predicted_clause_idx_list[source_idx] = int(
+                                branch_predicted_state_by_branch_idx[branch_idx].get(
+                                    "clause_idx",
+                                    0,
+                                )
+                            )
+                    branch_reward_tensor_list[branch_idx] = torch.cat(
+                        [branch_reward_tensor_list[branch_idx], action_reward]
+                    )
+                    branch_last_action_reward_index[branch_idx] = (
+                        branch_reward_tensor_list[branch_idx].shape[-1] - 1
+                    )
+                    action_mask = torch.ones_like(
+                        response_token_ids,
+                        dtype=torch.int64,
+                        device=branch_running_action_masks[branch_idx].device,
+                    )
+                    branch_running_action_masks[branch_idx] = torch.cat(
+                        [branch_running_action_masks[branch_idx], action_mask]
+                    )
+                    branch_running_attn_masks[branch_idx] = torch.cat(
+                        [branch_running_attn_masks[branch_idx], action_mask]
+                    )
+                    branch_info_list[branch_idx] = info
+
+                    if info["task_success"]:
+                        branch_task_success[branch_idx] = True
+                        if not done:
+                            raise RuntimeError("Successful recovery branch must terminate")
+                    if done:
+                        branch_active_mask[branch_idx] = False
+                        continue
+
+                    branch_tool_call_cnt_list[branch_idx] += len(info["actions"])
+                    branch_episode_len[branch_idx] += len(info["actions"])
+                    if "prompt_token_ids_vllm" in obs and "prompt_token_ids_model" in obs:
+                        obs_token_ids_vllm = obs["prompt_token_ids_vllm"]
+                        obs_token_ids_model = obs["prompt_token_ids_model"].to(
+                            branch_running_states[branch_idx].device
+                        )
+                        if (
+                            len(branch_vllm_inputs[branch_idx]["prompt_token_ids"])
+                            + len(obs_token_ids_vllm)
+                            >= max_total_length
+                            or branch_running_states[branch_idx].shape[-1]
+                            + len(obs_token_ids_model)
+                            >= max_total_length
+                        ):
+                            branch_active_mask[branch_idx] = False
+                            branch_info_list[branch_idx] = {
+                                **info,
+                                "recovery_rejected_reason": "token_budget",
+                            }
+                            continue
+
+                        branch_vllm_inputs[branch_idx]["prompt_token_ids"] = _concat_vllm_input(
+                            branch_vllm_inputs[branch_idx]["prompt_token_ids"],
+                            obs_token_ids_vllm,
+                            tokenizer=tokenizer,
+                        )
+                        branch_running_states[branch_idx] = torch.cat(
+                            [branch_running_states[branch_idx], obs_token_ids_model]
+                        )
+                        obs_reward = torch.zeros(
+                            len(obs_token_ids_model),
+                            dtype=torch.float,
+                            device=branch_reward_tensor_list[branch_idx].device,
+                        )
+                        branch_reward_tensor_list[branch_idx] = torch.cat(
+                            [branch_reward_tensor_list[branch_idx], obs_reward]
+                        )
+                        obs_mask = torch.zeros(
+                            len(obs_token_ids_model),
+                            dtype=torch.int64,
+                            device=branch_running_action_masks[branch_idx].device,
+                        )
+                        branch_running_action_masks[branch_idx] = torch.cat(
+                            [branch_running_action_masks[branch_idx], obs_mask]
+                        )
+                        branch_running_attn_masks[branch_idx] = torch.cat(
+                            [
+                                branch_running_attn_masks[branch_idx],
+                                torch.ones_like(obs_mask),
+                            ]
+                        )
+                        mm_data = obs.get("multi_modal_data", {})
+                        if "image" in mm_data:
+                            branch_vllm_inputs[branch_idx].setdefault(
+                                "multi_modal_data", {"image": []}
+                            )
+                            branch_vllm_inputs[branch_idx]["multi_modal_data"].setdefault(
+                                "image", []
+                            )
+                            branch_vllm_inputs[branch_idx]["multi_modal_data"]["image"] += mm_data[
+                                "image"
+                            ]
+                        mm_input = obs.get("multi_modal_inputs", {})
+                        if mm_input:
+                            branch_mm_input_list[branch_idx] = _merge_multi_modal_inputs(
+                                branch_mm_input_list[branch_idx],
+                                mm_input,
+                            )
+                    if info.get("navigation_state"):
+                        branch_current_navigation_state_list[branch_idx] = info[
+                            "navigation_state"
+                        ]
+
+            unfinished_branch_indices = [
+                branch_idx
+                for branch_idx, is_active in enumerate(branch_active_mask)
+                if is_active
+            ]
+            if unfinished_branch_indices:
+                unfinished_env_indices = [
+                    recovery_candidates[branch_idx]
+                    for branch_idx in unfinished_branch_indices
+                ]
+                if pg.is_first_rank:
+                    endpoint_results = env.finalize(unfinished_env_indices)
+                else:
+                    endpoint_results = None
+                endpoint_results = pg.broadcast_object(endpoint_results)
+                endpoint_rewards, endpoint_dones, endpoint_infos = endpoint_results
+                for branch_idx, rew, done, info in zip(
+                    unfinished_branch_indices,
+                    endpoint_rewards,
+                    endpoint_dones,
+                    endpoint_infos,
+                ):
+                    if not done:
+                        raise RuntimeError("Recovery endpoint stop must terminate the environment")
+                    reward_index = branch_last_action_reward_index[branch_idx]
+                    if reward_index is None:
+                        raise RuntimeError(
+                            "Recovery endpoint stop has no sampled action to credit"
+                        )
+                    branch_reward_tensor_list[branch_idx][reward_index] += rew
+                    branch_task_success[branch_idx] = bool(info["task_success"])
+                    branch_info_list[branch_idx] = {
+                        **info,
+                        "recovery_forced_endpoint_stop": True,
+                    }
+                    branch_active_mask[branch_idx] = False
+
+            min_reward_improvement = float(
+                recovery_cfg.get("min_reward_improvement", 1e-6)
+            )
+            accept_success_only = bool(recovery_cfg.get("accept_success_only", True))
+            sgca_pair_retention_cfg = recovery_cfg.get(
+                "counterfactual_preference", {}
+            ).get("pair_retention", {})
+            sgca_pair_retention_enabled = sgca_enabled and bool(
+                sgca_pair_retention_cfg.get("enable", True)
+            )
+            sgca_reserved_pair_slots = set()
+            sgca_protected_pair_sources = set(recovery_candidates)
+            for branch_idx, idx in enumerate(recovery_candidates):
+                original_score = float(reward_tensor_list[idx].sum().item())
+                branch_start_distance = float(
+                    branch_snapshots[branch_idx]["distance_to_goal"]
+                )
+                branch_final_distance = branch_info_list[branch_idx].get(
+                    "distance_to_goal"
+                )
+                branch_success = bool(branch_task_success[branch_idx])
+                local_bonus_cfg = recovery_cfg.get("local_bonus", {})
+                local_bonus = 0.0
+                if (
+                    bool(local_bonus_cfg.get("enable", False))
+                    and branch_final_distance is not None
+                ):
+                    local_bonus = compute_local_recovery_bonus(
+                        branch_start_distance=branch_start_distance,
+                        branch_final_distance=float(branch_final_distance),
+                        scale=float(local_bonus_cfg.get("scale", 1.0)),
+                        normalization_m=float(
+                            local_bonus_cfg.get("normalization_m", 2.0)
+                        ),
+                        clip_value=float(local_bonus_cfg.get("clip_value", 1.0)),
+                        min_improvement_m=float(
+                            local_bonus_cfg.get("min_improvement_m", 0.5)
+                        ),
+                    )
+                    if local_bonus > 0:
+                        # The forced endpoint stop is not a policy action. Credit
+                        # the last sampled recovery action instead.
+                        reward_index = branch_last_action_reward_index[branch_idx]
+                        if reward_index is None:
+                            raise RuntimeError(
+                                "Recovery bonus has no sampled action to credit"
+                            )
+                        branch_reward_tensor_list[branch_idx][reward_index] += local_bonus
+
+                regret_bonus_cfg = recovery_cfg.get("regret_reduction_bonus", {})
+                regret_reduction_bonus = 0.0
+                if (
+                    bool(regret_bonus_cfg.get("enable", False))
+                    and branch_final_distance is not None
+                ):
+                    regret_reduction_bonus = compute_regret_reduction_bonus(
+                        branch_start_distance=branch_start_distance,
+                        original_final_distance=float(
+                            recovery_records[idx]["final_info"]["distance_to_goal"]
+                        ),
+                        branch_final_distance=float(branch_final_distance),
+                        scale=float(regret_bonus_cfg.get("scale", 0.5)),
+                        normalization_m=float(
+                            regret_bonus_cfg.get("normalization_m", 2.0)
+                        ),
+                        clip_value=float(
+                            regret_bonus_cfg.get("clip_value", 1.0)
+                        ),
+                        min_improvement_m=float(
+                            regret_bonus_cfg.get("min_improvement_m", 0.5)
+                        ),
+                        max_prefix_regression_m=float(
+                            regret_bonus_cfg.get(
+                                "max_prefix_regression_m",
+                                1.0,
+                            )
+                        ),
+                    )
+
+                sgca_original_cf_score = None
+                sgca_branch_cf_score = None
+                sgca_preference_bonus = 0.0
+                sgca_preference_advantage = 0.0
+                sgca_original_penalty = 0.0
+                sgca_preference_signal = None
+                preference_delta = 0.0
+                sgca_preference_cfg = recovery_cfg.get("counterfactual_preference", {})
+                suffix_credit_cfg = sgca_preference_cfg.get("suffix_credit", {})
+                sgca_suffix_credit_enabled = bool(
+                    sgca_enabled and suffix_credit_cfg.get("enable", False)
+                )
+                sgca_suffix_credit_decay = float(
+                    suffix_credit_cfg.get("decay", 0.9)
+                )
+                sgca_suffix_credit_normalize = bool(
+                    suffix_credit_cfg.get("normalize", True)
+                )
+                sgca_suffix_credit_max_tokens = int(
+                    suffix_credit_cfg.get("max_tokens", 256)
+                )
+                sgca_suffix_credit_tokens = 0
+                sgca_suffix_credit_applied = False
+                if (
+                    sgca_enabled
+                    and bool(sgca_preference_cfg.get("enable", True))
+                    and branch_final_distance is not None
+                ):
+                    start_state = branch_snapshots[branch_idx].get(
+                        "navigation_state",
+                        {},
+                    )
+                    original_final_info = recovery_records[idx]["final_info"]
+                    original_horizon_steps = max(
+                        0,
+                        int(original_final_info.get("env_local_step", 0))
+                        - int(branch_snapshots[branch_idx]["env_local_step"]),
+                    )
+                    branch_horizon_steps = max(
+                        0,
+                        int(branch_info_list[branch_idx].get("env_local_step", 0))
+                        - int(branch_snapshots[branch_idx]["env_local_step"]),
+                    )
+                    original_cf = compute_counterfactual_suffix_score(
+                        start_distance=branch_start_distance,
+                        final_distance=float(
+                            original_final_info["distance_to_goal"]
+                        ),
+                        start_state=start_state,
+                        final_state=original_final_info.get(
+                            "navigation_state",
+                            {},
+                        ),
+                        task_success=bool(task_success_list[idx]),
+                        end_reason=str(original_final_info.get("end_reason", "")),
+                        horizon_steps=original_horizon_steps,
+                        alpha_goal=float(
+                            sgca_preference_cfg.get("alpha_goal", 1.0)
+                        ),
+                        beta_route=float(
+                            sgca_preference_cfg.get("beta_route", 0.7)
+                        ),
+                        gamma_progress=float(
+                            sgca_preference_cfg.get("gamma_progress", 0.5)
+                        ),
+                        delta_stop=float(
+                            sgca_preference_cfg.get("delta_stop", 0.3)
+                        ),
+                        eta_wrong_stop=float(
+                            sgca_preference_cfg.get("eta_wrong_stop", 0.5)
+                        ),
+                        mu_loop=float(sgca_preference_cfg.get("mu_loop", 0.3)),
+                        semantic_progress_weight=float(
+                            sgca_preference_cfg.get("semantic_progress_weight", 0.0)
+                        ),
+                    )
+                    branch_cf = compute_counterfactual_suffix_score(
+                        start_distance=branch_start_distance,
+                        final_distance=float(branch_final_distance),
+                        start_state=start_state,
+                        final_state=branch_info_list[branch_idx].get(
+                            "navigation_state",
+                            {},
+                        ),
+                        task_success=branch_success,
+                        end_reason=str(
+                            branch_info_list[branch_idx].get("end_reason", "")
+                        ),
+                        horizon_steps=branch_horizon_steps,
+                        alpha_goal=float(
+                            sgca_preference_cfg.get("alpha_goal", 1.0)
+                        ),
+                        beta_route=float(
+                            sgca_preference_cfg.get("beta_route", 0.7)
+                        ),
+                        gamma_progress=float(
+                            sgca_preference_cfg.get("gamma_progress", 0.5)
+                        ),
+                        delta_stop=float(
+                            sgca_preference_cfg.get("delta_stop", 0.3)
+                        ),
+                        eta_wrong_stop=float(
+                            sgca_preference_cfg.get("eta_wrong_stop", 0.5)
+                        ),
+                        mu_loop=float(sgca_preference_cfg.get("mu_loop", 0.3)),
+                        semantic_progress_weight=float(
+                            sgca_preference_cfg.get("semantic_progress_weight", 0.0)
+                        ),
+                    )
+                    sgca_original_cf_score = original_cf.to_dict()
+                    sgca_branch_cf_score = branch_cf.to_dict()
+                    sgca_semantic_progress_gain_original_list[
+                        idx
+                    ] = original_cf.semantic_progress_gain
+                    sgca_semantic_progress_gain_recovery_list[
+                        idx
+                    ] = branch_cf.semantic_progress_gain
+                    sgca_semantic_progress_delta_list[idx] = (
+                        branch_cf.semantic_progress_gain
+                        - original_cf.semantic_progress_gain
+                    )
+                    signal = compute_counterfactual_preference_signal(
+                        original_score=original_cf.total,
+                        recovery_score=branch_cf.total,
+                        scale=float(sgca_preference_cfg.get("scale", 0.5)),
+                        normalization=float(
+                            sgca_preference_cfg.get("normalization", 2.0)
+                        ),
+                        clip_value=float(
+                            sgca_preference_cfg.get("clip_value", 1.0)
+                        ),
+                        min_margin=float(
+                            sgca_preference_cfg.get("min_margin", 0.1)
+                        ),
+                        negative_scale=float(
+                            sgca_preference_cfg.get("negative_scale", 0.5)
+                        ),
+                    )
+                    sgca_preference_signal = signal.to_dict()
+                    preference_delta = signal.delta
+                    sgca_preference_advantage = signal.branch_advantage
+                    sgca_original_penalty = signal.original_penalty
+                    # Backward-compatible name for old dashboards.  It is now
+                    # the bounded suffix-level preference advantage, not an
+                    # unconditioned reward bonus.
+                    sgca_preference_bonus = sgca_preference_advantage
+                    sgca_counterfactual_delta_list[idx] = preference_delta
+                    sgca_preference_bonus_list[idx] = sgca_preference_bonus
+                    sgca_preference_advantage_list[idx] = sgca_preference_advantage
+                    sgca_preference_margin_hit_list[idx] = float(
+                        bool(sgca_preference_signal["triggered"])
+                    )
+
+                sgca_last_token_advantage = sgca_preference_advantage
+                if (
+                    sgca_suffix_credit_enabled
+                    and sgca_preference_signal is not None
+                    and bool(sgca_preference_signal["triggered"])
+                    and sgca_preference_advantage > 0.0
+                ):
+                    suffix_start_index = int(
+                        branch_snapshots[branch_idx]["reward_tensor"].shape[-1]
+                    )
+                    sgca_suffix_credit_tokens = _apply_suffix_level_signal(
+                        reward_tensor=branch_reward_tensor_list[branch_idx],
+                        action_mask=branch_running_action_masks[branch_idx],
+                        start_index=suffix_start_index,
+                        total_signal=sgca_preference_advantage,
+                        decay=sgca_suffix_credit_decay,
+                        normalize=sgca_suffix_credit_normalize,
+                        max_tokens=sgca_suffix_credit_max_tokens,
+                    )
+                    sgca_suffix_credit_applied = sgca_suffix_credit_tokens > 0
+                    if sgca_suffix_credit_applied:
+                        sgca_last_token_advantage = 0.0
+                        sgca_suffix_credit_tokens_list[idx] = (
+                            sgca_suffix_credit_tokens
+                        )
+                        sgca_suffix_credit_applied_list[idx] = 1.0
+
+                # All local signals score the same recovery suffix. Use the
+                # strongest bounded signal rather than summing them, keeping the
+                # intervention
+                # bounded relative to the main success reward.
+                selected_recovery_bonus = max(
+                    local_bonus,
+                    regret_reduction_bonus,
+                    sgca_last_token_advantage,
+                )
+                if selected_recovery_bonus > local_bonus:
+                    reward_index = branch_last_action_reward_index[branch_idx]
+                    if reward_index is None:
+                        raise RuntimeError(
+                            "Recovery bonus has no sampled action to credit"
+                        )
+                    branch_reward_tensor_list[branch_idx][reward_index] += (
+                        selected_recovery_bonus - local_bonus
+                    )
+
+                branch_score = float(
+                    branch_reward_tensor_list[branch_idx].sum().item()
+                )
+                recovery_branch_success_list[idx] = branch_success
+                recovery_successful_branches_list[idx] = int(branch_success)
+                if branch_final_distance is not None:
+                    recovery_regret_reduction_list[idx] = float(
+                        recovery_records[idx]["final_info"]["distance_to_goal"]
+                    ) - float(branch_final_distance)
+                branch_final_step = branch_info_list[branch_idx].get(
+                    "env_local_step"
+                )
+                if branch_final_step is not None:
+                    recovery_extra_steps_list[idx] = max(
+                        0,
+                        int(branch_final_step)
+                        - int(branch_snapshots[branch_idx]["env_local_step"]),
+                    )
+                accepted = branch_score > original_score + min_reward_improvement
+                if sgca_enabled:
+                    accepted = bool(
+                        sgca_preference_signal is not None
+                        and sgca_preference_signal["triggered"]
+                    )
+                if accept_success_only:
+                    accepted = accepted and branch_success
+
+                recovery_metadata = {
+                    "trigger": recovery_records[idx]["decision"],
+                    "branch_start_step": branch_snapshots[branch_idx]["env_local_step"],
+                    "branch_start_turn": branch_snapshots[branch_idx]["env_local_turn"],
+                    "branch_start_distance": branch_start_distance,
+                    "branch_final_distance": branch_final_distance,
+                    "branch_distance_improvement": (
+                        branch_start_distance - float(branch_final_distance)
+                        if branch_final_distance is not None
+                        else None
+                    ),
+                    "local_recovery_bonus": local_bonus,
+                    "regret_reduction_bonus": regret_reduction_bonus,
+                    "sgca_preference_advantage": sgca_preference_advantage,
+                    "sgca_original_penalty": sgca_original_penalty,
+                    "sgca_preference_signal": sgca_preference_signal,
+                    "sgca_preference_bonus": sgca_preference_bonus,
+                    "sgca_suffix_credit_enabled": sgca_suffix_credit_enabled,
+                    "sgca_suffix_credit_tokens": sgca_suffix_credit_tokens,
+                    "sgca_suffix_credit_applied": sgca_suffix_credit_applied,
+                    "sgca_original_cf_score": sgca_original_cf_score,
+                    "sgca_branch_cf_score": sgca_branch_cf_score,
+                    "selected_recovery_bonus": selected_recovery_bonus,
+                    "branch_temperature": branch_temperature,
+                    "original_reward": original_score,
+                    "branch_reward": branch_score,
+                    "branch_success": branch_success,
+                    "attempted_branches": 1,
+                    "successful_branches": int(branch_success),
+                    "regret_reduction_m": recovery_regret_reduction_list[idx],
+                    "extra_simulator_steps": recovery_extra_steps_list[idx],
+                    "accepted": accepted,
+                }
+                if accepted:
+                    insertion_idx = idx
+                    if sgca_pair_retention_enabled:
+                        insertion_idx = _select_sgca_pair_insertion_target(
+                            source_idx=idx,
+                            rollout_n=sampling_params.n,
+                            task_success_list=task_success_list,
+                            reward_tensor_list=reward_tensor_list,
+                            protected_indices=sgca_protected_pair_sources,
+                            reserved_indices=sgca_reserved_pair_slots,
+                        )
+                    pair_retained = insertion_idx != idx
+                    if pair_retained:
+                        sgca_reserved_pair_slots.add(insertion_idx)
+                        sgca_pair_retained_list[idx] = 1.0
+                        if sgca_original_penalty > 0.0:
+                            if sgca_suffix_credit_enabled:
+                                suffix_start_index = int(
+                                    branch_snapshots[branch_idx][
+                                        "reward_tensor"
+                                    ].shape[-1]
+                                )
+                                penalty_tokens = _apply_suffix_level_signal(
+                                    reward_tensor=reward_tensor_list[idx],
+                                    action_mask=running_action_masks[idx],
+                                    start_index=suffix_start_index,
+                                    total_signal=-sgca_original_penalty,
+                                    decay=sgca_suffix_credit_decay,
+                                    normalize=sgca_suffix_credit_normalize,
+                                    max_tokens=sgca_suffix_credit_max_tokens,
+                                )
+                                sgca_suffix_credit_tokens_list[idx] += penalty_tokens
+                            else:
+                                reward_tensor_list[idx][-1] -= sgca_original_penalty
+                            sgca_original_penalty_list[idx] = sgca_original_penalty
+                        recovery_triggered_list[insertion_idx] = False
+                        recovery_accepted_list[insertion_idx] = False
+                        recovery_branch_success_list[insertion_idx] = False
+                        recovery_attempted_branches_list[insertion_idx] = 0
+                        recovery_successful_branches_list[insertion_idx] = 0
+                        recovery_regret_reduction_list[insertion_idx] = 0.0
+                        recovery_extra_steps_list[insertion_idx] = 0
+                        recovery_original_failed_list[insertion_idx] = False
+                        sgca_hard_score_list[insertion_idx] = 0.0
+                        sgca_route_offset_risk_list[insertion_idx] = 0.0
+                        sgca_preference_bonus_list[insertion_idx] = 0.0
+                        sgca_counterfactual_delta_list[insertion_idx] = 0.0
+                        sgca_preference_advantage_list[insertion_idx] = 0.0
+                        sgca_original_penalty_list[insertion_idx] = 0.0
+                        sgca_preference_margin_hit_list[insertion_idx] = 0.0
+                        sgca_pair_retained_list[insertion_idx] = 0.0
+                        sgca_suffix_credit_tokens_list[insertion_idx] = 0
+                        sgca_suffix_credit_applied_list[insertion_idx] = 0.0
+                        _reset_rollout_diagnostics(insertion_idx)
+                        source_metadata = {
+                            **recovery_metadata,
+                            "paired_role": "original_counterfactual",
+                            "paired_recovery_slot": insertion_idx,
+                        }
+                        info_list[idx] = {
+                            **info_list[idx],
+                            "recovery_sampling": source_metadata,
+                        }
+                    recovery_metadata = {
+                        **recovery_metadata,
+                        "paired_role": (
+                            "recovery_counterfactual"
+                            if pair_retained
+                            else "recovery_replacement"
+                        ),
+                        "paired_original_slot": idx,
+                        "paired_recovery_slot": insertion_idx,
+                        "pair_retained": pair_retained,
+                    }
+                    recovery_accepted_list[idx] = True
+                    running_states[insertion_idx] = branch_running_states[branch_idx]
+                    running_action_masks[insertion_idx] = branch_running_action_masks[
+                        branch_idx
+                    ]
+                    running_attn_masks[insertion_idx] = branch_running_attn_masks[
+                        branch_idx
+                    ]
+                    reward_tensor_list[insertion_idx] = branch_reward_tensor_list[
+                        branch_idx
+                    ]
+                    mm_input_list[insertion_idx] = branch_mm_input_list[branch_idx]
+                    tool_call_cnt_list[insertion_idx] = branch_tool_call_cnt_list[
+                        branch_idx
+                    ]
+                    task_success_list[insertion_idx] = branch_success
+                    episode_len[insertion_idx] = branch_episode_len[branch_idx]
+                    info_list[insertion_idx] = {
+                        **branch_info_list[branch_idx],
+                        "recovery_sampling": recovery_metadata,
+                    }
+                else:
+                    info_list[idx] = {
+                        **info_list[idx],
+                        "recovery_sampling": recovery_metadata,
+                    }
+
+    # perform dynamic sampling if no trajectory in the group successfully reaches the goal
+    if (
+        not is_validate
+        and not state_action_il_enabled
+        and config.agent.get('enable_dynamic_sampling', False)
+    ):
+        max_sample_attempts = int(config.agent.get('max_sample_attempts'))
+        assert max_sample_attempts > 0
+        n_attempts = 0
+        while n_attempts < max_sample_attempts:
+            n_attempts += 1
+            group_success_tensor = torch.tensor(task_success_list, dtype=int).reshape(batch_size, sampling_params.n)
+            group_success_count = group_success_tensor.sum(dim=1)
+            group_recovery_accepted_tensor = torch.tensor(
+                recovery_accepted_list,
+                dtype=int,
+            ).reshape(batch_size, sampling_params.n)
+            group_recovery_accepted_count = (
+                group_recovery_accepted_tensor.sum(dim=1)
+            )
+            groups_need_resample = torch.where(
+                (group_success_count < 1)
+                & (group_recovery_accepted_count < 1)
+            )[0]
+            if len(groups_need_resample) <= 0:
+                break
+            ds_prompts = prompts[groups_need_resample]
+            ds_vllm_inputs = [vllm_inputs[i] for i in groups_need_resample]
+            ds_multi_modal_inputs = [multi_modal_inputs[i] for i in groups_need_resample]
+
+            ds_observations, ds_rewards, ds_dones, ds_infos = env.reset(ds_prompts, ds_vllm_inputs, n=sampling_params.n)
+
+            ds_vllm_input_list = []
+            ds_running_states = []
+            ds_running_action_masks = []
+            ds_running_attn_masks = []
+            ds_reward_tensor_list = []
+            ds_active_mask = []
+            ds_mm_input_list = []
+            ds_tool_call_cnt_list = []
+            ds_task_success_list = []
+            ds_info_list = []
+            ds_episode_len = []
+            
+            for i in range(len(groups_need_resample)):
+                for _ in range(sampling_params.n):
+                    ds_vllm_input_list.append(deepcopy(ds_vllm_inputs[i]))
+                    prompt_ids = ds_prompts.batch['input_ids'][i, :].clone()
+                    ds_running_states.append(prompt_ids)
+                    prompt_mask = ds_prompts.batch['attention_mask'][i, :].clone()
+                    ds_running_action_masks.append(prompt_mask)
+                    ds_running_attn_masks.append(prompt_mask)
+                    reward_tensor = torch.zeros_like(prompt_ids, dtype=torch.float)
+                    ds_reward_tensor_list.append(reward_tensor)
+                    ds_active_mask.append(True)
+                    ds_mm_input_list.append(deepcopy(ds_multi_modal_inputs[i]))
+                    ds_tool_call_cnt_list.append(0)
+                    ds_task_success_list.append(False)
+                    ds_info_list.append({})
+        
+                    n_history_actions = len(ds_prompts[i].non_tensor_batch.get('history_actions'))
+                    ds_episode_len.append(n_history_actions)
+                
+            # handle gt actions
+            for idx, obs in enumerate(ds_observations):
+                assert 'prompt_token_ids_vllm' in obs.keys() and 'prompt_token_ids_model' in obs.keys()
+                obs_token_ids_vllm = obs['prompt_token_ids_vllm']
+                obs_token_ids_model = obs['prompt_token_ids_model'].to(ds_running_states[idx].device)
+
+                if len(ds_vllm_input_list[idx]['prompt_token_ids']) + len(obs_token_ids_vllm) >= max_total_length:
+                    assert False
+                if ds_running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+                    assert False
+
+                ds_vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+                    ds_vllm_input_list[idx]['prompt_token_ids'], 
+                    obs_token_ids_vllm,
+                    tokenizer=tokenizer,
+                )
+                
+                ds_running_states[idx] = torch.cat([ds_running_states[idx], obs_token_ids_model])
+                obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=ds_reward_tensor_list[idx].device)
+                ds_reward_tensor_list[idx] = torch.cat([ds_reward_tensor_list[idx], obs_reward], dim=-1)
+               
+                if not config.agent.get('unmask_gt_actions', False):
+                    obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=ds_running_action_masks[idx].device)
+                    ds_running_action_masks[idx] = torch.cat([ds_running_action_masks[idx], obs_mask])
+                else:
+                    ds_running_action_masks[idx] = torch.cat([ds_running_action_masks[idx], obs["response_mask"].to(ds_running_action_masks[idx].device)])
+
+                if rbs_pair_enabled:
+                    source_group = int(
+                        groups_need_resample[idx // sampling_params.n]
+                    )
+                    source_idx = (
+                        source_group * sampling_params.n
+                        + idx % sampling_params.n
+                    )
+                    expected_prefix_tokens = replay_prefix_token_count_list[
+                        source_idx
+                    ]
+                    if len(obs_token_ids_model) != expected_prefix_tokens:
+                        raise RuntimeError(
+                            "Dynamic replay prefix length changed across resets: "
+                            f"expected={expected_prefix_tokens} "
+                            f"actual={len(obs_token_ids_model)}"
+                        )
+                    if torch.any(
+                        ds_running_action_masks[idx][
+                            -len(obs_token_ids_model):
+                        ]
+                        != 0
+                    ):
+                        raise RuntimeError(
+                            "Dynamic replay prefix entered the policy mask"
+                        )
+                
+                attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=ds_running_attn_masks[idx].device)
+                ds_running_attn_masks[idx] = torch.cat([ds_running_attn_masks[idx], attn_mask])                
+
+                mm_data = obs.get('multi_modal_data', {})
+                if 'image' in mm_data.keys():
+                    if 'multi_modal_data' not in ds_vllm_input_list[idx].keys():
+                        ds_vllm_input_list[idx]['multi_modal_data'] = {"image": []}
+                    if 'image' not in ds_vllm_input_list[idx]['multi_modal_data'].keys():
+                        ds_vllm_input_list[idx]['multi_modal_data']['image'] = []
+                    ds_vllm_input_list[idx]['multi_modal_data']['image'] += mm_data['image']
+
+
+                mm_input = obs.get('multi_modal_inputs', {})
+                if mm_input:
+                    ds_mm_input_list[idx] = _merge_multi_modal_inputs(ds_mm_input_list[idx], mm_input)
+
+                if ds_running_states[idx].shape[-1] >= max_total_length or len(ds_vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+                    assert False
+                    
+            for step in range(config.agent.max_turn_budget + 1):
+                print(f' [Trajectory Rollout (Dynamic Sampling #{n_attempts})] turn={step}, bz={len(groups_need_resample)}, n={sampling_params.n}, num_active={sum(ds_active_mask)}')
+                if sum(ds_active_mask) == 0:
+                    break
+
+                ds_active_indices = [idx for idx, is_active in enumerate(ds_active_mask) if is_active]
+                ds_active_vllm_inputs = [vinput for vinput, is_active in zip(ds_vllm_input_list, ds_active_mask) if is_active]
+                ds_actions = vllm_engine.generate(
+                    prompts=ds_active_vllm_inputs,
+                    sampling_params=agent_sampling_params,
+                    use_tqdm=False
+                )
+                if pg.is_first_rank:
+                    obs_results = env.step(ds_active_indices, ds_actions)
+                else:
+                    obs_results = None
+                obs_results = pg.broadcast_object(obs_results)
+                ds_observations, ds_rewards, ds_dones, ds_infos = obs_results
+               
+                for idx, obs, act, rew, done, info in zip(ds_active_indices, ds_observations, ds_actions, ds_rewards, ds_dones, ds_infos):
+                    # process response token ids
+                    response_token_ids = torch.tensor(act.outputs[0].token_ids, dtype=torch.int64, device=ds_running_states[idx].device)
+                    ds_running_states[idx] = torch.cat([ds_running_states[idx], response_token_ids])
+                    ds_vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+                        ds_vllm_input_list[idx]['prompt_token_ids'], 
+                        response_token_ids,
+                        tokenizer=tokenizer,
+                    )
+
+                    action_reward = torch.zeros_like(response_token_ids, dtype=torch.float, device=ds_reward_tensor_list[idx].device)
+                    ds_reward_tensor_list[idx] = torch.cat([ds_reward_tensor_list[idx], action_reward])
+                    ds_reward_tensor_list[idx][-1] += rew
+
+                    action_mask = torch.ones_like(response_token_ids, dtype=torch.int64, device=ds_running_action_masks[idx].device)
+                    ds_running_action_masks[idx] = torch.cat([ds_running_action_masks[idx], action_mask])
+                    ds_running_attn_masks[idx] = torch.cat([ds_running_attn_masks[idx], action_mask])
+
+                    # Ensure the last token is not obs
+                    if ds_running_states[idx].shape[-1] >= max_total_length or len(ds_vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+                        assert False
+                    
+                    if info['task_success']:
+                        ds_task_success_list[idx] = True
+                        assert done
+
+                    if done:
+                        ds_active_mask[idx] = False
+                        ds_info_list[idx] = {
+                            **info,
+                            "from_dynamic_sampling": True,
+                            "is_dynamic_sampling": True,
+                        }
+                        continue
+
+                    ds_tool_call_cnt_list[idx] += len(info['actions'])
+                    ds_episode_len[idx] += len(info['actions'])
+
+                    # process obs tokens and images
+                    if 'prompt_token_ids_vllm' in obs.keys() and 'prompt_token_ids_model' in obs.keys():
+                        obs_token_ids_vllm = obs['prompt_token_ids_vllm']
+                        obs_token_ids_model = obs['prompt_token_ids_model'].to(ds_running_states[idx].device)
+
+                        if len(ds_vllm_input_list[idx]['prompt_token_ids']) + len(obs_token_ids_vllm) >= max_total_length:
+                            assert False
+                        if ds_running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+                            assert False
+                        
+                        ds_vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
+                            ds_vllm_input_list[idx]['prompt_token_ids'], 
+                            obs_token_ids_vllm,
+                            tokenizer=tokenizer,
+                        )
+
+                        ds_running_states[idx] = torch.cat([ds_running_states[idx], obs_token_ids_model])
+                        obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=ds_reward_tensor_list[idx].device)
+                        ds_reward_tensor_list[idx] = torch.cat([ds_reward_tensor_list[idx], obs_reward], dim=-1)
+
+                        obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=ds_running_action_masks[idx].device)
+                        ds_running_action_masks[idx] = torch.cat([ds_running_action_masks[idx], obs_mask])
+                        attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=ds_running_attn_masks[idx].device)
+                        ds_running_attn_masks[idx] = torch.cat([ds_running_attn_masks[idx], attn_mask])
+
+                        mm_data = obs.get('multi_modal_data', {})
+                        if 'image' in mm_data.keys():
+                            if 'multi_modal_data' not in ds_vllm_input_list[idx].keys():
+                                ds_vllm_input_list[idx]['multi_modal_data'] = {"image": []}
+                            ds_vllm_input_list[idx]['multi_modal_data']['image'] += mm_data['image']
+
+                        
+                        mm_input = obs.get('multi_modal_inputs', {})
+                        if mm_input:
+                            ds_mm_input_list[idx] = _merge_multi_modal_inputs(ds_mm_input_list[idx], mm_input)
+
+                    if ds_running_states[idx].shape[-1] >= max_total_length or len(ds_vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
+                        assert False
+                        
+            for i, idx in enumerate(groups_need_resample):
+                group_idx = int(idx)
+                from_range = slice(
+                    group_idx * sampling_params.n,
+                    (group_idx + 1) * sampling_params.n,
+                )
+                to_range = slice(i * sampling_params.n, (i + 1) * sampling_params.n)
+
+                for discarded_idx in range(from_range.start, from_range.stop):
+                    dynamic_resample_rounds_list[discarded_idx] += 1
+                    discarded_sampling_policy_tokens_list[discarded_idx] += int(
+                        running_action_masks[discarded_idx][
+                            int(config.prompt_length):
+                        ].sum().item()
+                    )
+                    discarded_simulator_actions_list[discarded_idx] += int(
+                        info_list[discarded_idx].get("env_local_step", 0)
+                    )
+
+                running_states[from_range] = ds_running_states[to_range]
+                running_action_masks[from_range] = ds_running_action_masks[to_range]
+                running_attn_masks[from_range] = ds_running_attn_masks[to_range]
+                reward_tensor_list[from_range] = ds_reward_tensor_list[to_range]
+                tool_call_cnt_list[from_range] = ds_tool_call_cnt_list[to_range]
+                task_success_list[from_range] = ds_task_success_list[to_range]
+                episode_len[from_range] = ds_episode_len[to_range]
+                info_list[from_range] = ds_info_list[to_range]
+                mm_input_list[from_range] = ds_mm_input_list[to_range]
+                recovery_triggered_list[from_range] = [False] * sampling_params.n
+                recovery_accepted_list[from_range] = [False] * sampling_params.n
+                recovery_branch_success_list[from_range] = [False] * sampling_params.n
+                recovery_attempted_branches_list[from_range] = [0] * sampling_params.n
+                recovery_successful_branches_list[from_range] = [0] * sampling_params.n
+                recovery_regret_reduction_list[from_range] = [0.0] * sampling_params.n
+                recovery_extra_steps_list[from_range] = [0] * sampling_params.n
+                recovery_original_failed_list[from_range] = [
+                    not bool(success)
+                    for success in ds_task_success_list[to_range]
+                ]
+                sgca_hard_score_list[from_range] = [0.0] * sampling_params.n
+                sgca_route_offset_risk_list[from_range] = [0.0] * sampling_params.n
+                sgca_preference_bonus_list[from_range] = [0.0] * sampling_params.n
+                sgca_counterfactual_delta_list[from_range] = [0.0] * sampling_params.n
+                sgca_preference_advantage_list[from_range] = [0.0] * sampling_params.n
+                sgca_original_penalty_list[from_range] = [0.0] * sampling_params.n
+                sgca_preference_margin_hit_list[from_range] = [0.0] * sampling_params.n
+                sgca_pair_retained_list[from_range] = [0.0] * sampling_params.n
+                sgca_suffix_credit_tokens_list[from_range] = [0] * sampling_params.n
+                sgca_suffix_credit_applied_list[from_range] = [0.0] * sampling_params.n
+                state_prediction_steps_list[from_range] = [0] * sampling_params.n
+                state_prediction_valid_list[from_range] = [0] * sampling_params.n
+                state_prediction_comparable_list[from_range] = [0] * sampling_params.n
+                state_progress_correct_list[from_range] = [0.0] * sampling_params.n
+                state_route_offset_correct_list[from_range] = [0.0] * sampling_params.n
+                state_target_direction_correct_list[from_range] = [0.0] * sampling_params.n
+                state_stop_readiness_correct_list[from_range] = [0.0] * sampling_params.n
+                state_aux_reward_list[from_range] = [0.0] * sampling_params.n
+                for reset_idx in range(from_range.start, from_range.stop):
+                    _reset_rollout_diagnostics(reset_idx)
+    
+    # rollout fallback
+    if (
+        not is_validate
+        and not state_action_il_enabled
+        and config.agent.get('enable_fallback', False)
+    ):
+        group_success_tensor = torch.tensor(task_success_list, dtype=int).reshape(batch_size, sampling_params.n)
+        group_success_count = group_success_tensor.sum(dim=1)
+        groups_need_fallback = torch.where(group_success_count < 1)[0]
+        if len(groups_need_fallback) > 0:
+            
+            fb_prompts = prompts[groups_need_fallback]
+            fb_vllm_inputs = [vllm_inputs[i] for i in groups_need_fallback]
+            fb_multi_modal_inputs = [multi_modal_inputs[i] for i in groups_need_fallback]
+
+            fb_observations, fb_rewards, fb_dones, fb_infos = env.reset(fb_prompts, fb_vllm_inputs, n=1)
+
+            fb_running_states = []
+            fb_running_action_masks = []
+            fb_running_attn_masks = []
+            fb_reward_tensor_list = []
+            fb_active_mask = []
+            fb_mm_input_list = []
+            fb_tool_call_cnt_list = []
+            fb_task_success_list = []
+            fb_info_list = []
+            fb_episode_len = []
+            
+            fb_actions_list = []
+
+            for i in range(len(groups_need_fallback)):
+                prompt_ids = fb_prompts.batch['input_ids'][i, :].clone()
+                fb_running_states.append(prompt_ids)
+                prompt_mask = fb_prompts.batch['attention_mask'][i, :].clone()
+                fb_running_action_masks.append(prompt_mask)
+                fb_running_attn_masks.append(prompt_mask)
+                reward_tensor = torch.zeros_like(prompt_ids, dtype=torch.float)
+                fb_reward_tensor_list.append(reward_tensor)
+                fb_active_mask.append(True)
+                fb_mm_input_list.append(deepcopy(fb_multi_modal_inputs[i]))
+                fb_tool_call_cnt_list.append(0)
+                fb_task_success_list.append(False)
+                fb_info_list.append({})
+                
+                n_history_actions = len(fb_prompts[i].non_tensor_batch.get('history_actions'))
+                fb_episode_len.append(n_history_actions)
+                
+                full_gt_actions = fb_prompts[i].non_tensor_batch.get('full_gt_action_seqs')
+                fb_actions = full_gt_actions[n_history_actions:]
+                fb_actions_list.append(fb_actions)
+                assert len(fb_actions) >= 1
+
+            max_total_length = config.prompt_length + config.response_length
+
+            # handle gt actions
+            for idx, obs in enumerate(fb_observations):
+                assert 'prompt_token_ids_model' in obs.keys()
+                obs_token_ids_model = obs['prompt_token_ids_model'].to(fb_running_states[idx].device)
+
+                if fb_running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+                    assert False
+
+                fb_running_states[idx] = torch.cat([fb_running_states[idx], obs_token_ids_model])
+                obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=fb_reward_tensor_list[idx].device)
+                fb_reward_tensor_list[idx] = torch.cat([fb_reward_tensor_list[idx], obs_reward], dim=-1)
+               
+                if not config.agent.get('unmask_gt_actions', False):
+                    obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=fb_running_action_masks[idx].device)
+                    fb_running_action_masks[idx] = torch.cat([fb_running_action_masks[idx], obs_mask])
+                else:
+                    fb_running_action_masks[idx] = torch.cat([fb_running_action_masks[idx], obs["response_mask"].to(fb_running_action_masks[idx].device)])
+                
+                attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=fb_running_attn_masks[idx].device)
+                fb_running_attn_masks[idx] = torch.cat([fb_running_attn_masks[idx], attn_mask])                
+
+                mm_input = obs.get('multi_modal_inputs', {})
+                if mm_input:
+                    fb_mm_input_list[idx] = _merge_multi_modal_inputs(fb_mm_input_list[idx], mm_input)
+
+                if fb_running_states[idx].shape[-1] >= max_total_length:
+                    assert False
+    
+    
+            max_actions_per_step = config.agent.max_actions_per_step
+            action_sep = config.agent.action_sep
+            
+            fb_max_turns = math.ceil(max(len(fb_actions) for fb_actions in fb_actions_list) / max_actions_per_step)
+            assert fb_max_turns <= config.agent.max_turn_budget
+            
+            for step in range(config.agent.max_turn_budget + 1):
+                print(f' [Trajectory Rollout (Fallback)] turn={step}, bz={len(groups_need_fallback)}, n={1}, num_active={sum(fb_active_mask)}')
+
+                if sum(fb_active_mask) == 0:
+                    break
+
+                fb_active_indices = [idx for idx, is_active in enumerate(fb_active_mask) if is_active]
+               
+                # fake vllm generation output                
+                left_bound = step * max_actions_per_step
+                right_bound = left_bound + max_actions_per_step
+                fb_act = [f"{(action_sep + ' ').join(fb_actions_list[idx][left_bound:right_bound])}<|im_end|>" for idx in fb_active_indices]
+                
+                fb_token_ids = [tokenizer.encode(act, add_special_tokens=False) for act in fb_act]
+                fb_actions = [SimpleNamespace(outputs=[SimpleNamespace(token_ids=token_ids, text=act, finish_reason='')]) for act, token_ids in zip(fb_act, fb_token_ids)]
+                
+                obs_results = env.step(fb_active_indices, fb_actions)
+                fb_observations, fb_rewards, fb_dones, fb_infos = obs_results
+
+                for idx, obs, act, rew, done, info in zip(fb_active_indices, fb_observations, fb_actions, fb_rewards, fb_dones, fb_infos):
+                    # process response token ids
+                    response_token_ids = torch.tensor(act.outputs[0].token_ids, dtype=torch.int64, device=fb_running_states[idx].device)
+                    fb_running_states[idx] = torch.cat([fb_running_states[idx], response_token_ids])
+
+                    action_reward = torch.zeros_like(response_token_ids, dtype=torch.float, device=fb_reward_tensor_list[idx].device)
+                    fb_reward_tensor_list[idx] = torch.cat([fb_reward_tensor_list[idx], action_reward])
+                    fb_reward_tensor_list[idx][-1] += rew
+
+                    action_mask = torch.ones_like(response_token_ids, dtype=torch.int64, device=fb_running_action_masks[idx].device)
+                    fb_running_action_masks[idx] = torch.cat([fb_running_action_masks[idx], action_mask])
+                    fb_running_attn_masks[idx] = torch.cat([fb_running_attn_masks[idx], action_mask])
+
+                    # Ensure the last token is not obs
+                    if fb_running_states[idx].shape[-1] >= max_total_length:
+                        assert False
+                    
+                    if info['task_success']:
+                        fb_task_success_list[idx] = True
+                        assert done
+
+                    if done:
+                        fb_active_mask[idx] = False
+                        fb_info_list[idx] = {
+                            **info,
+                            "is_fallback": True,
+                        }
+                        continue
+                    
+                    fb_tool_call_cnt_list[idx] += len(info['actions'])
+                    fb_episode_len[idx] += len(info['actions'])
+
+                    # process obs tokens and images
+                    if 'prompt_token_ids_model' in obs.keys():
+                        obs_token_ids_model = obs['prompt_token_ids_model'].to(fb_running_states[idx].device)
+
+                        if fb_running_states[idx].shape[-1] + len(obs_token_ids_model) >= max_total_length:
+                            assert False
+
+                        fb_running_states[idx] = torch.cat([fb_running_states[idx], obs_token_ids_model])
+                        obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=fb_reward_tensor_list[idx].device)
+                        fb_reward_tensor_list[idx] = torch.cat([fb_reward_tensor_list[idx], obs_reward], dim=-1)
+
+                        obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=fb_running_action_masks[idx].device)
+                        fb_running_action_masks[idx] = torch.cat([fb_running_action_masks[idx], obs_mask])
+                        attn_mask = torch.ones(len(obs_token_ids_model), dtype=torch.int64, device=fb_running_attn_masks[idx].device)
+                        fb_running_attn_masks[idx] = torch.cat([fb_running_attn_masks[idx], attn_mask])
+
+                        mm_input = obs.get('multi_modal_inputs', {})
+                        if mm_input:
+                            fb_mm_input_list[idx] = _merge_multi_modal_inputs(fb_mm_input_list[idx], mm_input)
+
+                    if fb_running_states[idx].shape[-1] >= max_total_length:
+                        assert False
+                                                
+            assert all(fb_task_success_list)
+
+            # Restore the fallback results to the original lists.
+            # Here, we replace the last item in each group that requires a fallback with the corresponding fallback results.
+            for i, idx in enumerate(groups_need_fallback):
+                idx_to_replace = idx * sampling_params.n + (sampling_params.n - 1)
+                running_states[idx_to_replace] = fb_running_states[i]
+                running_action_masks[idx_to_replace] = fb_running_action_masks[i]
+                running_attn_masks[idx_to_replace] = fb_running_attn_masks[i]
+                reward_tensor_list[idx_to_replace] = fb_reward_tensor_list[i]
+                tool_call_cnt_list[idx_to_replace] = fb_tool_call_cnt_list[i]
+                task_success_list[idx_to_replace] = fb_task_success_list[i]
+                episode_len[idx_to_replace] = fb_episode_len[i]
+                info_list[idx_to_replace] = fb_info_list[i]
+                mm_input_list[idx_to_replace] = fb_mm_input_list[i]
+                recovery_triggered_list[idx_to_replace] = False
+                recovery_accepted_list[idx_to_replace] = False
+                recovery_branch_success_list[idx_to_replace] = False
+                recovery_attempted_branches_list[idx_to_replace] = 0
+                recovery_successful_branches_list[idx_to_replace] = 0
+                recovery_regret_reduction_list[idx_to_replace] = 0.0
+                recovery_extra_steps_list[idx_to_replace] = 0
+                recovery_original_failed_list[idx_to_replace] = False
+                sgca_hard_score_list[idx_to_replace] = 0.0
+                sgca_route_offset_risk_list[idx_to_replace] = 0.0
+                sgca_preference_bonus_list[idx_to_replace] = 0.0
+                sgca_counterfactual_delta_list[idx_to_replace] = 0.0
+                sgca_preference_advantage_list[idx_to_replace] = 0.0
+                sgca_original_penalty_list[idx_to_replace] = 0.0
+                sgca_preference_margin_hit_list[idx_to_replace] = 0.0
+                sgca_pair_retained_list[idx_to_replace] = 0.0
+                sgca_suffix_credit_tokens_list[idx_to_replace] = 0
+                sgca_suffix_credit_applied_list[idx_to_replace] = 0.0
+                state_prediction_steps_list[idx_to_replace] = 0
+                state_prediction_valid_list[idx_to_replace] = 0
+                state_prediction_comparable_list[idx_to_replace] = 0
+                state_progress_correct_list[idx_to_replace] = 0.0
+                state_route_offset_correct_list[idx_to_replace] = 0.0
+                state_target_direction_correct_list[idx_to_replace] = 0.0
+                state_stop_readiness_correct_list[idx_to_replace] = 0.0
+                state_aux_reward_list[idx_to_replace] = 0.0
+                _reset_rollout_diagnostics(idx_to_replace)
+
+    # Capture sampled suffix tokens before a rejected RBS group is masked out.
+    # This lets paired runs report both generation compute and actor-used tokens.
+    sampled_policy_token_count_list = [
+        int(mask[int(config.prompt_length):].sum().item())
+        for mask in running_action_masks
+    ]
+    total_sampled_policy_token_count_list = [
+        sampled + discarded
+        for sampled, discarded in zip(
+            sampled_policy_token_count_list,
+            discarded_sampling_policy_tokens_list,
+        )
+    ]
+
+    if rbs_pair_enabled:
+        require_success_group = bool(
+            rbs_cfg.get("require_success_group", True)
+        )
+        for group_idx, state_type in enumerate(prompt_rbs_state_types):
+            group_start = group_idx * sampling_params.n
+            group_end = group_start + sampling_params.n
+            if state_type != "recoverable_best":
+                continue
+            group_has_success = any(task_success_list[group_start:group_end])
+            accepted = group_has_success or not require_success_group
+            for idx in range(group_start, group_end):
+                rbs_group_accepted_list[idx] = accepted
+                if not accepted:
+                    # Keep tensor shapes stable while making the entire group
+                    # invisible to GRPO and the actor policy loss.
+                    running_action_masks[idx] = torch.zeros_like(
+                        running_action_masks[idx]
+                    )
+                    info_list[idx] = {
+                        **info_list[idx],
+                        "rbs_rejected_reason": "no_success_after_resampling",
+                    }
+
+    policy_loss_token_count_list = [
+        int(mask[int(config.prompt_length):].sum().item())
+        for mask in running_action_masks
+    ]
+    
+    for idx, info in enumerate(info_list):
+        info_list[idx] = {
+            **info,
+            "recovery_triggered": recovery_triggered_list[idx],
+            "recovery_accepted": recovery_accepted_list[idx],
+            "recovery_branch_success": recovery_branch_success_list[idx],
+            "recovery_attempted_branches": recovery_attempted_branches_list[idx],
+            "recovery_successful_branches": recovery_successful_branches_list[idx],
+            "recovery_regret_reduction_m": recovery_regret_reduction_list[idx],
+            "recovery_extra_simulator_steps": recovery_extra_steps_list[idx],
+            "recovery_original_failed": recovery_original_failed_list[idx],
+            "sgca_hard_score": sgca_hard_score_list[idx],
+            "sgca_route_offset_risk": sgca_route_offset_risk_list[idx],
+            "sgca_preference_bonus": sgca_preference_bonus_list[idx],
+            "sgca_counterfactual_delta": sgca_counterfactual_delta_list[idx],
+            "sgca_preference_advantage": sgca_preference_advantage_list[idx],
+            "sgca_original_penalty": sgca_original_penalty_list[idx],
+            "sgca_preference_margin_hit": sgca_preference_margin_hit_list[idx],
+            "sgca_pair_retained": sgca_pair_retained_list[idx],
+            "sgca_suffix_credit_tokens": sgca_suffix_credit_tokens_list[idx],
+            "sgca_suffix_credit_applied": sgca_suffix_credit_applied_list[idx],
+            "state_prediction_steps": state_prediction_steps_list[idx],
+            "state_prediction_valid": state_prediction_valid_list[idx],
+            "state_prediction_comparable": state_prediction_comparable_list[idx],
+            "state_progress_correct": state_progress_correct_list[idx],
+            "state_clause_correct": state_clause_correct_list[idx],
+            "state_route_offset_correct": state_route_offset_correct_list[idx],
+            "state_target_direction_correct": state_target_direction_correct_list[idx],
+            "state_stop_readiness_correct": state_stop_readiness_correct_list[idx],
+            "state_aux_reward": state_aux_reward_list[idx],
+            "free_state_steps": free_state_steps_list[idx],
+            "free_state_valid": free_state_valid_list[idx],
+            "free_state_comparable": free_state_comparable_list[idx],
+            "free_state_clause_correct": free_state_clause_correct_list[idx],
+            "free_state_progress_correct": free_state_progress_correct_list[idx],
+            "free_state_route_offset_correct": free_state_route_offset_correct_list[idx],
+            "free_state_target_direction_correct": free_state_target_direction_correct_list[idx],
+            "free_state_stop_readiness_correct": free_state_stop_readiness_correct_list[idx],
+            "free_action_steps": free_action_steps_list[idx],
+            "free_action_valid": free_action_valid_list[idx],
+            "free_action_expert_match": free_action_expert_match_list[idx],
+            "state_consistency_wrong_stop_by_stop_readiness": state_consistency_wrong_stop_list[idx],
+            "state_consistency_premature_stop_by_clause": state_consistency_premature_stop_list[idx],
+            "state_consistency_target_direction_action_mismatch": state_consistency_direction_mismatch_list[idx],
+            "state_consistency_clause_regression": state_consistency_clause_regression_list[idx],
+            "state_consistency_reward": state_consistency_reward_list[idx],
+            "sgca_semantic_stagnation": sgca_semantic_stagnation_list[idx],
+            "sgca_semantic_regression": sgca_semantic_regression_list[idx],
+            "sgca_premature_stop_by_clause": sgca_premature_stop_by_clause_list[idx],
+            "sgca_semantic_hard_score": sgca_semantic_hard_score_list[idx],
+            "sgca_semantic_progress_gain_original": sgca_semantic_progress_gain_original_list[idx],
+            "sgca_semantic_progress_gain_recovery": sgca_semantic_progress_gain_recovery_list[idx],
+            "sgca_semantic_progress_delta": sgca_semantic_progress_delta_list[idx],
+            "state_action_il_active": state_action_il_active_list[idx],
+            "state_action_il_steps": state_action_il_steps_list[idx],
+            "state_action_il_tokens": state_action_il_tokens_list[idx],
+            "rbs_is_sample": rbs_is_sample_list[idx],
+            "rbs_group_accepted": rbs_group_accepted_list[idx],
+            "replay_prefix_tokens": replay_prefix_token_count_list[idx],
+            "sampled_policy_tokens": sampled_policy_token_count_list[idx],
+            "policy_loss_tokens": policy_loss_token_count_list[idx],
+            "total_sampled_policy_tokens": total_sampled_policy_token_count_list[idx],
+            "discarded_sampling_policy_tokens": discarded_sampling_policy_tokens_list[idx],
+            "dynamic_resample_rounds": dynamic_resample_rounds_list[idx],
+            "discarded_simulator_actions": discarded_simulator_actions_list[idx],
+        }
+
+    env.close()
+    target_device = prompts.batch['input_ids'].device
+    running_states = [state[: max_total_length] for state in running_states]
+    state_tensor = pad_2d_list_to_length(running_states, tokenizer.pad_token_id, max_total_length).to(target_device)
+
+    running_action_masks = [mask[: max_total_length] for mask in running_action_masks]
+    action_mask_tensor = pad_2d_list_to_length(running_action_masks, 0, max_total_length).to(target_device)
+
+    replay_prefix_masks = []
+    for state, prefix_token_count in zip(
+        running_states, replay_prefix_token_count_list
+    ):
+        prefix_mask = torch.zeros_like(state, dtype=torch.int64)
+        prefix_start = int(config.prompt_length)
+        prefix_end = min(
+            int(state.shape[-1]), prefix_start + int(prefix_token_count)
+        )
+        prefix_mask[prefix_start:prefix_end] = 1
+        replay_prefix_masks.append(prefix_mask)
+    replay_prefix_mask_tensor = pad_2d_list_to_length(
+        replay_prefix_masks, 0, max_total_length
+    ).to(target_device)
+    assert_no_replay_prefix_loss(
+        action_mask_tensor,
+        replay_prefix_mask_tensor,
+        context="rollout action mask",
+    )
+
+    running_attn_masks = [mask[: max_total_length] for mask in running_attn_masks]
+    attn_mask_tensor = pad_2d_list_to_length(running_attn_masks, 0, max_total_length).to(target_device)
+    if processor is not None and processor.image_processor.__class__.__name__ == "Qwen2VLImageProcessor":
+        # For Qwen-VL: (n*bs, 3, seq_len)
+        position_ids_list = [
+            get_rope_index(
+                processor,
+                input_ids=state_tensor[i, :],
+                image_grid_thw=mm_input_list[i].get("image_grid_thw", None),
+                video_grid_thw=mm_input_list[i].get("video_grid_thw", None),
+                second_per_grid_ts=mm_input_list[i].get("second_per_grid_ts", None),
+                attention_mask=attn_mask_tensor[i, :],
+            ) for i in range(batch_size * sampling_params.n)
+        ]
+        position_ids_tensor = torch.stack(position_ids_list, dim=0)
+    else:
+        # For LM: (n*bs, seq_len)
+        position_ids_tensor = compute_position_id_with_mask(attn_mask_tensor)
+
+    reward_tensor_list = [reward[: max_total_length] for reward in reward_tensor_list]
+    reward_tensor = pad_2d_list_to_length(reward_tensor_list, 0.0, max_total_length).to(target_device)
+
+    tool_call_tensor = torch.tensor(tool_call_cnt_list, dtype=torch.float32).to(target_device).unsqueeze(1)
+    task_success_tensor = torch.tensor(task_success_list, dtype=torch.bool).to(target_device).unsqueeze(1)
+    episode_len_tensor = torch.tensor(episode_len, dtype=torch.int32).to(target_device).unsqueeze(1)
+    recovery_triggered_tensor = torch.tensor(
+        recovery_triggered_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    recovery_accepted_tensor = torch.tensor(
+        recovery_accepted_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    recovery_branch_success_tensor = torch.tensor(
+        recovery_branch_success_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    recovery_attempted_branches_tensor = torch.tensor(
+        recovery_attempted_branches_list, dtype=torch.int32, device=target_device
+    ).unsqueeze(1)
+    recovery_successful_branches_tensor = torch.tensor(
+        recovery_successful_branches_list, dtype=torch.int32, device=target_device
+    ).unsqueeze(1)
+    recovery_regret_reduction_tensor = torch.tensor(
+        recovery_regret_reduction_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    recovery_extra_steps_tensor = torch.tensor(
+        recovery_extra_steps_list, dtype=torch.int32, device=target_device
+    ).unsqueeze(1)
+    recovery_original_failed_tensor = torch.tensor(
+        recovery_original_failed_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    sgca_hard_score_tensor = torch.tensor(
+        sgca_hard_score_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_route_offset_risk_tensor = torch.tensor(
+        sgca_route_offset_risk_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_preference_bonus_tensor = torch.tensor(
+        sgca_preference_bonus_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_counterfactual_delta_tensor = torch.tensor(
+        sgca_counterfactual_delta_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_preference_advantage_tensor = torch.tensor(
+        sgca_preference_advantage_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_original_penalty_tensor = torch.tensor(
+        sgca_original_penalty_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_preference_margin_hit_tensor = torch.tensor(
+        sgca_preference_margin_hit_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_pair_retained_tensor = torch.tensor(
+        sgca_pair_retained_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_suffix_credit_tokens_tensor = torch.tensor(
+        sgca_suffix_credit_tokens_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_suffix_credit_applied_tensor = torch.tensor(
+        sgca_suffix_credit_applied_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_prediction_steps_tensor = torch.tensor(
+        state_prediction_steps_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_prediction_valid_tensor = torch.tensor(
+        state_prediction_valid_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_prediction_comparable_tensor = torch.tensor(
+        state_prediction_comparable_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_progress_correct_tensor = torch.tensor(
+        state_progress_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_clause_correct_tensor = torch.tensor(
+        state_clause_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_route_offset_correct_tensor = torch.tensor(
+        state_route_offset_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_target_direction_correct_tensor = torch.tensor(
+        state_target_direction_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_stop_readiness_correct_tensor = torch.tensor(
+        state_stop_readiness_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_aux_reward_tensor = torch.tensor(
+        state_aux_reward_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_steps_tensor = torch.tensor(
+        free_state_steps_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_valid_tensor = torch.tensor(
+        free_state_valid_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_comparable_tensor = torch.tensor(
+        free_state_comparable_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_clause_correct_tensor = torch.tensor(
+        free_state_clause_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_progress_correct_tensor = torch.tensor(
+        free_state_progress_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_route_offset_correct_tensor = torch.tensor(
+        free_state_route_offset_correct_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_state_target_direction_correct_tensor = torch.tensor(
+        free_state_target_direction_correct_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    free_state_stop_readiness_correct_tensor = torch.tensor(
+        free_state_stop_readiness_correct_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    free_action_steps_tensor = torch.tensor(
+        free_action_steps_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_action_valid_tensor = torch.tensor(
+        free_action_valid_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    free_action_expert_match_tensor = torch.tensor(
+        free_action_expert_match_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_consistency_wrong_stop_tensor = torch.tensor(
+        state_consistency_wrong_stop_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_consistency_premature_stop_tensor = torch.tensor(
+        state_consistency_premature_stop_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_consistency_direction_mismatch_tensor = torch.tensor(
+        state_consistency_direction_mismatch_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    state_consistency_clause_regression_tensor = torch.tensor(
+        state_consistency_clause_regression_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    state_consistency_reward_tensor = torch.tensor(
+        state_consistency_reward_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_semantic_stagnation_tensor = torch.tensor(
+        sgca_semantic_stagnation_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_semantic_regression_tensor = torch.tensor(
+        sgca_semantic_regression_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_premature_stop_by_clause_tensor = torch.tensor(
+        sgca_premature_stop_by_clause_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_semantic_hard_score_tensor = torch.tensor(
+        sgca_semantic_hard_score_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    sgca_semantic_progress_gain_original_tensor = torch.tensor(
+        sgca_semantic_progress_gain_original_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    sgca_semantic_progress_gain_recovery_tensor = torch.tensor(
+        sgca_semantic_progress_gain_recovery_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    sgca_semantic_progress_delta_tensor = torch.tensor(
+        sgca_semantic_progress_delta_list,
+        dtype=torch.float32,
+        device=target_device,
+    ).unsqueeze(1)
+    label_num_clauses_sum_tensor = torch.tensor(
+        label_num_clauses_sum_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    label_num_clauses_count_tensor = torch.tensor(
+        label_num_clauses_count_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    stop_yes_label_tensor = torch.tensor(
+        stop_yes_label_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    stop_yes_pred_tensor = torch.tensor(
+        stop_yes_pred_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    stop_yes_tp_tensor = torch.tensor(
+        stop_yes_tp_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_action_il_steps_tensor = torch.tensor(
+        state_action_il_steps_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_action_il_tokens_tensor = torch.tensor(
+        state_action_il_tokens_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    state_action_il_active_tensor = torch.tensor(
+        state_action_il_active_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    replay_prefix_tokens_tensor = torch.tensor(
+        replay_prefix_token_count_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+    rbs_is_sample_tensor = torch.tensor(
+        rbs_is_sample_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    rbs_group_accepted_tensor = torch.tensor(
+        rbs_group_accepted_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    sampled_policy_tokens_tensor = torch.tensor(
+        sampled_policy_token_count_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+    policy_loss_tokens_tensor = torch.tensor(
+        policy_loss_token_count_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+    total_sampled_policy_tokens_tensor = torch.tensor(
+        total_sampled_policy_token_count_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+    dynamic_resample_rounds_tensor = torch.tensor(
+        dynamic_resample_rounds_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+    discarded_simulator_actions_tensor = torch.tensor(
+        discarded_simulator_actions_list,
+        dtype=torch.int32,
+        device=target_device,
+    ).unsqueeze(1)
+
+    state_action_il_loss_mask_list = [
+        mask[: max_total_length] for mask in state_action_il_loss_mask_list
+    ]
+    state_action_il_loss_mask_tensor = pad_2d_list_to_length(
+        state_action_il_loss_mask_list,
+        0,
+        max_total_length,
+    ).to(target_device)
+    
+    non_tensors_dict = {}
+    if processor is not None:
+        non_tensors_dict["multi_modal_inputs"] = mm_input_list
+    non_tensors_dict["info"] = info_list
+    extra_metric_tensors = {}
+    for label in progress_labels:
+        extra_metric_tensors[f"label_dist_progress_{label}"] = torch.tensor(
+            label_progress_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+    for label in route_labels:
+        extra_metric_tensors[f"label_dist_route_offset_{label}"] = torch.tensor(
+            label_route_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+        extra_metric_tensors[f"free_state_route_offset_label_{label}"] = torch.tensor(
+            route_label_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+        extra_metric_tensors[f"free_state_route_offset_correct_{label}"] = torch.tensor(
+            route_correct_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+    for label in target_labels:
+        extra_metric_tensors[f"label_dist_target_direction_{label}"] = torch.tensor(
+            label_target_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+        extra_metric_tensors[f"free_state_target_direction_label_{label}"] = torch.tensor(
+            target_label_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+        extra_metric_tensors[f"free_state_target_direction_pred_{label}"] = torch.tensor(
+            target_pred_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+        extra_metric_tensors[f"free_state_target_direction_tp_{label}"] = torch.tensor(
+            target_tp_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+    for label in stop_labels:
+        extra_metric_tensors[f"label_dist_stop_{label}"] = torch.tensor(
+            label_stop_counts[label],
+            dtype=torch.float32,
+            device=target_device,
+        ).unsqueeze(1)
+    
+    return DataProto.from_dict(
+        tensors={
+            "response": state_tensor[:, -config.response_length: ],
+            "action_mask": action_mask_tensor,
+            "replay_prefix_mask": replay_prefix_mask_tensor,
+            "attention_mask": attn_mask_tensor,
+            "position_ids": position_ids_tensor,
+            "env_reward": reward_tensor[:, -config.response_length: ],
+            "tool_cnt": tool_call_tensor,
+            "task_success": task_success_tensor,
+            "episode_len": episode_len_tensor,
+            "recovery_triggered": recovery_triggered_tensor,
+            "recovery_accepted": recovery_accepted_tensor,
+            "recovery_branch_success": recovery_branch_success_tensor,
+            "recovery_attempted_branches": recovery_attempted_branches_tensor,
+            "recovery_successful_branches": recovery_successful_branches_tensor,
+            "recovery_regret_reduction_m": recovery_regret_reduction_tensor,
+            "recovery_extra_simulator_steps": recovery_extra_steps_tensor,
+            "recovery_original_failed": recovery_original_failed_tensor,
+            "sgca_hard_score": sgca_hard_score_tensor,
+            "sgca_route_offset_risk": sgca_route_offset_risk_tensor,
+            "sgca_preference_bonus": sgca_preference_bonus_tensor,
+            "sgca_counterfactual_delta": sgca_counterfactual_delta_tensor,
+            "sgca_preference_advantage": sgca_preference_advantage_tensor,
+            "sgca_original_penalty": sgca_original_penalty_tensor,
+            "sgca_preference_margin_hit": sgca_preference_margin_hit_tensor,
+            "sgca_pair_retained": sgca_pair_retained_tensor,
+            "sgca_suffix_credit_tokens": sgca_suffix_credit_tokens_tensor,
+            "sgca_suffix_credit_applied": sgca_suffix_credit_applied_tensor,
+            "state_prediction_steps": state_prediction_steps_tensor,
+            "state_prediction_valid": state_prediction_valid_tensor,
+            "state_prediction_comparable": state_prediction_comparable_tensor,
+            "state_progress_correct": state_progress_correct_tensor,
+            "state_clause_correct": state_clause_correct_tensor,
+            "state_route_offset_correct": state_route_offset_correct_tensor,
+            "state_target_direction_correct": state_target_direction_correct_tensor,
+            "state_stop_readiness_correct": state_stop_readiness_correct_tensor,
+            "state_aux_reward": state_aux_reward_tensor,
+            "free_state_steps": free_state_steps_tensor,
+            "free_state_valid": free_state_valid_tensor,
+            "free_state_comparable": free_state_comparable_tensor,
+            "free_state_clause_correct": free_state_clause_correct_tensor,
+            "free_state_progress_correct": free_state_progress_correct_tensor,
+            "free_state_route_offset_correct": free_state_route_offset_correct_tensor,
+            "free_state_target_direction_correct": free_state_target_direction_correct_tensor,
+            "free_state_stop_readiness_correct": free_state_stop_readiness_correct_tensor,
+            "free_action_steps": free_action_steps_tensor,
+            "free_action_valid": free_action_valid_tensor,
+            "free_action_expert_match": free_action_expert_match_tensor,
+            "state_consistency_wrong_stop_by_stop_readiness": state_consistency_wrong_stop_tensor,
+            "state_consistency_premature_stop_by_clause": state_consistency_premature_stop_tensor,
+            "state_consistency_target_direction_action_mismatch": state_consistency_direction_mismatch_tensor,
+            "state_consistency_clause_regression": state_consistency_clause_regression_tensor,
+            "state_consistency_reward": state_consistency_reward_tensor,
+            "sgca_semantic_stagnation": sgca_semantic_stagnation_tensor,
+            "sgca_semantic_regression": sgca_semantic_regression_tensor,
+            "sgca_premature_stop_by_clause": sgca_premature_stop_by_clause_tensor,
+            "sgca_semantic_hard_score": sgca_semantic_hard_score_tensor,
+            "sgca_semantic_progress_gain_original": sgca_semantic_progress_gain_original_tensor,
+            "sgca_semantic_progress_gain_recovery": sgca_semantic_progress_gain_recovery_tensor,
+            "sgca_semantic_progress_delta": sgca_semantic_progress_delta_tensor,
+            "label_dist_num_clauses_sum": label_num_clauses_sum_tensor,
+            "label_dist_num_clauses_count": label_num_clauses_count_tensor,
+            "free_state_stop_yes_label": stop_yes_label_tensor,
+            "free_state_stop_yes_pred": stop_yes_pred_tensor,
+            "free_state_stop_yes_tp": stop_yes_tp_tensor,
+            "state_action_il_loss_mask": state_action_il_loss_mask_tensor,
+            "state_action_il_steps": state_action_il_steps_tensor,
+            "state_action_il_tokens": state_action_il_tokens_tensor,
+            "state_action_il_active": state_action_il_active_tensor,
+            "replay_prefix_tokens": replay_prefix_tokens_tensor,
+            "rbs_is_sample": rbs_is_sample_tensor,
+            "rbs_group_accepted": rbs_group_accepted_tensor,
+            "sampled_policy_tokens": sampled_policy_tokens_tensor,
+            "policy_loss_tokens": policy_loss_tokens_tensor,
+            "total_sampled_policy_tokens": total_sampled_policy_tokens_tensor,
+            "dynamic_resample_rounds": dynamic_resample_rounds_tensor,
+            "discarded_simulator_actions": discarded_simulator_actions_tensor,
+            **extra_metric_tensors,
+        },
+        # non_tensors={"multi_modal_inputs": mm_input_list} if processor is not None else None
+        non_tensors=non_tensors_dict
+    )
+
+
+class ParallelVlnceEnv:
+    """
+    The interface is designed to be the similar to : https://github.com/openai/gym
+    """
+    def __init__(self, cfg, tokenizer, processor, **kwargs):
+        self.config = cfg
+        self.tokenizer = tokenizer
+        self.processor = processor
+        
+        self.env_client = BatchEnvClient(base_url=cfg.base_url ,timeout=cfg.timeout)
+
+        self.index_2_env_id = {} # map index to a unique env id (not env config id)
+        self.env_id_2_config = {} # map env id to its env config
+
+    def step(self, active_indices, actions):
+        """
+        Input:
+        - actions: vllm.RequestOutput
+
+        Output:
+        - observations: List[Dict], content like {"prompt_token_ids": ..., "multi_modal_data": ...}, 
+                multi_modal_data only appears when there are images/videos in obs
+        - rewards: List[ float ].
+                each time after an action being executed, procedure rewards can be assigned to 
+                the last valid token of model outputs. This might be useful for ..., 
+                e.g., invalid action, code execution error, format error,
+                or video game envs where immediate feedback is available.
+        - dones: List[ Boolean ]
+        - infos: Dict, for debugging only
+        """
+        assert len(active_indices) == len(actions), f"{len(active_indices)=}, {len(actions)=}"
+        obs_list = [{}] * len(actions)
+        reward_list = [0.0] * len(actions) 
+        done_list = [False] * len(actions) 
+        info_list = [{}] * len(actions)
+        
+        valid_indices = []
+        real_indices = []
+        valid_actions = []
+        
+        # 1. filtering valid actions
+        for i, (idx, act) in enumerate(zip(active_indices, actions)):
+
+            if len(act.outputs[0].token_ids) == 0:
+                assert False
+
+            real_indices.append(i)
+            valid_indices.append(idx)
+            
+            act_text = act.outputs[0].text
+            if act_text.endswith("<|im_end|>"):
+                valid_actions.append(act_text[:-len("<|im_end|>")])
+            else:
+                valid_actions.append(act_text)
+                print(f"[WARN] expect {act_text=} ends with <|im_end|>")
+
+        ids2actions = {}
+
+        env_id_2_real_index = {}
+        for i, idx, action in zip(real_indices, valid_indices, valid_actions):
+            env_id = self.index_2_env_id[idx]
+            ids2actions[env_id] = action
+            env_id_2_real_index[env_id] = i
+        
+        step_results = self.env_client.step_batch(ids2actions)
+
+        env_id_2_index = {v: k for k, v in self.index_2_env_id.items()}
+        for env_id, rst in step_results.items():
+            idx = env_id_2_index[env_id]
+            real_idx = env_id_2_real_index[env_id]
+            obs, reward, done, info = rst
+            if done:
+                print(info)
+            multi_modal_data = {
+                "image": [img for img in obs["multi_modal_data"]['<image>']]
+            }
+            messages = [
+                {"role": "user", "content": obs['obs_str']}
+            ]
+            prompt_str = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+            prompt_str = _strip_system_block(prompt_str)
+            prompt_str_vllm, obs_token_ids_model, mm_inputs = _preprocess_multi_modal_inputs(prompt_str, self.processor, multi_modal_data=multi_modal_data, max_pixels=self.config.max_pixels, min_pixels=self.config.min_pixels)
+            obs_token_ids_vllm = self.tokenizer.encode(prompt_str_vllm, add_special_tokens=False, return_tensors='pt')[0]
+            tool_result_info = {
+                "prompt_token_ids_vllm": obs_token_ids_vllm,
+                "prompt_token_ids_model": obs_token_ids_model,
+                "multi_modal_inputs": mm_inputs,
+                "multi_modal_data": multi_modal_data
+            }       
+            
+            reward_list[real_idx] = reward
+            obs_list[real_idx] = tool_result_info
+            done_list[real_idx] = done 
+            info_list[real_idx] = info
+            
+        return obs_list, reward_list, done_list, info_list
+
+    def restore(self, indices, state_ids):
+        assert len(indices) == len(state_ids)
+        ids2state_ids = {
+            self.index_2_env_id[idx]: state_id
+            for idx, state_id in zip(indices, state_ids)
+        }
+        restored = self.env_client.restore_batch(ids2state_ids)
+        return [restored[self.index_2_env_id[idx]] for idx in indices]
+
+    def finalize(self, indices):
+        ids2actions = {
+            self.index_2_env_id[idx]: "stop"
+            for idx in indices
+        }
+        results = self.env_client.step_batch(ids2actions)
+        rewards = []
+        dones = []
+        infos = []
+        for idx in indices:
+            _, reward, done, info = results[self.index_2_env_id[idx]]
+            rewards.append(reward)
+            dones.append(done)
+            infos.append(info)
+        return rewards, dones, infos
+
+    def reset(self, prompts, vllm_inputs, n=1, **kwargs):
+        assert len(prompts) == len(vllm_inputs), f"{len(prompts)=}, {len(vllm_inputs)=}"
+
+        
+        self.index_2_env_id = {}
+        env_buckets = defaultdict(set) # maps env_config_id to env_id
+        env_ids_reset = []
+        env_ids_create = []
+        idx = 0
+                    
+        for env_id, cfg in self.env_id_2_config.items():
+            bucket_key = cfg.config_id()
+            env_buckets[bucket_key].add(env_id)
+            
+        
+        for i in range(len(prompts)):
+            data_item = prompts[i]  # DataProtoItem
+            tool_name = data_item.non_tensor_batch.pop(self.config.tool_name_key, '')
+            raw_prompt = data_item.non_tensor_batch.pop('raw_prompt', None)
+            
+            assert tool_name == 'vlnce'
+            vllm_input_item = vllm_inputs[i]   # {"prompt_token_ids": ..., "multi_modal_data": ...}
+            multi_modal_data = vllm_input_item.get("multi_modal_data", None)
+            
+            episode_id = data_item.non_tensor_batch.pop('episode_id', None)
+            history_actions = data_item.non_tensor_batch.pop('history_actions', None)
+            history_action_groups = data_item.non_tensor_batch.pop(
+                'history_action_groups', []
+            )
+            history_responses = data_item.non_tensor_batch.pop(
+                'history_responses', []
+            )
+            expected_replay_trace = data_item.non_tensor_batch.pop(
+                'expected_replay_trace', []
+            )
+            rbs_state_type = str(
+                data_item.non_tensor_batch.pop('rbs_state_type', 'normal')
+            ).lower()
+            data_source = data_item.non_tensor_batch.pop('data_source', None)
+            split = data_item.non_tensor_batch.pop('split', None)
+            step_budget = data_item.non_tensor_batch.pop('step_budget', None)
+            turn_budget = data_item.non_tensor_batch.pop('turn_budget', None) 
+            assert episode_id is not None and history_actions is not None and data_source is not None
+            assert step_budget is not None
+            if split is None or not str(split).strip():
+                raise ValueError(
+                    "VLNCE rollout is missing split; episode IDs are not "
+                    "unique across dataset splits"
+                )
+            
+            history_actions = history_actions.tolist() if isinstance(history_actions, (np.ndarray)) else history_actions
+            history_action_groups = (
+                history_action_groups.tolist()
+                if isinstance(history_action_groups, np.ndarray)
+                else history_action_groups
+            )
+            history_responses = (
+                history_responses.tolist()
+                if isinstance(history_responses, np.ndarray)
+                else history_responses
+            )
+            expected_replay_trace = (
+                expected_replay_trace.tolist()
+                if isinstance(expected_replay_trace, np.ndarray)
+                else expected_replay_trace
+            )
+            assert isinstance(history_actions, (list, tuple))
+            assert isinstance(history_action_groups, (list, tuple))
+            assert isinstance(history_responses, (list, tuple))
+            assert isinstance(expected_replay_trace, (list, tuple))
+
+            episode_id = int(episode_id)
+            data_source = str(data_source)
+            split = str(split).strip()
+            step_budget = int(step_budget)
+            turn_budget = int(turn_budget)
+            recovery_cfg = self.config.get("recovery_sampling", {})
+            rbs_cfg = self.config.get("rbs", {})
+            recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
+            sgca_cfg = self.config.get("sgca", {})
+            sgca_state_prompt_cfg = sgca_cfg.get("state_prompt", {})
+            sgca_state_aux_cfg = sgca_cfg.get("state_auxiliary", {})
+            use_clause_state = bool(sgca_cfg.get("use_clause_state", False))
+            subgoal_prompt_cfg = sgca_cfg.get("subgoal_prompt", {})
+            enable_subgoal_prompt = bool(
+                subgoal_prompt_cfg.get("enable", use_clause_state)
+            )
+            max_subgoals = int(subgoal_prompt_cfg.get("max_subgoals", 8))
+            state_action_il_cfg = self.config.get("state_action_imitation", {})
+            state_action_il_enabled = bool(state_action_il_cfg.get("enable", False))
+            is_sgca_strategy = recovery_strategy in {"sgca", "sgca_grpo", "state_guided"}
+            sgca_state_source = str(
+                sgca_cfg.get("state_source", "oracle_label")
+            ).lower()
+            sgca_prompt_source = str(
+                sgca_state_prompt_cfg.get("source", "none")
+            ).lower()
+            valid_state_sources = {"oracle_label", "none"}
+            valid_prompt_sources = {"none", "oracle_label", "predicted"}
+            if sgca_state_source not in valid_state_sources:
+                raise ValueError(
+                    f"Unknown SGCA state_source={sgca_state_source!r}; "
+                    f"expected one of {sorted(valid_state_sources)}"
+                )
+            if sgca_prompt_source not in valid_prompt_sources:
+                raise ValueError(
+                    f"Unknown SGCA state_prompt.source={sgca_prompt_source!r}; "
+                    f"expected one of {sorted(valid_prompt_sources)}"
+                )
+            if (
+                recovery_cfg.get("enable", False)
+                and is_sgca_strategy
+                and sgca_state_source != "oracle_label"
+            ):
+                raise ValueError(
+                    "SGCA recovery scoring requires state_source=oracle_label. "
+                    "This label is used for training-time hard-state scoring, "
+                    "not injected into the policy prompt unless state_prompt.source=oracle_label."
+                )
+            enable_predicted_state_action_prompt = bool(
+                sgca_state_prompt_cfg.get("enable", False)
+                and sgca_prompt_source == "predicted"
+            )
+            enable_navigation_state = bool(
+                (
+                    recovery_cfg.get("enable", False)
+                    and is_sgca_strategy
+                    and sgca_state_source == "oracle_label"
+                )
+                or (
+                    sgca_state_prompt_cfg.get("enable", False)
+                    and sgca_prompt_source == "oracle_label"
+                )
+                or enable_predicted_state_action_prompt
+                or bool(sgca_state_aux_cfg.get("enable", False))
+                or state_action_il_enabled
+            )
+            enable_navigation_state_prompt = bool(
+                sgca_state_prompt_cfg.get("enable", False)
+                and is_sgca_strategy
+                and sgca_prompt_source == "oracle_label"
+            )
+            
+            for _ in range(n):
+                env_config = VLNCEEnvConfig(
+                    episode_id=episode_id, 
+                    history_actions=history_actions, 
+                    history_action_groups=history_action_groups,
+                    history_responses=history_responses,
+                    expected_replay_trace=expected_replay_trace,
+                    strict_replay_validation=bool(
+                        rbs_cfg.get("strict_replay_validation", True)
+                        and rbs_state_type == "recoverable_best"
+                    ),
+                    sample_state_type=rbs_state_type,
+                    data_source=data_source,
+                    split=split,
+                    action_space="r2r",
+
+                    step_budget=step_budget,
+                    turn_budget=turn_budget,
+
+                    format_reward=0, # no format reward
+                    success_reward_base=self.config.reward.success_reward_base,
+                    ndtw_reward_base=self.config.reward.ndtw_reward_base,
+                    reward_type=self.config.reward.reward_type,
+
+                    max_actions_per_step=self.config.max_actions_per_step,
+                    action_sep=self.config.action_sep,
+                    prompt_format=self.config.prompt_format,
+
+                    save_as_video=self.config.save_as_video,
+                    experiment_name=self.config.experiment_name,
+                    enable_state_checkpointing=bool(
+                        recovery_cfg.get("enable", False)
+                    ),
+                    enable_navigation_state=enable_navigation_state,
+                    enable_navigation_state_prompt=enable_navigation_state_prompt,
+                    enable_predicted_state_action_prompt=enable_predicted_state_action_prompt,
+                    enable_clause_state=use_clause_state,
+                    enable_subgoal_prompt=enable_subgoal_prompt,
+                    enable_rbs_trace=bool(
+                        rbs_cfg.get("mining", {}).get("enable", False)
+                    ),
+                    strict_budget_enforcement=bool(
+                        rbs_cfg.get("enable", False)
+                    ),
+                    max_subgoals=max_subgoals,
+                    navigation_state_prompt_source=sgca_prompt_source,
+                    navigation_state_target_lookahead_m=float(
+                        sgca_cfg.get("target_lookahead_m", 1.5)
+                    ),
+                    navigation_state_on_route_threshold_m=float(
+                        sgca_cfg.get("on_route_threshold_m", 0.5)
+                    ),
+                    navigation_state_off_route_threshold_m=float(
+                        sgca_cfg.get("off_route_threshold_m", 1.5)
+                    ),
+                )
+                env_config_id = env_config.config_id()
+
+                # Check if we can reuse the environment that have the same config
+                if env_config_id in env_buckets and env_buckets[env_config_id]:
+                    
+                    old_env_id = env_buckets[env_config_id].pop()
+                    env_ids_reset.append(old_env_id)
+                    self.index_2_env_id[idx] = old_env_id
+                else:
+                    
+                    env_id = str(uuid.uuid4())
+                    env_ids_create.append(env_id)
+                    self.env_id_2_config[env_id] = env_config
+                    self.index_2_env_id[idx] = env_id
+
+                idx += 1
+        
+        # Step 2: Collect ids which need to be closed 
+        env_ids_to_close=[]
+        # Close unused environments
+        for bucket_key, env_ids in env_buckets.items():
+            for env_id in env_ids:
+                env_ids_to_close.append(env_id)
+                self.env_id_2_config.pop(env_id)
+
+        # Step 3: Close unused environments
+        self.env_client.close_batch(env_ids_to_close)
+
+        # Step 4: Create new environments
+        ids2configs_create = {env_id: {
+            'env_name': 'vlnce',
+            'env_config': asdict(self.env_id_2_config[env_id]),
+        } for env_id in env_ids_create}
+        env_ids_reset.extend(env_ids_create)
+        self.env_client.create_environments_batch(ids2configs_create)
+
+
+        # Step 5: Reset environments
+        assert len(env_ids_reset) == len(prompts) * n 
+        # {env_id: seed} Currently seed is not used.
+        reset_results=self.env_client.reset_batch({env_id: 42 for env_id in env_ids_reset})            
+            
+        n_total = n * len(prompts)
+        obs_list = []
+        info_list = []
+        for idx in range(n_total):
+            env_id = self.index_2_env_id[idx]
+            reset_res = reset_results[env_id]
+            observations, reset_info = reset_res
+            validate_replay_model_context(
+                observations=observations,
+                history_actions=self.env_id_2_config[env_id].history_actions,
+                history_action_groups=self.env_id_2_config[
+                    env_id
+                ].history_action_groups,
+                history_responses=self.env_id_2_config[env_id].history_responses,
+                replay_trace=reset_info["replay_trace"],
+                max_actions_per_step=self.config.max_actions_per_step,
+                action_sep=self.config.action_sep,
+            )
+            multi_modal_data = {
+                "image": [img for obs in observations for img in obs["multi_modal_data"]['<image>']]
+            }
+            messages = [
+                {"role": "user", "content": observations[0]['obs_str']}
+            ]
+            for j, obs in enumerate(observations[1:]):
+                messages.append({
+                    "role": "assistant", "content": obs['response']
+                })
+                messages.append({
+                    "role": "user", "content": obs['obs_str']
+                })
+            assert len(multi_modal_data['image'])*2-1 == len(messages)
+            prompt_str = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+            prompt_str = _strip_system_block(prompt_str)
+            prompt_str_vllm, obs_token_ids_model, mm_inputs = _preprocess_multi_modal_inputs(prompt_str, self.processor, multi_modal_data=multi_modal_data, max_pixels=self.config.max_pixels, min_pixels=self.config.min_pixels)
+            obs_token_ids_vllm = self.tokenizer.encode(prompt_str_vllm, add_special_tokens=False, return_tensors='pt')[0]
+                
+            start_tokens = torch.tensor([151644, 77091, 198]) # <|im_start|>assistant\n
+            end_tokens = torch.tensor([151645]) # <|im_end|>
+            im_start_locs = torch.sort(torch.where(obs_token_ids_model == 151644)[0]).values[:-1] # exclude the last <|im_start|> token ( generation prompt )
+            im_end_locs = torch.sort(torch.where(obs_token_ids_model == 151645)[0]).values
+            
+            response_mask = torch.zeros_like(obs_token_ids_model, dtype=torch.int64)
+            
+            n_response_blocks = 0
+            for start_loc in im_start_locs:
+                if torch.equal(obs_token_ids_model[start_loc: start_loc + len(start_tokens)], start_tokens):
+                    end_candidates = torch.where(im_end_locs >= start_loc + len(start_tokens))[0]
+                    assert len(end_candidates) > 0, f"no end token found after start token at {start_loc}"
+                    end_loc = im_end_locs[torch.min(end_candidates)]
+                    
+                    response_mask[start_loc + len(start_tokens): end_loc + 1] = 1 # include <|im_end|> 
+                    n_response_blocks += 1
+            
+            assert n_response_blocks == len(multi_modal_data['image']) - 1
+            
+            tool_result_info = {
+                "prompt_token_ids_vllm": obs_token_ids_vllm,
+                "prompt_token_ids_model": obs_token_ids_model,
+                "multi_modal_inputs": mm_inputs,
+                "multi_modal_data": multi_modal_data,
+                "response_mask": response_mask,
+            }
+            obs_list.append(tool_result_info)
+            info_list.append(reset_info)
+
+        for prompt_index in range(len(prompts)):
+            start = prompt_index * n
+            end = start + n
+            replay_keys = {
+                str(info_list[index]["replay_state_key"])
+                for index in range(start, end)
+            }
+            replay_trace_keys = {
+                tuple(
+                    state["state_key"]
+                    for state in info_list[index]["replay_trace"]
+                )
+                for index in range(start, end)
+            }
+            if len(replay_keys) != 1 or len(replay_trace_keys) != 1:
+                raise RuntimeError(
+                    "Repeated GRPO environments did not replay to identical "
+                    f"physical states for prompt index {prompt_index}"
+                )
+       
+        
+        return obs_list, [0.0] * n_total, [False] * n_total, info_list
+
+    def close(self):
+        ids_to_close = list(self.index_2_env_id.values())
+        self.env_client.close_batch(ids_to_close)

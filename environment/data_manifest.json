@@ -1,0 +1,95 @@
+{
+  "validated_host": {
+    "os": "Ubuntu 22.04.5 LTS",
+    "python": "3.10.20",
+    "gpus": "4 x NVIDIA H800 80GB allocated as 2 train + 2 Habitat",
+    "nvidia_driver": "590.48.01",
+    "cuda_toolkit_required": false,
+    "pytorch_cuda_runtime": "12.4"
+  },
+  "repository_data": [
+    {
+      "name": "R2R ActiveVLN RL train parquet",
+      "path": "data/r2r_4000_train.parquet",
+      "size_bytes": 125265,
+      "sha256": "f83cd5f6210f1ecba84ddc9993de53662d0fbfc5feeba815363c40692868d94a"
+    },
+    {
+      "name": "R2R tiny validation parquet",
+      "path": "data/r2r_val_tiny.parquet",
+      "size_bytes": 12883,
+      "sha256": "c4d2490a46148d7801b123c4c007ce811a2c1a43f828412357702acd0a9e9bb0"
+    },
+    {
+      "name": "RxR ActiveVLN RL train parquet",
+      "path": "data/rxr_4000_train_new.parquet",
+      "size_bytes": 163806,
+      "sha256": "771121f25d4b497622f1e52d33452a7fe0c9c4a218aef94ada0b8774fffdbdd2"
+    }
+  ],
+  "external_episode_data": {
+    "required_for_r2r": "R2R_VLNCE_v1-3_preprocessed",
+    "optional_minimal_copy": "R2R_VLNCE_v1-3",
+    "expected_root": "data/datasets",
+    "validated_size": "253 MB",
+    "required_files": [
+      "R2R_VLNCE_v1-3_preprocessed/train/train.json.gz",
+      "R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz",
+      "R2R_VLNCE_v1-3_preprocessed/val_seen/val_seen.json.gz",
+      "R2R_VLNCE_v1-3_preprocessed/val_unseen/val_unseen.json.gz",
+      "R2R_VLNCE_v1-3_preprocessed/val_unseen/val_unseen_gt.json.gz"
+    ],
+    "val_unseen_sha256": "1767a407e2c8a011fbb7abece76cd64c5b39ff9fa0e9e340ebdce5a490d167c3",
+    "val_unseen_gt_sha256": "46a2e02c4a5e3b9d3d3c936009cbe1a4e9ea8f34156589f1e69ff1ff7080c044"
+  },
+  "optional_rxr_episode_data": {
+    "name": "RxR_VLNCE_v0",
+    "expected_root": "data/datasets/RxR_VLNCE_v0",
+    "required_only_for": "RxR training/evaluation",
+    "roles": ["guide", "follower"],
+    "languages": ["English", "Hindi", "Telugu"]
+  },
+  "external_scene_data": {
+    "name": "Matterport3D Habitat scenes",
+    "expected_root": "data/scene_datasets/mp3d",
+    "scene_count": 90,
+    "required_per_scene": ["{scene_id}.glb", "{scene_id}.navmesh"],
+    "validated_size": "21 GB",
+    "sorted_glb_content_hash_manifest_sha256": "e45b2f1beb27d5dfc1fe33e344585615d7d66e2da16ee3a3a3e368cbe2f595fc",
+    "license_note": "Matterport3D access and redistribution are controlled by its license; scene files are not included."
+  },
+  "models": [
+    {
+      "role": "required R2R IL/SFT training start",
+      "repo_id": "Arvil/Qwen2.5-VL-3B_sft_r2r_envdrop_multiturn",
+      "revision": "75b45c5f0cc22fd39ec77e697b119c638781ac4a",
+      "local_directory_name": "Qwen2.5-VL-3B_sft_r2r_envdrop_multiturn",
+      "validated_size": "7.1 GB"
+    },
+    {
+      "role": "optional official RL baseline",
+      "repo_id": "Arvil/Qwen2.5-VL-3B_rl_r2r_4000",
+      "revision": "160987313e3e869705f42400d1b8f28177044518",
+      "local_directory_name": "Qwen2.5-VL-3B_rl_r2r_4000",
+      "validated_size": "19 GB"
+    },
+    {
+      "role": "optional RxR IL/SFT training start",
+      "repo_id": "Arvil/Qwen2.5-VL-3B_sft_r2r_envdrop_rxr_multiturn",
+      "revision": "aa084e8d4f47fa2d93661cba77e1ee076d2dbaca",
+      "local_directory_name": "Qwen2.5-VL-3B_sft_r2r_envdrop_rxr_multiturn"
+    },
+    {
+      "role": "optional official RxR RL baseline",
+      "repo_id": "Arvil/Qwen2.5-VL-3B_rl_rxr_4000_step350",
+      "revision": "476f8410abb7749da8f5fed810c020984d578564",
+      "local_directory_name": "Qwen2.5-VL-3B_rl_rxr_4000_step350"
+    }
+  ],
+  "pinned_navigation_sources": {
+    "habitat_lab_repo": "https://github.com/facebookresearch/habitat-lab.git",
+    "habitat_lab_commit": "d6ed1c0a0e786f16f261de2beafe347f4186d0d8",
+    "habitat_sim_repo": "https://github.com/facebookresearch/habitat-sim.git",
+    "habitat_sim_commit": "856d4b08c1a2632626bf0d205bf46471a99502b7"
+  }
+}
