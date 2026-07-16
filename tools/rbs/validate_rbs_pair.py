@@ -38,6 +38,11 @@ def main() -> None:
     parser.add_argument("--fixed-step-budget", type=int, required=True)
     parser.add_argument("--fixed-turn-budget", type=int, required=True)
     parser.add_argument("--dynamic-sampling-attempts", type=int, required=True)
+    parser.add_argument(
+        "--allow-partial-horizon",
+        action="store_true",
+        help="Allow stopping at a checkpoint before the manifest horizon.",
+    )
     args = parser.parse_args()
 
     manifest = json.loads(Path(args.manifest).read_text())
@@ -63,15 +68,26 @@ def main() -> None:
         "dynamic_sampling_attempts": args.dynamic_sampling_attempts,
     }
     for name, value in actual.items():
-        if value != int(expected[name]):
+        expected_value = int(expected[name])
+        if name == "train_steps" and args.allow_partial_horizon:
+            matches = 0 < value <= expected_value
+        else:
+            matches = value == expected_value
+        if not matches:
             raise RuntimeError(
                 f"unfair paired override for {name}: actual={value} "
-                f"manifest={expected[name]}"
+                f"manifest={expected_value}"
             )
     table = pq.read_table(train_path)
     if table.num_rows != int(manifest["rows"]):
         raise RuntimeError("paired train file row count changed")
     rows = table.to_pylist()
+    required_rows = args.train_steps * args.train_batch_size
+    if len(rows) < required_rows:
+        raise RuntimeError(
+            f"paired train file has {len(rows)} rows but {required_rows} are "
+            "required for this partial horizon"
+        )
     counterpart_key = "rbs_parquet" if args.mode == "baseline" else "baseline_parquet"
     counterpart_sha_key = "rbs_sha256" if args.mode == "baseline" else "baseline_sha256"
     counterpart_path = Path(manifest[counterpart_key]).resolve()

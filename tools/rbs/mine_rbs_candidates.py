@@ -36,7 +36,16 @@ def main() -> None:
     parser.add_argument("--min-steps-after-best", type=int, default=3)
     parser.add_argument("--success-distance", type=float, default=3.0)
     parser.add_argument("--max-best-distance", type=float, default=6.0)
+    parser.add_argument(
+        "--max-source-step",
+        type=int,
+        default=None,
+        help="Ignore rollout records after this optimizer step.",
+    )
     args = parser.parse_args()
+
+    if args.max_source_step is not None and args.max_source_step <= 0:
+        raise ValueError("max-source-step must be positive")
 
     candidates: dict[str, dict] = {}
     rollouts_seen = 0
@@ -48,6 +57,11 @@ def main() -> None:
                     continue
                 record = json.loads(line)
                 source_step = int(record.get("step", 0))
+                if (
+                    args.max_source_step is not None
+                    and source_step > args.max_source_step
+                ):
+                    continue
                 for rollout_index, info in enumerate(record.get("info", [])):
                     rollouts_seen += 1
                     failures_seen += int(not bool(info.get("task_success", False)))
@@ -85,6 +99,7 @@ def main() -> None:
                 "rollouts_seen": rollouts_seen,
                 "failures_seen": failures_seen,
                 "candidates": len(ordered),
+                "max_source_step": args.max_source_step,
                 "recoverable_failure_yield": (
                     len(ordered) / failures_seen if failures_seen else 0.0
                 ),

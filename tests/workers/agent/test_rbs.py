@@ -8,7 +8,10 @@ import pytest
 import torch
 
 from tools.rbs import build_rbs_pair
-from tools.rbs.common import recoverable_candidate_from_info
+from tools.rbs.common import (
+    recoverable_candidate_from_info,
+    select_online_rbs_group_candidates,
+)
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
 from vlnce_server.replay import (
     attach_model_observation,
@@ -188,6 +191,41 @@ def test_candidate_uses_nonterminal_best_turn_and_no_expert_actions():
     assert "stop" not in candidate["history_actions"]
     assert candidate["expert_actions"] == []
     assert len(candidate["expected_replay_trace"]) == 3
+
+
+def test_online_rbs_selects_one_state_only_for_an_all_failed_group():
+    weaker = _recoverable_info()
+    weaker["episode_id"] = 12
+    weaker["distance_to_goal"] = 5.5
+    infos = [_recoverable_info(), weaker, {}, {}]
+
+    selected = select_online_rbs_group_candidates(
+        infos,
+        [False, False, False, False],
+        rollout_n=4,
+        source_step=9,
+    )
+    assert list(selected) == [0]
+    assert selected[0]["episode_id"] == 11
+    assert selected[0]["source_training_step"] == 9
+    assert selected[0]["source_rollout_index"] == 0
+
+    assert select_online_rbs_group_candidates(
+        infos,
+        [False, True, False, False],
+        rollout_n=4,
+        source_step=9,
+    ) == {}
+
+
+def test_online_rbs_group_shape_validation_is_fail_closed():
+    with pytest.raises(ValueError, match="not divisible"):
+        select_online_rbs_group_candidates(
+            [_recoverable_info()],
+            [False],
+            rollout_n=4,
+            source_step=1,
+        )
 
 
 def test_build_pair_keeps_rows_and_budget_manifest(tmp_path, monkeypatch):

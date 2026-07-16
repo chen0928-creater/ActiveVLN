@@ -17,6 +17,8 @@ SERVER_URL=${SERVER_URL:-http://127.0.0.1:5001}
 TRAIN_CONFIG_NAME=${TRAIN_CONFIG_NAME:-train_vlnce_4gpus.yaml}
 TEST_FREQ=${TEST_FREQ:-10000000}
 SAVE_BEST_ONLY=${SAVE_BEST_ONLY:-false}
+ALLOW_PARTIAL_HORIZON=${ALLOW_PARTIAL_HORIZON:-false}
+RESUME_FROM_PATH=${RESUME_FROM_PATH:-}
 RUN_TAG=${RUN_TAG:-}
 if [[ -z "${TRAIN_STEPS:-}" ]]; then
   if [[ "${MODE}" == "mine" ]]; then
@@ -97,7 +99,12 @@ else
     --rollout-n "${ROLLOUT_N}" \
     --fixed-step-budget "${FIXED_STEP_BUDGET}" \
     --fixed-turn-budget "${FIXED_TURN_BUDGET}" \
-    --dynamic-sampling-attempts "${DYNAMIC_SAMPLING_ATTEMPTS}"
+    --dynamic-sampling-attempts "${DYNAMIC_SAMPLING_ATTEMPTS}" \
+    $(if [[ "${ALLOW_PARTIAL_HORIZON}" == "true" ]]; then printf '%s' '--allow-partial-horizon'; fi)
+
+  CONTRACT_TRAIN_STEPS=$(${PYTHON} -c \
+    'import json,sys; print(json.load(open(sys.argv[1]))["paired_budget"]["train_steps"])' \
+    "${PAIR_MANIFEST}")
 
   RUN_CONTRACT=${RUN_CONTRACT:-$(dirname "${PAIR_MANIFEST}")/run_contract.json}
   ${PYTHON} tools/rbs/lock_run_contract.py \
@@ -108,7 +115,7 @@ else
     --val-parquet "${VAL_PARQUET}" \
     --server-url "${SERVER_URL}" \
     --seed "${SEED}" \
-    --train-steps "${TRAIN_STEPS}" \
+    --train-steps "${CONTRACT_TRAIN_STEPS}" \
     --train-batch-size "${TRAIN_BATCH_SIZE}" \
     --rollout-n "${ROLLOUT_N}" \
     --fixed-step-budget "${FIXED_STEP_BUDGET}" \
@@ -128,20 +135,55 @@ ${PYTHON} tools/rbs/check_vlnce_server_coverage.py \
 
 RUN_DIR=${LOG_ROOT}/${EXPERIMENT_NAME}
 ROLLOUT_LOG=${RUN_DIR}/checkpoints/rollout.jsonl
-if [[ -e "${ROLLOUT_LOG}" ]]; then
+RESUME_OVERRIDES=("trainer.resume_mode=disable")
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  if [[ ! -d "${RESUME_FROM_PATH}/actor" ]]; then
+    echo "Resume actor checkpoint not found: ${RESUME_FROM_PATH}/actor"
+    exit 1
+  fi
+  if [[ ! -f "${RESUME_FROM_PATH}/data.pt" ]]; then
+    echo "Resume dataloader state not found: ${RESUME_FROM_PATH}/data.pt"
+    exit 1
+  fi
+  RESUME_FROM_PATH=$(readlink -f "${RESUME_FROM_PATH}")
+  CHECKPOINT_ROOT=$(readlink -f "${RUN_DIR}/checkpoints")
+  if [[ "$(dirname "${RESUME_FROM_PATH}")" != "${CHECKPOINT_ROOT}" ]]; then
+    echo "Resume checkpoint must belong to this run: ${CHECKPOINT_ROOT}"
+    exit 1
+  fi
+  RESUME_STEP=${RESUME_FROM_PATH##*global_step_}
+  if [[ ! "${RESUME_STEP}" =~ ^[0-9]+$ ]]; then
+    echo "Resume path must end in global_step_<integer>: ${RESUME_FROM_PATH}"
+    exit 1
+  fi
+  if (( RESUME_STEP >= TRAIN_STEPS )); then
+    echo "TRAIN_STEPS must be greater than resume step: ${TRAIN_STEPS} <= ${RESUME_STEP}"
+    exit 1
+  fi
+  RESUME_OVERRIDES=(
+    "trainer.resume_mode=resume_path"
+    "trainer.resume_from_path=${RESUME_FROM_PATH}"
+  )
+elif [[ -e "${ROLLOUT_LOG}" ]]; then
   echo "Refusing to append to an existing rollout log: ${ROLLOUT_LOG}"
   echo "Use a fresh SEED/run directory, or archive that exact run first."
   exit 1
 fi
 mkdir -p "${RUN_DIR}"
-LOG_FILE=${RUN_DIR}/train.log
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  LOG_FILE=${RESUME_LOG_FILE:-${RUN_DIR}/train_resume_step${RESUME_STEP}_to${TRAIN_STEPS}.log}
+else
+  LOG_FILE=${RUN_DIR}/train.log
+fi
 
 echo "mode=${MODE}"
 echo "gpus=${CUDA_VISIBLE_DEVICES}"
 echo "train_file=${TRAIN_FILE}"
 echo "train_steps=${TRAIN_STEPS}"
+echo "contract_train_steps=${CONTRACT_TRAIN_STEPS:-${TRAIN_STEPS}}"
 echo "run_dir=${RUN_DIR}"
 echo "log_file=${LOG_FILE}"
+echo "resume_from_path=${RESUME_FROM_PATH:-disabled}"
 
 COMMON_OVERRIDES=(
   "data.train_files=[${TRAIN_FILE}]"
@@ -179,11 +221,11 @@ COMMON_OVERRIDES=(
   "trainer.best_metric_tie_break_mode=min"
   "trainer.max_actor_ckpt_to_keep=1"
   "trainer.max_critic_ckpt_to_keep=1"
-  "trainer.resume_mode=disable"
   "trainer.logger=['console']"
   "trainer.project_name=activevln_rbs_pair"
   "trainer.experiment_name=${EXPERIMENT_NAME}"
   "trainer.default_local_dir=${RUN_DIR}/checkpoints"
+  "${RESUME_OVERRIDES[@]}"
 )
 
 PYTHONUNBUFFERED=1 "${PYTHON}" -m verl.trainer.main_ppo \

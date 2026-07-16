@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 def _finite(value: Any) -> float | None:
@@ -180,3 +180,62 @@ def candidate_rank(candidate: Mapping[str, Any]) -> tuple[Any, ...]:
         int(candidate["best_action_count"]),
         str(candidate["candidate_id"]),
     )
+
+
+def select_online_rbs_group_candidates(
+    infos: Sequence[Mapping[str, Any]],
+    task_successes: Sequence[bool],
+    *,
+    rollout_n: int,
+    source_step: int,
+    min_progress_m: float = 1.0,
+    min_regression_m: float = 0.5,
+    min_steps_after_best: int = 3,
+    success_distance: float = 3.0,
+    max_best_distance: float = 6.0,
+) -> dict[int, dict[str, Any]]:
+    """Choose at most one online RBS state for each all-failed GRPO group.
+
+    Every returned candidate comes from the group's just-completed normal
+    rollouts.  Groups that already contain a successful trajectory are left
+    untouched.  Selecting one state per group is important: all ``rollout_n``
+    recovery branches must share the same physical state and causal history so
+    that they form a valid GRPO comparison group.
+    """
+
+    rollout_n = int(rollout_n)
+    if rollout_n <= 0:
+        raise ValueError("rollout_n must be positive")
+    if len(infos) != len(task_successes):
+        raise ValueError(
+            "infos/task_successes length mismatch: "
+            f"{len(infos)} != {len(task_successes)}"
+        )
+    if len(infos) % rollout_n != 0:
+        raise ValueError(
+            f"rollout count {len(infos)} is not divisible by rollout_n={rollout_n}"
+        )
+
+    selected: dict[int, dict[str, Any]] = {}
+    for group_idx, group_start in enumerate(range(0, len(infos), rollout_n)):
+        group_end = group_start + rollout_n
+        if any(bool(value) for value in task_successes[group_start:group_end]):
+            continue
+
+        candidates = []
+        for rollout_idx in range(group_start, group_end):
+            candidate = recoverable_candidate_from_info(
+                infos[rollout_idx],
+                source_step=int(source_step),
+                source_rollout_index=rollout_idx,
+                min_progress_m=float(min_progress_m),
+                min_regression_m=float(min_regression_m),
+                min_steps_after_best=int(min_steps_after_best),
+                success_distance=float(success_distance),
+                max_best_distance=float(max_best_distance),
+            )
+            if candidate is not None:
+                candidates.append(candidate)
+        if candidates:
+            selected[group_idx] = min(candidates, key=candidate_rank)
+    return selected

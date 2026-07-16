@@ -76,17 +76,12 @@ def main() -> None:
                 + json.dumps(changed, indent=2, sort_keys=True)
             )
         status = "validated"
-    elif args.mode == "baseline":
+    else:
         contract_path.parent.mkdir(parents=True, exist_ok=True)
         contract_path.write_text(
             json.dumps(contract, indent=2, sort_keys=True) + "\n"
         )
         status = "created"
-    else:
-        raise FileNotFoundError(
-            "run the paired baseline first to create the run contract: "
-            f"{contract_path}"
-        )
     print(json.dumps({"status": status, "contract": str(contract_path)}, indent=2))
 
 

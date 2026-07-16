@@ -65,6 +65,24 @@ def main() -> None:
     parser.add_argument("--train-batch-size", type=int, default=8)
     parser.add_argument("--rollout-n", type=int, default=4)
     parser.add_argument("--dynamic-sampling-attempts", type=int, default=1)
+    parser.add_argument(
+        "--schedule-rows",
+        type=int,
+        default=None,
+        help=(
+            "Build an exact training-horizon schedule instead of rewriting "
+            "the full base parquet. Must equal train-steps * train-batch-size."
+        ),
+    )
+    parser.add_argument(
+        "--candidate-unit",
+        choices=("episode", "state"),
+        default="episode",
+        help=(
+            "Select at most one candidate per episode or distinct candidate "
+            "states. State mode permits different prefixes from one episode."
+        ),
+    )
     args = parser.parse_args()
 
     if not 0.0 < args.rbs_fraction < 1.0:
@@ -78,6 +96,13 @@ def main() -> None:
         or args.dynamic_sampling_attempts <= 0
     ):
         raise ValueError("paired training and sampling counts must be positive")
+    if args.schedule_rows is not None:
+        expected_schedule_rows = args.train_steps * args.train_batch_size
+        if args.schedule_rows != expected_schedule_rows:
+            raise ValueError(
+                "schedule-rows must equal train-steps * train-batch-size: "
+                f"{args.schedule_rows} != {expected_schedule_rows}"
+            )
 
     base_path = Path(args.base_parquet).resolve()
     rows = pq.read_table(base_path).to_pylist()
@@ -101,6 +126,7 @@ def main() -> None:
         episode_to_rows.setdefault(source_episode, []).append(index)
 
     best_by_episode: dict[tuple[str, str, int], dict] = {}
+    candidates_by_id: dict[str, dict] = {}
     for candidate in _load_candidates(args.candidates):
         if candidate.get("schema_version") != "activevln.rbs.v1":
             raise ValueError("unsupported RBS candidate schema")
@@ -111,19 +137,41 @@ def main() -> None:
         )
         if source_episode not in episode_to_rows:
             continue
+        candidate_id = str(candidate.get("candidate_id", ""))
+        if not candidate_id:
+            raise ValueError("RBS candidate is missing candidate_id")
+        candidates_by_id[candidate_id] = candidate
         old = best_by_episode.get(source_episode)
         if old is None or candidate_rank(candidate) < candidate_rank(old):
             best_by_episode[source_episode] = candidate
 
-    target_count = int(round(len(rows) * args.rbs_fraction))
-    if len(best_by_episode) < target_count:
+    output_row_count = args.schedule_rows or len(rows)
+    if output_row_count > len(rows) and args.candidate_unit == "episode":
         raise RuntimeError(
-            f"need {target_count} unique recoverable episodes for "
-            f"rbs_fraction={args.rbs_fraction}, found {len(best_by_episode)}"
+            "episode candidate mode cannot build a schedule longer than the "
+            "base parquet without repeating normal rows"
         )
-    source_episodes = sorted(best_by_episode)
-    random.Random(args.seed).shuffle(source_episodes)
-    selected_source_episodes = set(source_episodes[:target_count])
+    target_count = int(round(output_row_count * args.rbs_fraction))
+    candidate_pool = (
+        list(candidates_by_id.values())
+        if args.candidate_unit == "state"
+        else list(best_by_episode.values())
+    )
+    if len(candidate_pool) < target_count:
+        raise RuntimeError(
+            f"need {target_count} unique recoverable {args.candidate_unit}s for "
+            f"rbs_fraction={args.rbs_fraction}, found {len(candidate_pool)}"
+        )
+    candidate_pool.sort(
+        key=lambda candidate: (
+            str(candidate.get("data_source", "r2r")),
+            str(candidate.get("split", "")),
+            int(candidate["episode_id"]),
+            str(candidate["candidate_id"]),
+        )
+    )
+    random.Random(args.seed).shuffle(candidate_pool)
+    selected_candidates = candidate_pool[:target_count]
 
     rbs_per_full_batch_float = args.train_batch_size * args.rbs_fraction
     rbs_per_full_batch = int(round(rbs_per_full_batch_float))
@@ -132,18 +180,30 @@ def main() -> None:
             "rbs-fraction * train-batch-size must be an integer so every "
             "complete batch has the same RBS composition"
         )
-    selected_original_indices = {
-        episode_to_rows[source_episode][0]
-        for source_episode in selected_source_episodes
-    }
-    selected_indices = sorted(selected_original_indices)
+    recovery_specs = []
+    for candidate in selected_candidates:
+        source_episode = (
+            str(candidate.get("data_source", "r2r")),
+            str(candidate["split"]),
+            int(candidate["episode_id"]),
+        )
+        recovery_specs.append((episode_to_rows[source_episode][0], candidate))
+
+    selected_original_indices = {index for index, _ in recovery_specs}
     normal_indices = [
-        index for index in range(len(rows))
+        index
+        for index in range(len(rows))
         if index not in selected_original_indices
     ]
+    normal_needed = output_row_count - target_count
+    if len(normal_indices) < normal_needed:
+        raise RuntimeError(
+            f"need {normal_needed} distinct normal rows, found {len(normal_indices)}"
+        )
+    normal_indices = normal_indices[:normal_needed]
     batch_sizes = [
-        min(args.train_batch_size, len(rows) - start)
-        for start in range(0, len(rows), args.train_batch_size)
+        min(args.train_batch_size, output_row_count - start)
+        for start in range(0, output_row_count, args.train_batch_size)
     ]
     batch_rbs_counts = []
     remaining_rbs = target_count
@@ -163,22 +223,30 @@ def main() -> None:
     if remaining_rbs != 0 or sum(batch_rbs_counts) != target_count:
         raise RuntimeError("failed to allocate the requested RBS fraction by batch")
 
-    ordered_original_indices = []
+    row_specs: list[tuple[int, dict | None]] = []
     selected_cursor = 0
     normal_cursor = 0
     for batch_size, batch_rbs in zip(batch_sizes, batch_rbs_counts):
-        ordered_original_indices.extend(
-            selected_indices[selected_cursor:selected_cursor + batch_rbs]
+        row_specs.extend(
+            recovery_specs[selected_cursor:selected_cursor + batch_rbs]
         )
         selected_cursor += batch_rbs
         normal_count = batch_size - batch_rbs
-        ordered_original_indices.extend(
-            normal_indices[normal_cursor:normal_cursor + normal_count]
+        row_specs.extend(
+            (index, None)
+            for index in normal_indices[normal_cursor:normal_cursor + normal_count]
         )
         normal_cursor += normal_count
-    if sorted(ordered_original_indices) != list(range(len(rows))):
-        raise RuntimeError("paired batch construction did not preserve every base row")
-    rows = [rows[index] for index in ordered_original_indices]
+    if len(row_specs) != output_row_count:
+        raise RuntimeError("paired batch construction produced the wrong row count")
+    if args.schedule_rows is None:
+        ordered_original_indices = [index for index, _ in row_specs]
+        if sorted(ordered_original_indices) != list(range(len(rows))):
+            raise RuntimeError(
+                "paired batch construction did not preserve every base row"
+            )
+    source_rows = rows
+    rows = [source_rows[index] for index, _ in row_specs]
 
     baseline_rows = deepcopy(rows)
     rbs_rows = deepcopy(rows)
@@ -189,19 +257,8 @@ def main() -> None:
         pair_id = f"row-{index:08d}"
         baseline_info = _base_extra_info(baseline_row.get("extra_info"), pair_id)
         rbs_info = _base_extra_info(rbs_row.get("extra_info"), pair_id)
-        source_episode = (
-            str(baseline_row.get("data_source", "r2r")),
-            str(baseline_info["split"]),
-            int(baseline_info["episode_id"]),
-        )
-        selected_key = (
-            f"{source_episode[0]}:{source_episode[1]}:{source_episode[2]}"
-        )
-        if (
-            source_episode in selected_source_episodes
-            and selected_key not in selected_rows
-        ):
-            candidate = best_by_episode[source_episode]
+        original_row_index, candidate = row_specs[index]
+        if candidate is not None:
             rbs_info.update(
                 {
                     "rbs_state_type": "recoverable_best",
@@ -216,11 +273,12 @@ def main() -> None:
                     "rbs_candidate_id": candidate["candidate_id"],
                 }
             )
-            selected_rows[selected_key] = {
+            selected_rows[pair_id] = {
                 "row_index": index,
-                "original_row_index": ordered_original_indices[index],
+                "original_row_index": original_row_index,
                 "pair_id": pair_id,
                 "candidate_id": candidate["candidate_id"],
+                "episode_id": int(candidate["episode_id"]),
             }
         baseline_row["extra_info"] = baseline_info
         rbs_row["extra_info"] = rbs_info
@@ -246,10 +304,13 @@ def main() -> None:
         "rbs_parquet": str(rbs_path),
         "rbs_sha256": _sha256(rbs_path),
         "rows": len(rows),
+        "base_rows": len(source_rows),
+        "schedule_rows": args.schedule_rows,
         "rbs_rows": target_count,
         "rbs_fraction": target_count / len(rows),
         "train_batch_size": args.train_batch_size,
         "rbs_per_full_batch": rbs_per_full_batch,
+        "candidate_unit": args.candidate_unit,
         "seed": args.seed,
         "paired_budget": {
             "train_steps": args.train_steps,

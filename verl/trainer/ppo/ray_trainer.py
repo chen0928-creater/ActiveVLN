@@ -1541,6 +1541,9 @@ class RayPPOTrainer:
                     turn_budget_list, dtype=int)
                 gen_batch.non_tensor_batch['full_gt_action_seqs'] = np.array(
                     full_gt_action_seqs, dtype=object)
+                # Propagate the optimizer step into the rollout worker so an
+                # online RBS candidate records the step where it was mined.
+                gen_batch.meta_info["global_step"] = int(self.global_steps)
 
                 if self.config.actor_rollout_ref.rollout.agent.activate_agent:
                     tool_name_key = self.config.actor_rollout_ref.rollout.agent.tool_name_key

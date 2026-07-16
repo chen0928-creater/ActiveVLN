@@ -530,11 +530,30 @@ class VLNCEEnv:
         locations = ray.get(self.sim.get_locations.remote())
         self.history_locations = locations["locations"]
         gt_locations = locations["gt_locations"]
-        assert len(self.history_locations) <= len(gt_locations)
-        
-        # assert np.allclose(self.history_locations, gt_locations[:len(self.history_locations)])
-        mean_diff = np.linalg.norm(self.history_locations - gt_locations[:len(self.history_locations)], ord=2).mean()
-        print(f"Mean difference between history locations and gt locations: {mean_diff:.4f}")
+        if self.config.strict_replay_validation:
+            # RBS prefixes are sampled policy trajectories, not prefixes of the
+            # expert reference path.  They can therefore be longer than the
+            # expert trajectory.  Exact replay has already been verified above
+            # against the recorded physical/model-observation trace, which is
+            # the correct invariant for an RBS start state.
+            print(
+                "Strict replay trace validated; skipping expert-trajectory "
+                f"length check (replay_locations={len(self.history_locations)}, "
+                f"gt_locations={len(gt_locations)})."
+            )
+        else:
+            assert len(self.history_locations) <= len(gt_locations)
+
+            # assert np.allclose(self.history_locations, gt_locations[:len(self.history_locations)])
+            mean_diff = np.linalg.norm(
+                self.history_locations
+                - gt_locations[: len(self.history_locations)],
+                ord=2,
+            ).mean()
+            print(
+                "Mean difference between history locations and gt locations: "
+                f"{mean_diff:.4f}"
+            )
     
         return ray.get(self.sim.save_current_state.remote())
         

@@ -123,12 +123,20 @@ actor_rollout_ref:
       # identical; only rbs_state_type/history fields differ between datasets.
       rbs:
         enable: false
+        collect_trace: false
         fixed_step_budget: 60
         fixed_turn_budget: 20
         strict_replay_validation: true
         require_success_group: true
         mining:
           enable: false
+        online:
+          enable: false
+          min_progress_m: 1.0
+          min_regression_m: 0.5
+          min_steps_after_best: 3
+          success_distance: 3.0
+          max_best_distance: 6.0
       reward:
         reward_type: weighted_success_ndtw
         success_reward_base: 10.0

@@ -16,6 +16,7 @@ from vlnce_server.client import BatchEnvClient
 from vlnce_server.env_config import VLNCEEnvConfig
 from vlnce_server.replay import validate_replay_model_context
 from vlnce_server.utils.parse_utils import extract_action_content, parse_action
+from tools.rbs.common import select_online_rbs_group_candidates
 from dataclasses import asdict
 from types import SimpleNamespace
 from verl.workers.agent.recovery_sampling import (
@@ -314,6 +315,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     recovery_cfg = config.agent.get("recovery_sampling", {})
     rbs_cfg = config.agent.get("rbs", {})
     rbs_pair_enabled = bool(rbs_cfg.get("enable", False)) and not is_validate
+    online_rbs_cfg = rbs_cfg.get("online", {})
+    online_rbs_enabled = rbs_pair_enabled and bool(
+        online_rbs_cfg.get("enable", False)
+    )
     prompt_rbs_state_types = [
         str(prompts[i].non_tensor_batch.get("rbs_state_type", "normal")).lower()
         for i in range(len(prompts))
@@ -336,6 +341,23 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 "RBS require_success_group=true requires dynamic sampling"
             )
     recovery_enabled = bool(recovery_cfg.get("enable", False)) and not is_validate
+    if online_rbs_enabled:
+        if recovery_enabled:
+            raise ValueError(
+                "online RBS and legacy recovery_sampling cannot be enabled together"
+            )
+        if not bool(config.agent.get("enable_dynamic_sampling", False)):
+            raise ValueError("online RBS requires enable_dynamic_sampling=true")
+        if int(config.agent.get("max_sample_attempts", 0)) != 1:
+            raise ValueError(
+                "online RBS requires exactly one retry so baseline and RBS "
+                "use the same n + n rollout budget"
+            )
+        if any(state_type != "normal" for state_type in prompt_rbs_state_types):
+            raise ValueError(
+                "online RBS must start from normal episode-start prompts; "
+                "the recovery state is mined and replayed in the same step"
+            )
     recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
     sgca_enabled = recovery_enabled and recovery_strategy in {
         "sgca",
@@ -2309,7 +2331,36 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                         "recovery_sampling": recovery_metadata,
                     }
 
-    # perform dynamic sampling if no trajectory in the group successfully reaches the goal
+    online_rbs_group_candidates = {}
+    online_rbs_applied_groups = set()
+    if online_rbs_enabled:
+        online_rbs_group_candidates = select_online_rbs_group_candidates(
+            info_list,
+            task_success_list,
+            rollout_n=sampling_params.n,
+            source_step=int(prompts.meta_info.get("global_step", -1)),
+            min_progress_m=float(online_rbs_cfg.get("min_progress_m", 1.0)),
+            min_regression_m=float(
+                online_rbs_cfg.get("min_regression_m", 0.5)
+            ),
+            min_steps_after_best=int(
+                online_rbs_cfg.get("min_steps_after_best", 3)
+            ),
+            success_distance=float(
+                online_rbs_cfg.get("success_distance", 3.0)
+            ),
+            max_best_distance=float(
+                online_rbs_cfg.get("max_best_distance", 6.0)
+            ),
+        )
+        print(
+            " [Online RBS] "
+            f"eligible_groups={len(online_rbs_group_candidates)}/{batch_size}"
+        )
+
+    # Retry each zero-success group once.  In online RBS mode, an eligible
+    # group is retried from one shared, exactly replayed best state; otherwise
+    # the retry remains the ordinary episode-start dynamic sample.
     if (
         not is_validate
         and not state_action_il_enabled
@@ -2335,9 +2386,38 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             )[0]
             if len(groups_need_resample) <= 0:
                 break
-            ds_prompts = prompts[groups_need_resample]
+            ds_prompts = deepcopy(prompts[groups_need_resample])
             ds_vllm_inputs = [vllm_inputs[i] for i in groups_need_resample]
             ds_multi_modal_inputs = [multi_modal_inputs[i] for i in groups_need_resample]
+
+            ds_online_candidates = [
+                online_rbs_group_candidates.get(int(group_idx))
+                for group_idx in groups_need_resample
+            ]
+            for ds_group_idx, candidate in enumerate(ds_online_candidates):
+                if candidate is None:
+                    continue
+                ds_prompts.non_tensor_batch["history_actions"][ds_group_idx] = list(
+                    candidate["history_actions"]
+                )
+                ds_prompts.non_tensor_batch["history_action_groups"][
+                    ds_group_idx
+                ] = [list(group) for group in candidate["history_action_groups"]]
+                ds_prompts.non_tensor_batch["history_responses"][ds_group_idx] = list(
+                    candidate["history_responses"]
+                )
+                ds_prompts.non_tensor_batch["expected_replay_trace"][
+                    ds_group_idx
+                ] = deepcopy(candidate["expected_replay_trace"])
+                ds_prompts.non_tensor_batch["rbs_state_type"][
+                    ds_group_idx
+                ] = "recoverable_best"
+                ds_prompts.non_tensor_batch["step_budget"][ds_group_idx] = int(
+                    rbs_cfg.get("fixed_step_budget", 60)
+                )
+                ds_prompts.non_tensor_batch["turn_budget"][ds_group_idx] = int(
+                    rbs_cfg.get("fixed_turn_budget", 20)
+                )
 
             ds_observations, ds_rewards, ds_dones, ds_infos = env.reset(ds_prompts, ds_vllm_inputs, n=sampling_params.n)
 
@@ -2407,15 +2487,24 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                         source_group * sampling_params.n
                         + idx % sampling_params.n
                     )
-                    expected_prefix_tokens = replay_prefix_token_count_list[
-                        source_idx
+                    online_candidate = ds_online_candidates[
+                        idx // sampling_params.n
                     ]
-                    if len(obs_token_ids_model) != expected_prefix_tokens:
-                        raise RuntimeError(
-                            "Dynamic replay prefix length changed across resets: "
-                            f"expected={expected_prefix_tokens} "
-                            f"actual={len(obs_token_ids_model)}"
+                    if online_candidate is not None:
+                        replay_prefix_token_count_list[source_idx] = len(
+                            obs_token_ids_model
                         )
+                        rbs_is_sample_list[source_idx] = True
+                    else:
+                        expected_prefix_tokens = replay_prefix_token_count_list[
+                            source_idx
+                        ]
+                        if len(obs_token_ids_model) != expected_prefix_tokens:
+                            raise RuntimeError(
+                                "Dynamic replay prefix length changed across resets: "
+                                f"expected={expected_prefix_tokens} "
+                                f"actual={len(obs_token_ids_model)}"
+                            )
                     if torch.any(
                         ds_running_action_masks[idx][
                             -len(obs_token_ids_model):
@@ -2600,6 +2689,70 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 state_aux_reward_list[from_range] = [0.0] * sampling_params.n
                 for reset_idx in range(from_range.start, from_range.stop):
                     _reset_rollout_diagnostics(reset_idx)
+
+                online_candidate = ds_online_candidates[i]
+                if online_candidate is not None:
+                    online_rbs_applied_groups.add(group_idx)
+                    branch_successes = [
+                        bool(success)
+                        for success in ds_task_success_list[to_range]
+                    ]
+                    group_accepted = any(branch_successes)
+                    successful_branches = sum(branch_successes)
+                    for branch_idx, target_idx in enumerate(
+                        range(from_range.start, from_range.stop)
+                    ):
+                        branch_info = info_list[target_idx]
+                        branch_distance = branch_info.get("distance_to_goal")
+                        try:
+                            regret_reduction = float(
+                                online_candidate["final_distance"]
+                            ) - float(branch_distance)
+                        except (TypeError, ValueError):
+                            regret_reduction = 0.0
+                        rbs_is_sample_list[target_idx] = True
+                        rbs_group_accepted_list[target_idx] = group_accepted
+                        recovery_triggered_list[target_idx] = True
+                        recovery_accepted_list[target_idx] = group_accepted
+                        recovery_branch_success_list[target_idx] = branch_successes[
+                            branch_idx
+                        ]
+                        recovery_attempted_branches_list[target_idx] = 1
+                        recovery_successful_branches_list[
+                            target_idx
+                        ] = int(branch_successes[branch_idx])
+                        recovery_regret_reduction_list[
+                            target_idx
+                        ] = regret_reduction
+                        recovery_extra_steps_list[target_idx] = int(
+                            branch_info.get("env_local_step", 0)
+                        )
+                        recovery_original_failed_list[target_idx] = True
+                        info_list[target_idx] = {
+                            **branch_info,
+                            "recovery_sampling": {
+                                "strategy": "online_rbs",
+                                "candidate_id": online_candidate["candidate_id"],
+                                "source_rollout_index": online_candidate[
+                                    "source_rollout_index"
+                                ],
+                                "branch_index": branch_idx,
+                                "start_distance": online_candidate[
+                                    "start_distance"
+                                ],
+                                "best_distance": online_candidate[
+                                    "best_distance"
+                                ],
+                                "replay_prefix_actions": online_candidate[
+                                    "best_action_count"
+                                ],
+                                "original_final_distance": online_candidate[
+                                    "final_distance"
+                                ],
+                                "group_success_count": successful_branches,
+                                "accepted": group_accepted,
+                            },
+                        }
     
     # rollout fallback
     if (
@@ -2828,7 +2981,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         for group_idx, state_type in enumerate(prompt_rbs_state_types):
             group_start = group_idx * sampling_params.n
             group_end = group_start + sampling_params.n
-            if state_type != "recoverable_best":
+            if (
+                state_type != "recoverable_best"
+                and group_idx not in online_rbs_applied_groups
+            ):
                 continue
             group_has_success = any(task_success_list[group_start:group_end])
             accepted = group_has_success or not require_success_group
@@ -3648,7 +3804,9 @@ class ParallelVlnceEnv:
                     enable_clause_state=use_clause_state,
                     enable_subgoal_prompt=enable_subgoal_prompt,
                     enable_rbs_trace=bool(
-                        rbs_cfg.get("mining", {}).get("enable", False)
+                        rbs_cfg.get("collect_trace", False)
+                        or rbs_cfg.get("mining", {}).get("enable", False)
+                        or rbs_cfg.get("online", {}).get("enable", False)
                     ),
                     strict_budget_enforcement=bool(
                         rbs_cfg.get("enable", False)
