@@ -246,7 +246,10 @@ def main() -> None:
                 "paired batch construction did not preserve every base row"
             )
     source_rows = rows
-    rows = [source_rows[index] for index, _ in row_specs]
+    # Copy each scheduled occurrence independently.  ``deepcopy(rows)`` below
+    # preserves aliasing, so copying only after this list is built would let
+    # two states from the same episode overwrite one another's RBS metadata.
+    rows = [deepcopy(source_rows[index]) for index, _ in row_specs]
 
     baseline_rows = deepcopy(rows)
     rbs_rows = deepcopy(rows)

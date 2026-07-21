@@ -123,15 +123,24 @@ actor_rollout_ref:
         fixed_turn_budget: 20
         strict_replay_validation: true
         require_success_group: true
+        # If enabled, all-zero reward groups are excluded symmetrically for
+        # normal and RBS retries so token-count normalization is fair.
+        mask_zero_success_groups: false
         mining:
           enable: false
         online:
           enable: false
+          target_fraction: 0.25
+          buffer_capacity: 256
+          buffer_ttl_steps: 50
+          warmup_steps: 0
           min_progress_m: 1.0
           min_regression_m: 0.5
-          min_steps_after_best: 3
+          min_steps_after_best: 6
           success_distance: 3.0
           max_best_distance: 6.0
+          near_best_tolerance_m: 0.5
+          max_prefix_actions: 30
       state_action_imitation:
         enable: false
       sgca:

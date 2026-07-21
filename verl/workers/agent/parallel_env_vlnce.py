@@ -1,5 +1,6 @@
 from collections import defaultdict
 import math
+import os
 import re
 import io
 import uuid
@@ -16,7 +17,10 @@ from vlnce_server.client import BatchEnvClient
 from vlnce_server.env_config import VLNCEEnvConfig
 from vlnce_server.replay import validate_replay_model_context
 from vlnce_server.utils.parse_utils import extract_action_content, parse_action
-from tools.rbs.common import select_online_rbs_group_candidates
+from tools.rbs.common import (
+    OnlineRBSReplayBuffer,
+    select_online_rbs_group_candidates,
+)
 from dataclasses import asdict
 from types import SimpleNamespace
 from verl.workers.agent.recovery_sampling import (
@@ -39,6 +43,100 @@ from verl.workers.agent.recovery_sampling import (
     VALID_STOP_READINESS,
 )
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
+
+
+_ONLINE_RBS_BUFFERS = {}
+
+
+def _online_rbs_rank_and_world() -> tuple[int, int]:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank(), torch.distributed.get_world_size()
+    return int(os.environ.get("RANK", 0)), max(1, int(os.environ.get("WORLD_SIZE", 1)))
+
+
+def _get_online_rbs_buffer(config, online_rbs_cfg) -> OnlineRBSReplayBuffer:
+    rank, world_size = _online_rbs_rank_and_world()
+    key = (
+        str(config.agent.get("experiment_name", "activevln")),
+        rank,
+    )
+    capacity = int(online_rbs_cfg.get("buffer_capacity", 256))
+    ttl_steps = int(online_rbs_cfg.get("buffer_ttl_steps", 50))
+    buffer = _ONLINE_RBS_BUFFERS.get(key)
+    if buffer is None:
+        # Stagger fractional quotas across ranks.  For example, a local batch
+        # of two with target_fraction=0.25 schedules two of four ranks each
+        # step instead of oscillating globally between zero and four.
+        initial_credit = (rank + 0.5) / world_size
+        buffer = OnlineRBSReplayBuffer(
+            capacity=capacity,
+            ttl_steps=ttl_steps,
+            initial_quota_credit=initial_credit,
+        )
+        _ONLINE_RBS_BUFFERS[key] = buffer
+    elif buffer.capacity != capacity or buffer.ttl_steps != ttl_steps:
+        raise RuntimeError(
+            "online RBS buffer configuration changed inside one worker: "
+            f"capacity={buffer.capacity}->{capacity}, "
+            f"ttl={buffer.ttl_steps}->{ttl_steps}"
+        )
+    return buffer
+
+
+def _snapshot_online_rbs_source(
+    prompts,
+    vllm_inputs,
+    multi_modal_inputs,
+    *,
+    source_group_idx: int,
+    candidate,
+):
+    prompt_item = prompts[int(source_group_idx)]
+    return {
+        "candidate": deepcopy(candidate),
+        "prompt_batch": {
+            key: value.detach().cpu().clone()
+            for key, value in prompt_item.batch.items()
+        },
+        "prompt_non_tensor": deepcopy(prompt_item.non_tensor_batch),
+        "vllm_input": deepcopy(vllm_inputs[int(source_group_idx)]),
+        "multi_modal_input": deepcopy(multi_modal_inputs[int(source_group_idx)]),
+    }
+
+
+def _install_online_rbs_source(
+    ds_prompts,
+    ds_vllm_inputs,
+    ds_multi_modal_inputs,
+    *,
+    target_group_idx: int,
+    bundle,
+) -> None:
+    target_group_idx = int(target_group_idx)
+    source_batch = bundle["prompt_batch"]
+    source_non_tensor = bundle["prompt_non_tensor"]
+    missing_batch = set(ds_prompts.batch.keys()) - set(source_batch)
+    missing_non_tensor = set(ds_prompts.non_tensor_batch) - set(source_non_tensor)
+    if missing_batch or missing_non_tensor:
+        raise RuntimeError(
+            "online RBS source prompt schema mismatch: "
+            f"missing_batch={sorted(missing_batch)}, "
+            f"missing_non_tensor={sorted(missing_non_tensor)}"
+        )
+    for key, target in ds_prompts.batch.items():
+        source = source_batch[key].to(device=target.device, dtype=target.dtype)
+        if tuple(source.shape) != tuple(target[target_group_idx].shape):
+            raise RuntimeError(
+                f"online RBS prompt tensor shape mismatch for {key}: "
+                f"{tuple(source.shape)} != {tuple(target[target_group_idx].shape)}"
+            )
+        target[target_group_idx].copy_(source)
+    for key, target in ds_prompts.non_tensor_batch.items():
+        target[target_group_idx] = deepcopy(source_non_tensor[key])
+    ds_vllm_inputs[target_group_idx] = deepcopy(bundle["vllm_input"])
+    ds_multi_modal_inputs[target_group_idx] = deepcopy(
+        bundle["multi_modal_input"]
+    )
  
 def _strip_system_block(text: str) -> str:
     """
@@ -356,8 +454,12 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         if any(state_type != "normal" for state_type in prompt_rbs_state_types):
             raise ValueError(
                 "online RBS must start from normal episode-start prompts; "
-                "the recovery state is mined and replayed in the same step"
+                "recovery states are mined from policy rollouts and installed "
+                "atomically from the online buffer"
             )
+        target_fraction = float(online_rbs_cfg.get("target_fraction", 0.25))
+        if not 0.0 <= target_fraction <= 1.0:
+            raise ValueError("online RBS target_fraction must be in [0, 1]")
     recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
     sgca_enabled = recovery_enabled and recovery_strategy in {
         "sgca",
@@ -2333,6 +2435,9 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
 
     online_rbs_group_candidates = {}
     online_rbs_applied_groups = set()
+    online_rbs_buffer = None
+    online_rbs_target_quota = 0
+    online_rbs_source_step = int(prompts.meta_info.get("global_step", -1))
     if online_rbs_enabled:
         online_rbs_group_candidates = select_online_rbs_group_candidates(
             info_list,
@@ -2352,10 +2457,49 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             max_best_distance=float(
                 online_rbs_cfg.get("max_best_distance", 6.0)
             ),
+            near_best_tolerance_m=float(
+                online_rbs_cfg.get("near_best_tolerance_m", 0.5)
+            ),
+            max_prefix_actions=int(
+                online_rbs_cfg.get("max_prefix_actions", 30)
+            ),
+            require_all_failed_group=False,
         )
+        online_rbs_buffer = _get_online_rbs_buffer(config, online_rbs_cfg)
+        added_candidates = 0
+        for source_group_idx, candidate in online_rbs_group_candidates.items():
+            source_rollout_group = int(candidate["source_rollout_index"]) // int(
+                sampling_params.n
+            )
+            if source_rollout_group != int(source_group_idx):
+                raise RuntimeError(
+                    "online RBS candidate/source prompt group mismatch: "
+                    f"{source_rollout_group} != {source_group_idx}"
+                )
+            bundle = _snapshot_online_rbs_source(
+                prompts,
+                vllm_inputs,
+                multi_modal_inputs,
+                source_group_idx=source_group_idx,
+                candidate=candidate,
+            )
+            added_candidates += int(
+                online_rbs_buffer.add(
+                    bundle,
+                    current_step=online_rbs_source_step,
+                )
+            )
+        warmup_steps = int(online_rbs_cfg.get("warmup_steps", 0))
+        if online_rbs_source_step > warmup_steps:
+            online_rbs_target_quota = online_rbs_buffer.allocate_quota(
+                batch_size=batch_size,
+                fraction=float(online_rbs_cfg.get("target_fraction", 0.25)),
+            )
         print(
             " [Online RBS] "
-            f"eligible_groups={len(online_rbs_group_candidates)}/{batch_size}"
+            f"mined_groups={len(online_rbs_group_candidates)}/{batch_size}, "
+            f"added={added_candidates}, target_quota={online_rbs_target_quota}, "
+            f"buffer={online_rbs_buffer.stats()}"
         )
 
     # Retry each zero-success group once.  In online RBS mode, an eligible
@@ -2390,13 +2534,39 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             ds_vllm_inputs = [vllm_inputs[i] for i in groups_need_resample]
             ds_multi_modal_inputs = [multi_modal_inputs[i] for i in groups_need_resample]
 
+            ds_online_bundles = [None] * len(groups_need_resample)
+            if online_rbs_enabled and online_rbs_target_quota > 0:
+                scheduled_bundles = online_rbs_buffer.pop_best(
+                    count=min(
+                        online_rbs_target_quota,
+                        len(groups_need_resample),
+                    ),
+                    current_step=online_rbs_source_step,
+                )
+                for ds_group_idx, bundle in enumerate(scheduled_bundles):
+                    ds_online_bundles[ds_group_idx] = bundle
+                print(
+                    " [Online RBS] "
+                    f"retry_groups={len(groups_need_resample)}, "
+                    f"scheduled={len(scheduled_bundles)}, "
+                    f"shortage={max(0, online_rbs_target_quota - len(scheduled_bundles))}, "
+                    f"buffer={online_rbs_buffer.stats()}"
+                )
             ds_online_candidates = [
-                online_rbs_group_candidates.get(int(group_idx))
-                for group_idx in groups_need_resample
+                None if bundle is None else bundle["candidate"]
+                for bundle in ds_online_bundles
             ]
-            for ds_group_idx, candidate in enumerate(ds_online_candidates):
-                if candidate is None:
+            for ds_group_idx, bundle in enumerate(ds_online_bundles):
+                if bundle is None:
                     continue
+                _install_online_rbs_source(
+                    ds_prompts,
+                    ds_vllm_inputs,
+                    ds_multi_modal_inputs,
+                    target_group_idx=ds_group_idx,
+                    bundle=bundle,
+                )
+                candidate = bundle["candidate"]
                 ds_prompts.non_tensor_batch["history_actions"][ds_group_idx] = list(
                     candidate["history_actions"]
                 )
@@ -2978,13 +3148,17 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         require_success_group = bool(
             rbs_cfg.get("require_success_group", True)
         )
+        mask_zero_success_groups = bool(
+            rbs_cfg.get("mask_zero_success_groups", False)
+        )
         for group_idx, state_type in enumerate(prompt_rbs_state_types):
             group_start = group_idx * sampling_params.n
             group_end = group_start + sampling_params.n
-            if (
+            is_rbs_group = not (
                 state_type != "recoverable_best"
                 and group_idx not in online_rbs_applied_groups
-            ):
+            )
+            if not is_rbs_group and not mask_zero_success_groups:
                 continue
             group_has_success = any(task_success_list[group_start:group_end])
             accepted = group_has_success or not require_success_group
@@ -2998,7 +3172,11 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                     )
                     info_list[idx] = {
                         **info_list[idx],
-                        "rbs_rejected_reason": "no_success_after_resampling",
+                        "rbs_rejected_reason": (
+                            "no_success_after_rbs_resampling"
+                            if is_rbs_group
+                            else "no_success_after_normal_resampling"
+                        ),
                     }
 
     policy_loss_token_count_list = [
@@ -3417,6 +3595,13 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     
     return DataProto.from_dict(
         tensors={
+            # These two keys intentionally override the rollout wrapper's
+            # original episode-start prompt.  They are identical in ordinary
+            # and same-group retries, but are essential when a buffered RBS
+            # state is installed into a different retry slot: policy log-probs
+            # must be conditioned on the candidate's own instruction prompt.
+            "prompts": state_tensor[:, : int(config.prompt_length)],
+            "input_ids": state_tensor,
             "response": state_tensor[:, -config.response_length: ],
             "action_mask": action_mask_tensor,
             "replay_prefix_mask": replay_prefix_mask_tensor,

@@ -87,6 +87,20 @@ def _require_vlnce_split(extra_info: dict) -> str:
     return split
 
 
+def _one_dimensional_object_array(values):
+    """Preserve each variable-length value as one object-array element.
+
+    ``np.array([[], []], dtype=object)`` has shape ``(2, 0)`` and cannot later
+    receive a mined replay prefix.  Filling a preallocated 1-D object array is
+    the fail-safe representation for empty and non-empty nested lists alike.
+    """
+
+    output = np.empty(len(values), dtype=object)
+    for index, value in enumerate(values):
+        output[index] = value
+    return output
+
+
 class Role(Enum):
     """
     To create more roles dynamically, you can subclass Role and add new members
@@ -769,14 +783,16 @@ class RayPPOTrainer:
                 episode_ids, dtype=int)
             test_gen_batch.non_tensor_batch['split'] = np.array(
                 splits, dtype=object)
-            test_gen_batch.non_tensor_batch['history_actions'] = np.array(
-                gt_actions_seqs, dtype=object)
+            test_gen_batch.non_tensor_batch['history_actions'] = (
+                _one_dimensional_object_array(gt_actions_seqs)
+            )
             test_gen_batch.non_tensor_batch['step_budget'] = np.array(
                 step_budget_list, dtype=int)
             test_gen_batch.non_tensor_batch['turn_budget'] = np.array(
                 turn_budget_list, dtype=int)
-            test_gen_batch.non_tensor_batch['full_gt_action_seqs'] = np.array(
-                full_gt_action_seqs, dtype=object)
+            test_gen_batch.non_tensor_batch['full_gt_action_seqs'] = (
+                _one_dimensional_object_array(full_gt_action_seqs)
+            )
             
             if self.config.actor_rollout_ref.rollout.agent.activate_agent:
                 tool_name_key = self.config.actor_rollout_ref.rollout.agent.tool_name_key
@@ -1525,22 +1541,27 @@ class RayPPOTrainer:
                     episode_ids, dtype=int)
                 gen_batch.non_tensor_batch['split'] = np.array(
                     splits, dtype=object)
-                gen_batch.non_tensor_batch['history_actions'] = np.array(
-                    gt_actions_seqs, dtype=object)
-                gen_batch.non_tensor_batch['history_action_groups'] = np.array(
-                    history_action_groups_list, dtype=object)
-                gen_batch.non_tensor_batch['history_responses'] = np.array(
-                    history_responses_list, dtype=object)
-                gen_batch.non_tensor_batch['expected_replay_trace'] = np.array(
-                    expected_replay_trace_list, dtype=object)
+                gen_batch.non_tensor_batch['history_actions'] = (
+                    _one_dimensional_object_array(gt_actions_seqs)
+                )
+                gen_batch.non_tensor_batch['history_action_groups'] = (
+                    _one_dimensional_object_array(history_action_groups_list)
+                )
+                gen_batch.non_tensor_batch['history_responses'] = (
+                    _one_dimensional_object_array(history_responses_list)
+                )
+                gen_batch.non_tensor_batch['expected_replay_trace'] = (
+                    _one_dimensional_object_array(expected_replay_trace_list)
+                )
                 gen_batch.non_tensor_batch['rbs_state_type'] = np.array(
                     rbs_state_type_list, dtype=object)
                 gen_batch.non_tensor_batch['step_budget'] = np.array(
                     step_budget_list, dtype=int)
                 gen_batch.non_tensor_batch['turn_budget'] = np.array(
                     turn_budget_list, dtype=int)
-                gen_batch.non_tensor_batch['full_gt_action_seqs'] = np.array(
-                    full_gt_action_seqs, dtype=object)
+                gen_batch.non_tensor_batch['full_gt_action_seqs'] = (
+                    _one_dimensional_object_array(full_gt_action_seqs)
+                )
                 # Propagate the optimizer step into the rollout worker so an
                 # online RBS candidate records the step where it was mined.
                 gen_batch.meta_info["global_step"] = int(self.global_steps)
@@ -1786,11 +1807,21 @@ class RayPPOTrainer:
                         and self.config.trainer.test_freq > 0
                         and (is_last_step or self.global_steps % self.config.trainer.test_freq == 0)
                     ):
+                        print(
+                            "[Validation] starting after completed training step "
+                            f"{self.global_steps}/{self.total_training_steps}; "
+                            "the training progress bar is updated only after validation "
+                            "finishes, so it may temporarily still display the previous step."
+                        )
                         with marked_timer("testing", timing_raw, color="green"):
                             val_metrics: dict = self._validate()
                             current_val_metrics = val_metrics
                             if is_last_step:
                                 last_val_metrics = val_metrics
+                        print(
+                            "[Validation] finished for training step "
+                            f"{self.global_steps}/{self.total_training_steps}."
+                        )
                         metrics.update(val_metrics)
 
                     esi_close_to_expiration = should_save_ckpt_esi(

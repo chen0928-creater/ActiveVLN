@@ -9,6 +9,7 @@ import torch
 
 from tools.rbs import build_rbs_pair
 from tools.rbs.common import (
+    OnlineRBSReplayBuffer,
     recoverable_candidate_from_info,
     select_online_rbs_group_candidates,
 )
@@ -226,6 +227,81 @@ def test_online_rbs_group_shape_validation_is_fail_closed():
             rollout_n=4,
             source_step=1,
         )
+
+
+def test_online_candidate_prefers_earliest_near_best_and_caps_prefix():
+    info = _recoverable_info()
+    info["gen_traj"][1]["distance_to_goal"] = 4.4
+    info["gen_traj"][2]["distance_to_goal"] = 4.0
+    candidate = recoverable_candidate_from_info(
+        info,
+        source_step=3,
+        source_rollout_index=0,
+        min_steps_after_best=0,
+        near_best_tolerance_m=0.5,
+        max_prefix_actions=3,
+    )
+    assert candidate is not None
+    assert candidate["best_distance"] == 4.4
+    assert candidate["best_action_count"] == 3
+    assert recoverable_candidate_from_info(
+        info,
+        source_step=3,
+        source_rollout_index=0,
+        min_steps_after_best=0,
+        near_best_tolerance_m=0.5,
+        max_prefix_actions=2,
+    ) is None
+
+
+def test_online_mining_can_use_failed_rollout_from_mixed_group():
+    infos = [_recoverable_info(), {}, {}, {}]
+    successes = [False, True, False, False]
+    assert select_online_rbs_group_candidates(
+        infos,
+        successes,
+        rollout_n=4,
+        source_step=1,
+    ) == {}
+    selected = select_online_rbs_group_candidates(
+        infos,
+        successes,
+        rollout_n=4,
+        source_step=1,
+        require_all_failed_group=False,
+    )
+    assert list(selected) == [0]
+
+
+def test_online_buffer_is_single_use_ttl_bounded_and_fractional():
+    buffer = OnlineRBSReplayBuffer(
+        capacity=2,
+        ttl_steps=2,
+        initial_quota_credit=0.5,
+    )
+
+    def bundle(candidate_id, step, regression):
+        return {
+            "candidate": {
+                "candidate_id": candidate_id,
+                "source_training_step": step,
+                "regression_m": regression,
+                "progress_gain_m": 2.0,
+                "best_distance": 4.0,
+                "best_action_count": 3,
+            },
+            "payload": candidate_id,
+        }
+
+    assert buffer.add(bundle("a", 1, 1.0), current_step=1)
+    assert not buffer.add(bundle("a", 1, 1.0), current_step=1)
+    assert buffer.add(bundle("b", 1, 2.0), current_step=1)
+    assert buffer.allocate_quota(batch_size=2, fraction=0.25) == 1
+    assert buffer.allocate_quota(batch_size=2, fraction=0.25) == 0
+    assert buffer.pop_best(count=1, current_step=1)[0]["payload"] == "b"
+    assert buffer.add(bundle("c", 2, 0.5), current_step=2)
+    assert buffer.prune(current_step=4) == 1
+    assert len(buffer) == 1
 
 
 def test_build_pair_keeps_rows_and_budget_manifest(tmp_path, monkeypatch):
