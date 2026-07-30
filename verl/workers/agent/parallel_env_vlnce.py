@@ -18,7 +18,10 @@ from vlnce_server.env_config import VLNCEEnvConfig
 from vlnce_server.replay import validate_replay_model_context
 from vlnce_server.utils.parse_utils import extract_action_content, parse_action
 from tools.rbs.common import (
+    AdaptiveMaturationReplayBuffer,
     OnlineRBSReplayBuffer,
+    select_counterfactual_rbs_group_candidates,
+    select_goal_completion_group_candidates,
     select_online_rbs_group_candidates,
 )
 from dataclasses import asdict
@@ -46,6 +49,7 @@ from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
 
 
 _ONLINE_RBS_BUFFERS = {}
+_AMR_BUFFERS = {}
 
 
 def _online_rbs_rank_and_world() -> tuple[int, int]:
@@ -81,6 +85,102 @@ def _get_online_rbs_buffer(config, online_rbs_cfg) -> OnlineRBSReplayBuffer:
             f"ttl={buffer.ttl_steps}->{ttl_steps}"
         )
     return buffer
+
+
+def _amr_state_path(
+    config, maturation_cfg, *, queue_type: str = "navigation"
+) -> str:
+    queue_type = str(queue_type).strip().lower()
+    if queue_type not in {"navigation", "completion"}:
+        raise ValueError(f"unknown maturation queue type: {queue_type!r}")
+    state_dir = os.path.realpath(str(maturation_cfg.get("state_dir", "")))
+    if not state_dir.startswith("/userdata/chenkq/"):
+        raise ValueError(
+            "AMR state_dir must be an absolute chenkq-owned path under "
+            f"/userdata/chenkq, got {state_dir!r}"
+        )
+    rank, _ = _online_rbs_rank_and_world()
+    filename = (
+        f"amr_rank{rank}.pt"
+        if queue_type == "navigation"
+        else f"completion_amr_rank{rank}.pt"
+    )
+    return os.path.join(state_dir, filename)
+
+
+def _get_amr_buffer(
+    config, maturation_cfg, *, queue_type: str = "navigation"
+) -> AdaptiveMaturationReplayBuffer:
+    rank, _ = _online_rbs_rank_and_world()
+    queue_type = str(queue_type).strip().lower()
+    key = (
+        str(config.agent.get("experiment_name", "activevln")),
+        rank,
+        queue_type,
+    )
+    buffer = _AMR_BUFFERS.get(key)
+    if buffer is None:
+        buffer = AdaptiveMaturationReplayBuffer(
+            capacity=int(maturation_cfg.get("buffer_capacity", 256)),
+            seed=int(maturation_cfg.get("seed", 2026)) + rank,
+            fresh_age_min=int(maturation_cfg.get("fresh_age_min", 2)),
+            fresh_age_max=int(maturation_cfg.get("fresh_age_max", 20)),
+            min_retry_cooldown=int(
+                maturation_cfg.get("min_retry_cooldown", 3)
+            ),
+            recycled_absolute_ttl=int(
+                maturation_cfg.get("recycled_absolute_ttl", 24)
+            ),
+            max_attempts=int(maturation_cfg.get("max_attempts", 2)),
+            recycled_fraction_max=float(
+                maturation_cfg.get("recycled_slot_fraction_max", 0.25)
+            ),
+            posterior_decay=float(
+                maturation_cfg.get("posterior_decay", 0.85)
+            ),
+            posterior_decay_period=int(
+                maturation_cfg.get("posterior_decay_period", 20)
+            ),
+        )
+        state_path = _amr_state_path(
+            config, maturation_cfg, queue_type=queue_type
+        )
+        if os.path.isfile(state_path):
+            state = torch.load(state_path, map_location="cpu", weights_only=False)
+            buffer.load_state_dict(state)
+            print(f" [AMR] restored rank-local state: {state_path}")
+        _AMR_BUFFERS[key] = buffer
+    return buffer
+
+
+def _persist_amr_buffer(
+    config,
+    maturation_cfg,
+    buffer,
+    *,
+    current_step: int,
+    queue_type: str = "navigation",
+) -> str:
+    state_path = _amr_state_path(
+        config, maturation_cfg, queue_type=queue_type
+    )
+    state_dir = os.path.dirname(state_path)
+    os.makedirs(state_dir, exist_ok=True)
+    temporary_path = (
+        f"{state_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    )
+    state = buffer.state_dict()
+    state["persisted_optimizer_step"] = int(current_step)
+    torch.save(state, temporary_path)
+    with open(temporary_path, "rb") as handle:
+        os.fsync(handle.fileno())
+    os.replace(temporary_path, state_path)
+    directory_fd = os.open(state_dir, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+    return state_path
 
 
 def _snapshot_online_rbs_source(
@@ -417,6 +517,18 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     online_rbs_enabled = rbs_pair_enabled and bool(
         online_rbs_cfg.get("enable", False)
     )
+    counterfactual_rbs_cfg = online_rbs_cfg.get("counterfactual", {})
+    counterfactual_rbs_enabled = online_rbs_enabled and bool(
+        counterfactual_rbs_cfg.get("enable", False)
+    )
+    maturation_cfg = counterfactual_rbs_cfg.get("maturation", {})
+    maturation_enabled = counterfactual_rbs_enabled and bool(
+        maturation_cfg.get("enable", False)
+    )
+    completion_cfg = maturation_cfg.get("completion", {})
+    completion_enabled = maturation_enabled and bool(
+        completion_cfg.get("enable", False)
+    )
     prompt_rbs_state_types = [
         str(prompts[i].non_tensor_batch.get("rbs_state_type", "normal")).lower()
         for i in range(len(prompts))
@@ -446,10 +558,13 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             )
         if not bool(config.agent.get("enable_dynamic_sampling", False)):
             raise ValueError("online RBS requires enable_dynamic_sampling=true")
-        if int(config.agent.get("max_sample_attempts", 0)) != 1:
+        expected_attempts = 2 if counterfactual_rbs_enabled else 1
+        if int(config.agent.get("max_sample_attempts", 0)) != expected_attempts:
             raise ValueError(
-                "online RBS requires exactly one retry so baseline and RBS "
-                "use the same n + n rollout budget"
+                "counterfactual online RBS requires the official two retry "
+                "rounds"
+                if counterfactual_rbs_enabled
+                else "buffered online RBS requires exactly one retry"
             )
         if any(state_type != "normal" for state_type in prompt_rbs_state_types):
             raise ValueError(
@@ -457,9 +572,63 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 "recovery states are mined from policy rollouts and installed "
                 "atomically from the online buffer"
             )
-        target_fraction = float(online_rbs_cfg.get("target_fraction", 0.25))
-        if not 0.0 <= target_fraction <= 1.0:
-            raise ValueError("online RBS target_fraction must be in [0, 1]")
+        if counterfactual_rbs_enabled:
+            if int(sampling_params.n) != 4:
+                raise ValueError(
+                    "counterfactual online RBS requires rollout.n=4"
+                )
+            if bool(rbs_cfg.get("mask_zero_success_groups", False)):
+                raise ValueError(
+                    "counterfactual online RBS must keep official final 0/4 "
+                    "groups in the policy loss"
+                )
+            if maturation_enabled:
+                if not bool(rbs_cfg.get("collect_trace", False)):
+                    raise ValueError("AMR requires rbs.collect_trace=true")
+                if not bool(rbs_cfg.get("strict_replay_validation", False)):
+                    raise ValueError(
+                        "AMR requires strict physical/model replay validation"
+                    )
+                if int(
+                    maturation_cfg.get("max_amr_groups_per_step", 1)
+                ) != 1:
+                    raise ValueError(
+                        "first-version AMR permits exactly one group per step"
+                    )
+                if int(maturation_cfg.get("max_attempts", 2)) != 2:
+                    raise ValueError("AMR max_attempts must remain 2")
+                if completion_enabled:
+                    if int(completion_cfg.get("max_attempts", 2)) != 2:
+                        raise ValueError(
+                            "goal-completion AMR max_attempts must remain 2"
+                        )
+                    if float(
+                        completion_cfg.get("goal_distance", 3.0)
+                    ) != 3.0:
+                        raise ValueError(
+                            "goal-completion v1 fixes the official success "
+                            "radius at 3.0m"
+                        )
+                    if int(
+                        completion_cfg.get("min_remaining_actions", 4)
+                    ) < 4:
+                        raise ValueError(
+                            "goal-completion candidates require at least four "
+                            "remaining actions"
+                        )
+                    if int(
+                        completion_cfg.get("min_remaining_turns", 2)
+                    ) < 2:
+                        raise ValueError(
+                            "goal-completion candidates require at least two "
+                            "remaining turns"
+                        )
+        else:
+            target_fraction = float(
+                online_rbs_cfg.get("target_fraction", 0.25)
+            )
+            if not 0.0 <= target_fraction <= 1.0:
+                raise ValueError("online RBS target_fraction must be in [0, 1]")
     recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
     sgca_enabled = recovery_enabled and recovery_strategy in {
         "sgca",
@@ -607,6 +776,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     dynamic_resample_rounds_list = []
     discarded_sampling_policy_tokens_list = []
     discarded_simulator_actions_list = []
+    policy_turn_boundary_ends_list = []
 
     env = ParallelVlnceEnv(config.agent, tokenizer, processor)
     observations, rewards, dones, infos = env.reset(prompts, vllm_inputs, n=sampling_params.n)
@@ -718,6 +888,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             dynamic_resample_rounds_list.append(0)
             discarded_sampling_policy_tokens_list.append(0)
             discarded_simulator_actions_list.append(0)
+            policy_turn_boundary_ends_list.append([])
 
     def _record_label_distribution(idx, oracle_state):
         oracle_state = dict(oracle_state or {})
@@ -1414,6 +1585,9 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 if mm_input:
                     mm_input_list[idx] = _merge_multi_modal_inputs(mm_input_list[idx], mm_input)
 
+            policy_turn_boundary_ends_list[idx].append(
+                int(running_states[idx].shape[-1])
+            )
             if running_states[idx].shape[-1] >= max_total_length or len(vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
                 assert False
 
@@ -2433,12 +2607,296 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                         "recovery_sampling": recovery_metadata,
                     }
 
+    # Freeze episode-start outcomes before any retry replaces a group.  These
+    # are the only outcomes allowed to update the outer length controller.
+    initial_task_success_list = [bool(value) for value in task_success_list]
+    initial_group_success_counts = [
+        int(
+            sum(
+                initial_task_success_list[
+                    group_idx
+                    * int(sampling_params.n):(group_idx + 1)
+                    * int(sampling_params.n)
+                ]
+            )
+        )
+        for group_idx in range(batch_size)
+    ]
+    initial_episode_ids = [
+        int(prompts[group_idx].non_tensor_batch.get("episode_id"))
+        for group_idx in range(batch_size)
+    ]
+    initial_length_bins = [
+        int(prompts[group_idx].non_tensor_batch.get("length_bin", -1))
+        for group_idx in range(batch_size)
+    ]
+    initial_raw_gt_lengths = [
+        int(prompts[group_idx].non_tensor_batch.get("raw_gt_length", -1))
+        for group_idx in range(batch_size)
+    ]
+    initial_frontier_roles = [
+        str(prompts[group_idx].non_tensor_batch.get("frontier_role", "uniform"))
+        for group_idx in range(batch_size)
+    ]
+
     online_rbs_group_candidates = {}
     online_rbs_applied_groups = set()
     online_rbs_buffer = None
     online_rbs_target_quota = 0
+    amr_buffer = None
+    completion_buffer = None
+    amr_scheduled_bundle = None
+    amr_scheduled_buffer = None
+    amr_scheduled_cfg = None
+    amr_scheduled_queue = None
+    amr_attempt_records = {}
     online_rbs_source_step = int(prompts.meta_info.get("global_step", -1))
-    if online_rbs_enabled:
+    if counterfactual_rbs_enabled:
+        online_rbs_group_candidates = (
+            select_counterfactual_rbs_group_candidates(
+                info_list,
+                task_success_list,
+                rollout_n=sampling_params.n,
+                source_step=online_rbs_source_step,
+                min_progress_m=float(
+                    counterfactual_rbs_cfg.get("min_progress_m", 1.0)
+                ),
+                success_distance=float(
+                    counterfactual_rbs_cfg.get("success_distance", 3.0)
+                ),
+                near_best_tolerance_m=float(
+                    counterfactual_rbs_cfg.get(
+                        "near_best_tolerance_m", 0.5
+                    )
+                ),
+                min_remaining_actions=int(
+                    counterfactual_rbs_cfg.get(
+                        "min_remaining_actions", 20
+                    )
+                ),
+                min_remaining_turns=int(
+                    counterfactual_rbs_cfg.get("min_remaining_turns", 8)
+                ),
+                distance_tie_tolerance_m=float(
+                    counterfactual_rbs_cfg.get(
+                        "distance_tie_tolerance_m", 0.5
+                    )
+                ),
+            )
+        )
+        if maturation_enabled:
+            amr_buffer = _get_amr_buffer(
+                config, maturation_cfg, queue_type="navigation"
+            )
+            amr_buffer.maybe_decay(current_step=online_rbs_source_step)
+            maturation_buffers = {"navigation": amr_buffer}
+            maturation_configs = {"navigation": maturation_cfg}
+            completion_group_candidates = {}
+            if completion_enabled:
+                completion_buffer = _get_amr_buffer(
+                    config, completion_cfg, queue_type="completion"
+                )
+                completion_buffer.maybe_decay(
+                    current_step=online_rbs_source_step
+                )
+                maturation_buffers["completion"] = completion_buffer
+                maturation_configs["completion"] = completion_cfg
+                completion_group_candidates = (
+                    select_goal_completion_group_candidates(
+                        info_list,
+                        task_success_list,
+                        rollout_n=sampling_params.n,
+                        source_step=online_rbs_source_step,
+                        goal_distance=float(
+                            completion_cfg.get("goal_distance", 3.0)
+                        ),
+                        min_remaining_actions=int(
+                            completion_cfg.get(
+                                "min_remaining_actions", 4
+                            )
+                        ),
+                        min_remaining_turns=int(
+                            completion_cfg.get(
+                                "min_remaining_turns", 2
+                            )
+                        ),
+                    )
+                )
+            amr_rank, amr_world_size = _online_rbs_rank_and_world()
+            scheduled_rank = (
+                max(0, online_rbs_source_step - 1) % amr_world_size
+            )
+            if (
+                amr_rank == scheduled_rank
+                and any(
+                    count == 0 for count in initial_group_success_counts
+                )
+            ):
+                # Select before inserting this step's new candidates. Age
+                # checks also fail closed against immediate same-step reuse.
+                # Exactly one distributed rank owns the global AMR slot.
+                if completion_enabled:
+                    preferred_queue = (
+                        ("completion", "completion", "navigation")[
+                            max(0, online_rbs_source_step - 1) % 3
+                        ]
+                    )
+                    queue_order = [preferred_queue] + [
+                        queue_type
+                        for queue_type in ("completion", "navigation")
+                        if queue_type != preferred_queue
+                    ]
+                else:
+                    queue_order = ["navigation"]
+                for queue_type in queue_order:
+                    scheduled = maturation_buffers[queue_type].pop_mature(
+                        current_step=online_rbs_source_step
+                    )
+                    if scheduled is None:
+                        continue
+                    amr_scheduled_bundle = scheduled
+                    amr_scheduled_buffer = maturation_buffers[queue_type]
+                    amr_scheduled_cfg = maturation_configs[queue_type]
+                    amr_scheduled_queue = queue_type
+                    break
+
+            def _add_maturation_candidates(
+                group_candidates, *, queue_type, target_buffer
+            ):
+                added = 0
+                for source_group_idx, raw_candidate in (
+                    group_candidates.items()
+                ):
+                    source_idx = int(raw_candidate["source_rollout_index"])
+                    source_rollout_group = source_idx // int(
+                        sampling_params.n
+                    )
+                    if source_rollout_group != int(source_group_idx):
+                        raise RuntimeError(
+                            "maturation candidate/source prompt group "
+                            f"mismatch: {source_rollout_group} != "
+                            f"{source_group_idx}"
+                        )
+                    best_turn = int(raw_candidate["best_turn"])
+                    boundaries = policy_turn_boundary_ends_list[source_idx]
+                    if best_turn <= 0 or best_turn > len(boundaries):
+                        raise RuntimeError(
+                            "maturation candidate lacks an exact model turn "
+                            f"boundary: best_turn={best_turn}, "
+                            f"boundaries={len(boundaries)}"
+                        )
+                    prefix_start = int(config.prompt_length)
+                    prefix_end = int(boundaries[best_turn - 1])
+                    if prefix_end <= prefix_start:
+                        raise RuntimeError(
+                            "maturation causal model prefix is empty"
+                        )
+                    candidate = dict(raw_candidate)
+                    candidate.update(
+                        {
+                            "maturation_queue": queue_type,
+                            "source_scene_id": str(
+                                prompts[
+                                    source_group_idx
+                                ].non_tensor_batch.get("scene_id", "")
+                            ),
+                            "source_length_bin": int(
+                                prompts[
+                                    source_group_idx
+                                ].non_tensor_batch.get("length_bin", -1)
+                            ),
+                            "source_raw_gt_length": int(
+                                prompts[
+                                    source_group_idx
+                                ].non_tensor_batch.get(
+                                    "raw_gt_length", -1
+                                )
+                            ),
+                            "prefix_turn_count": int(
+                                candidate["best_turn"]
+                            ),
+                            "prefix_action_count": int(
+                                candidate["best_action_count"]
+                            ),
+                            "saved_official_step_budget": int(
+                                candidate["official_step_budget"]
+                            ),
+                            "saved_official_turn_budget": int(
+                                candidate["official_turn_budget"]
+                            ),
+                            "expected_model_prefix_token_ids": (
+                                running_states[source_idx][
+                                    prefix_start:prefix_end
+                                ]
+                                .detach()
+                                .cpu()
+                                .tolist()
+                            ),
+                        }
+                    )
+                    bundle = _snapshot_online_rbs_source(
+                        prompts,
+                        vllm_inputs,
+                        multi_modal_inputs,
+                        source_group_idx=source_group_idx,
+                        candidate=candidate,
+                    )
+                    added += int(
+                        target_buffer.add_fresh(
+                            bundle, current_step=online_rbs_source_step
+                        )
+                    )
+                return added
+
+            navigation_added = _add_maturation_candidates(
+                online_rbs_group_candidates,
+                queue_type="navigation",
+                target_buffer=amr_buffer,
+            )
+            completion_added = 0
+            if completion_enabled:
+                completion_added = _add_maturation_candidates(
+                    completion_group_candidates,
+                    queue_type="completion",
+                    target_buffer=completion_buffer,
+                )
+
+            navigation_state_path = _persist_amr_buffer(
+                config,
+                maturation_cfg,
+                amr_buffer,
+                current_step=online_rbs_source_step,
+                queue_type="navigation",
+            )
+            completion_state_path = None
+            if completion_enabled:
+                completion_state_path = _persist_amr_buffer(
+                    config,
+                    completion_cfg,
+                    completion_buffer,
+                    current_step=online_rbs_source_step,
+                    queue_type="completion",
+                )
+            print(
+                " [Dual-State AMR] "
+                f"rank={amr_rank}/{amr_world_size}, "
+                f"scheduled_rank={scheduled_rank}, "
+                f"scheduled_queue={amr_scheduled_queue}, "
+                f"navigation_added={navigation_added}, "
+                f"completion_added={completion_added}, "
+                f"navigation_state={navigation_state_path}, "
+                f"completion_state={completion_state_path}, "
+                f"navigation_buffer="
+                f"{amr_buffer.stats(current_step=online_rbs_source_step)}, "
+                f"completion_buffer="
+                f"{None if completion_buffer is None else completion_buffer.stats(current_step=online_rbs_source_step)}"
+            )
+        print(
+            " [Counterfactual RBS] "
+            f"eligible_initial_zero_groups="
+            f"{len(online_rbs_group_candidates)}/{batch_size}"
+        )
+    elif online_rbs_enabled:
         online_rbs_group_candidates = select_online_rbs_group_candidates(
             info_list,
             task_success_list,
@@ -2502,13 +2960,1011 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             f"buffer={online_rbs_buffer.stats()}"
         )
 
-    # Retry each zero-success group once.  In online RBS mode, an eligible
-    # group is retried from one shared, exactly replayed best state; otherwise
-    # the retry remains the ordinary episode-start dynamic sample.
+    if (
+        counterfactual_rbs_enabled
+        and not is_validate
+        and not state_action_il_enabled
+    ):
+        def _run_counterfactual_resample_batch(
+            group_indices,
+            *,
+            candidates,
+            bundles=None,
+            n_branches,
+            retry_round,
+        ):
+            """Roll out immediate C, historical AMR, or official retry groups."""
+
+            group_indices = [int(group_idx) for group_idx in group_indices]
+            n_branches = int(n_branches)
+            if not group_indices:
+                return None
+            if len(candidates) != len(group_indices):
+                raise RuntimeError("counterfactual retry candidate/group mismatch")
+            if bundles is None:
+                bundles = [None] * len(group_indices)
+            if len(bundles) != len(group_indices):
+                raise RuntimeError("counterfactual retry bundle/group mismatch")
+            if n_branches not in {3, 4}:
+                raise ValueError(f"unsupported retry branch count: {n_branches}")
+            if n_branches == 3 and any(
+                candidate is None for candidate in candidates
+            ):
+                raise RuntimeError("C retry requires one candidate per group")
+            if n_branches == 4 and any(
+                candidate is not None and bundle is None
+                for candidate, bundle in zip(candidates, bundles)
+            ):
+                raise RuntimeError(
+                    "historical n=4 retry requires an atomic prompt bundle"
+                )
+            if any(
+                candidate is None and bundle is not None
+                for candidate, bundle in zip(candidates, bundles)
+            ):
+                raise RuntimeError("retry bundle provided without a candidate")
+
+            group_tensor = torch.tensor(group_indices, dtype=torch.long)
+            ds_prompts = deepcopy(prompts[group_tensor])
+            ds_vllm_inputs = [
+                deepcopy(vllm_inputs[group_idx])
+                for group_idx in group_indices
+            ]
+            ds_multi_modal_inputs = [
+                deepcopy(multi_modal_inputs[group_idx])
+                for group_idx in group_indices
+            ]
+            for ds_group_idx, (candidate, bundle) in enumerate(
+                zip(candidates, bundles)
+            ):
+                if candidate is None:
+                    continue
+                if bundle is not None:
+                    _install_online_rbs_source(
+                        ds_prompts,
+                        ds_vllm_inputs,
+                        ds_multi_modal_inputs,
+                        target_group_idx=ds_group_idx,
+                        bundle=bundle,
+                    )
+                else:
+                    source_group_idx = int(
+                        candidate["source_rollout_index"]
+                    ) // int(sampling_params.n)
+                    if source_group_idx != group_indices[ds_group_idx]:
+                        raise RuntimeError(
+                            "counterfactual candidate/source group mismatch: "
+                            f"{source_group_idx} != "
+                            f"{group_indices[ds_group_idx]}"
+                        )
+                ds_prompts.non_tensor_batch["history_actions"][
+                    ds_group_idx
+                ] = list(candidate["history_actions"])
+                ds_prompts.non_tensor_batch["history_action_groups"][
+                    ds_group_idx
+                ] = [
+                    list(group)
+                    for group in candidate["history_action_groups"]
+                ]
+                ds_prompts.non_tensor_batch["history_responses"][
+                    ds_group_idx
+                ] = list(candidate["history_responses"])
+                ds_prompts.non_tensor_batch["expected_replay_trace"][
+                    ds_group_idx
+                ] = deepcopy(candidate["expected_replay_trace"])
+                ds_prompts.non_tensor_batch["rbs_state_type"][
+                    ds_group_idx
+                ] = "recoverable_best"
+                ds_prompts.non_tensor_batch["step_budget"][
+                    ds_group_idx
+                ] = int(candidate["remaining_action_budget"])
+                ds_prompts.non_tensor_batch["turn_budget"][
+                    ds_group_idx
+                ] = int(candidate["remaining_turn_budget"])
+
+            ds_observations, _, _, _ = env.reset(
+                ds_prompts,
+                ds_vllm_inputs,
+                n=n_branches,
+            )
+            ds_vllm_input_list = []
+            ds_running_states = []
+            ds_running_action_masks = []
+            ds_running_attn_masks = []
+            ds_reward_tensor_list = []
+            ds_active_mask = []
+            ds_mm_input_list = []
+            ds_tool_call_cnt_list = []
+            ds_task_success_list = []
+            ds_info_list = []
+            ds_episode_len = []
+            ds_replay_prefix_token_counts = []
+
+            for ds_group_idx in range(len(group_indices)):
+                candidate = candidates[ds_group_idx]
+                for _ in range(n_branches):
+                    ds_vllm_input_list.append(
+                        deepcopy(ds_vllm_inputs[ds_group_idx])
+                    )
+                    prompt_ids = ds_prompts.batch["input_ids"][
+                        ds_group_idx, :
+                    ].clone()
+                    ds_running_states.append(prompt_ids)
+                    prompt_mask = ds_prompts.batch["attention_mask"][
+                        ds_group_idx, :
+                    ].clone()
+                    ds_running_action_masks.append(prompt_mask)
+                    ds_running_attn_masks.append(prompt_mask)
+                    ds_reward_tensor_list.append(
+                        torch.zeros_like(prompt_ids, dtype=torch.float)
+                    )
+                    ds_active_mask.append(True)
+                    ds_mm_input_list.append(
+                        deepcopy(ds_multi_modal_inputs[ds_group_idx])
+                    )
+                    ds_tool_call_cnt_list.append(0)
+                    ds_task_success_list.append(False)
+                    ds_info_list.append({})
+                    ds_episode_len.append(
+                        len(
+                            ds_prompts[ds_group_idx].non_tensor_batch.get(
+                                "history_actions"
+                            )
+                        )
+                    )
+                    ds_replay_prefix_token_counts.append(
+                        -1 if candidate is not None else 0
+                    )
+
+            for idx, obs in enumerate(ds_observations):
+                if (
+                    "prompt_token_ids_vllm" not in obs
+                    or "prompt_token_ids_model" not in obs
+                ):
+                    raise RuntimeError(
+                        "VLNCE retry reset omitted model-context tokens"
+                    )
+                obs_token_ids_vllm = obs["prompt_token_ids_vllm"]
+                obs_token_ids_model = obs["prompt_token_ids_model"].to(
+                    ds_running_states[idx].device
+                )
+                if (
+                    len(ds_vllm_input_list[idx]["prompt_token_ids"])
+                    + len(obs_token_ids_vllm)
+                    >= max_total_length
+                    or ds_running_states[idx].shape[-1]
+                    + len(obs_token_ids_model)
+                    >= max_total_length
+                ):
+                    raise RuntimeError(
+                        "counterfactual replay prefix exceeded max_total_length"
+                    )
+                ds_vllm_input_list[idx]["prompt_token_ids"] = (
+                    _concat_vllm_input(
+                        ds_vllm_input_list[idx]["prompt_token_ids"],
+                        obs_token_ids_vllm,
+                        tokenizer=tokenizer,
+                    )
+                )
+                ds_running_states[idx] = torch.cat(
+                    [ds_running_states[idx], obs_token_ids_model]
+                )
+                ds_reward_tensor_list[idx] = torch.cat(
+                    [
+                        ds_reward_tensor_list[idx],
+                        torch.zeros(
+                            len(obs_token_ids_model),
+                            dtype=torch.float,
+                            device=ds_reward_tensor_list[idx].device,
+                        ),
+                    ],
+                    dim=-1,
+                )
+                obs_mask = torch.zeros(
+                    len(obs_token_ids_model),
+                    dtype=torch.int64,
+                    device=ds_running_action_masks[idx].device,
+                )
+                ds_running_action_masks[idx] = torch.cat(
+                    [ds_running_action_masks[idx], obs_mask]
+                )
+                ds_running_attn_masks[idx] = torch.cat(
+                    [ds_running_attn_masks[idx], torch.ones_like(obs_mask)]
+                )
+                candidate = candidates[idx // n_branches]
+                if candidate is not None:
+                    ds_replay_prefix_token_counts[idx] = len(
+                        obs_token_ids_model
+                    )
+                    if torch.any(
+                        ds_running_action_masks[idx][
+                            -len(obs_token_ids_model):
+                        ]
+                        != 0
+                    ):
+                        raise RuntimeError(
+                            "counterfactual replay prefix entered policy loss"
+                        )
+                    expected_model_prefix = candidate.get(
+                        "expected_model_prefix_token_ids"
+                    )
+                    if expected_model_prefix is not None:
+                        expected_model_prefix = torch.tensor(
+                            expected_model_prefix,
+                            dtype=obs_token_ids_model.dtype,
+                            device=obs_token_ids_model.device,
+                        )
+                        if not torch.equal(
+                            obs_token_ids_model, expected_model_prefix
+                        ):
+                            raise RuntimeError(
+                                "AMR replayed model token context differs from "
+                                "the saved causal prefix"
+                            )
+                mm_data = obs.get("multi_modal_data", {})
+                if "image" in mm_data:
+                    ds_vllm_input_list[idx].setdefault(
+                        "multi_modal_data", {"image": []}
+                    )
+                    ds_vllm_input_list[idx]["multi_modal_data"].setdefault(
+                        "image", []
+                    )
+                    ds_vllm_input_list[idx]["multi_modal_data"]["image"] += (
+                        mm_data["image"]
+                    )
+                mm_input = obs.get("multi_modal_inputs", {})
+                if mm_input:
+                    ds_mm_input_list[idx] = _merge_multi_modal_inputs(
+                        ds_mm_input_list[idx], mm_input
+                    )
+
+            for turn in range(config.agent.max_turn_budget + 1):
+                if not any(ds_active_mask):
+                    break
+                print(
+                    " [Trajectory Rollout "
+                    f"(C-RBS retry #{retry_round})] turn={turn}, "
+                    f"bz={len(group_indices)}, n={n_branches}, "
+                    f"num_active={sum(ds_active_mask)}"
+                )
+                ds_active_indices = [
+                    idx
+                    for idx, is_active in enumerate(ds_active_mask)
+                    if is_active
+                ]
+                ds_active_vllm_inputs = [
+                    ds_vllm_input_list[idx] for idx in ds_active_indices
+                ]
+                ds_actions = vllm_engine.generate(
+                    prompts=ds_active_vllm_inputs,
+                    sampling_params=agent_sampling_params,
+                    use_tqdm=False,
+                )
+                if pg.is_first_rank:
+                    obs_results = env.step(ds_active_indices, ds_actions)
+                else:
+                    obs_results = None
+                ds_observations, ds_rewards, ds_dones, ds_infos = (
+                    pg.broadcast_object(obs_results)
+                )
+                for idx, obs, act, rew, done, info in zip(
+                    ds_active_indices,
+                    ds_observations,
+                    ds_actions,
+                    ds_rewards,
+                    ds_dones,
+                    ds_infos,
+                ):
+                    response_token_ids = torch.tensor(
+                        act.outputs[0].token_ids,
+                        dtype=torch.int64,
+                        device=ds_running_states[idx].device,
+                    )
+                    ds_running_states[idx] = torch.cat(
+                        [ds_running_states[idx], response_token_ids]
+                    )
+                    ds_vllm_input_list[idx]["prompt_token_ids"] = (
+                        _concat_vllm_input(
+                            ds_vllm_input_list[idx]["prompt_token_ids"],
+                            response_token_ids,
+                            tokenizer=tokenizer,
+                        )
+                    )
+                    action_reward = torch.zeros_like(
+                        response_token_ids,
+                        dtype=torch.float,
+                        device=ds_reward_tensor_list[idx].device,
+                    )
+                    ds_reward_tensor_list[idx] = torch.cat(
+                        [ds_reward_tensor_list[idx], action_reward]
+                    )
+                    ds_reward_tensor_list[idx][-1] += rew
+                    action_mask = torch.ones_like(
+                        response_token_ids,
+                        dtype=torch.int64,
+                        device=ds_running_action_masks[idx].device,
+                    )
+                    ds_running_action_masks[idx] = torch.cat(
+                        [ds_running_action_masks[idx], action_mask]
+                    )
+                    ds_running_attn_masks[idx] = torch.cat(
+                        [ds_running_attn_masks[idx], action_mask]
+                    )
+                    if (
+                        ds_running_states[idx].shape[-1] >= max_total_length
+                        or len(ds_vllm_input_list[idx]["prompt_token_ids"])
+                        >= max_total_length
+                    ):
+                        raise RuntimeError(
+                            "counterfactual retry exceeded max_total_length"
+                        )
+                    if info["task_success"]:
+                        ds_task_success_list[idx] = True
+                        if not done:
+                            raise RuntimeError(
+                                "successful VLNCE retry did not terminate"
+                            )
+                    if done:
+                        ds_active_mask[idx] = False
+                        ds_info_list[idx] = {
+                            **info,
+                            "from_dynamic_sampling": True,
+                            "is_dynamic_sampling": True,
+                            "dynamic_sampling_round": int(retry_round),
+                        }
+                        continue
+
+                    ds_tool_call_cnt_list[idx] += len(info["actions"])
+                    ds_episode_len[idx] += len(info["actions"])
+                    if (
+                        "prompt_token_ids_vllm" in obs
+                        and "prompt_token_ids_model" in obs
+                    ):
+                        obs_token_ids_vllm = obs["prompt_token_ids_vllm"]
+                        obs_token_ids_model = obs[
+                            "prompt_token_ids_model"
+                        ].to(ds_running_states[idx].device)
+                        if (
+                            len(ds_vllm_input_list[idx]["prompt_token_ids"])
+                            + len(obs_token_ids_vllm)
+                            >= max_total_length
+                            or ds_running_states[idx].shape[-1]
+                            + len(obs_token_ids_model)
+                            >= max_total_length
+                        ):
+                            raise RuntimeError(
+                                "counterfactual retry observation exceeded "
+                                "max_total_length"
+                            )
+                        ds_vllm_input_list[idx]["prompt_token_ids"] = (
+                            _concat_vllm_input(
+                                ds_vllm_input_list[idx]["prompt_token_ids"],
+                                obs_token_ids_vllm,
+                                tokenizer=tokenizer,
+                            )
+                        )
+                        ds_running_states[idx] = torch.cat(
+                            [ds_running_states[idx], obs_token_ids_model]
+                        )
+                        ds_reward_tensor_list[idx] = torch.cat(
+                            [
+                                ds_reward_tensor_list[idx],
+                                torch.zeros(
+                                    len(obs_token_ids_model),
+                                    dtype=torch.float,
+                                    device=ds_reward_tensor_list[idx].device,
+                                ),
+                            ],
+                            dim=-1,
+                        )
+                        obs_mask = torch.zeros(
+                            len(obs_token_ids_model),
+                            dtype=torch.int64,
+                            device=ds_running_action_masks[idx].device,
+                        )
+                        ds_running_action_masks[idx] = torch.cat(
+                            [ds_running_action_masks[idx], obs_mask]
+                        )
+                        ds_running_attn_masks[idx] = torch.cat(
+                            [
+                                ds_running_attn_masks[idx],
+                                torch.ones_like(obs_mask),
+                            ]
+                        )
+                        mm_data = obs.get("multi_modal_data", {})
+                        if "image" in mm_data:
+                            ds_vllm_input_list[idx].setdefault(
+                                "multi_modal_data", {"image": []}
+                            )
+                            ds_vllm_input_list[idx][
+                                "multi_modal_data"
+                            ].setdefault("image", [])
+                            ds_vllm_input_list[idx]["multi_modal_data"][
+                                "image"
+                            ] += mm_data["image"]
+                        mm_input = obs.get("multi_modal_inputs", {})
+                        if mm_input:
+                            ds_mm_input_list[idx] = (
+                                _merge_multi_modal_inputs(
+                                    ds_mm_input_list[idx], mm_input
+                                )
+                            )
+            if any(ds_active_mask):
+                unfinished = [
+                    idx
+                    for idx, is_active in enumerate(ds_active_mask)
+                    if is_active
+                ]
+                raise RuntimeError(
+                    "counterfactual retry did not finish within turn budget: "
+                    f"{unfinished[:8]}"
+                )
+            return {
+                "states": ds_running_states,
+                "action_masks": ds_running_action_masks,
+                "attention_masks": ds_running_attn_masks,
+                "rewards": ds_reward_tensor_list,
+                "tool_counts": ds_tool_call_cnt_list,
+                "successes": ds_task_success_list,
+                "infos": ds_info_list,
+                "episode_lengths": ds_episode_len,
+                "mm_inputs": ds_mm_input_list,
+                "prefix_token_counts": ds_replay_prefix_token_counts,
+            }
+
+        def _reset_replaced_branch_metadata(target_idx):
+            recovery_triggered_list[target_idx] = False
+            recovery_accepted_list[target_idx] = False
+            recovery_branch_success_list[target_idx] = False
+            recovery_attempted_branches_list[target_idx] = 0
+            recovery_successful_branches_list[target_idx] = 0
+            recovery_regret_reduction_list[target_idx] = 0.0
+            recovery_extra_steps_list[target_idx] = 0
+            recovery_original_failed_list[target_idx] = False
+            sgca_hard_score_list[target_idx] = 0.0
+            sgca_route_offset_risk_list[target_idx] = 0.0
+            sgca_preference_bonus_list[target_idx] = 0.0
+            sgca_counterfactual_delta_list[target_idx] = 0.0
+            sgca_preference_advantage_list[target_idx] = 0.0
+            sgca_original_penalty_list[target_idx] = 0.0
+            sgca_preference_margin_hit_list[target_idx] = 0.0
+            sgca_pair_retained_list[target_idx] = 0.0
+            sgca_suffix_credit_tokens_list[target_idx] = 0
+            sgca_suffix_credit_applied_list[target_idx] = 0.0
+            state_action_il_loss_mask_list[target_idx] = torch.zeros_like(
+                running_action_masks[target_idx]
+            )
+            state_action_il_steps_list[target_idx] = 0
+            state_action_il_tokens_list[target_idx] = 0
+            state_action_il_active_list[target_idx] = 0.0
+            _reset_rollout_diagnostics(target_idx)
+
+        def _discard_current_branch(target_idx):
+            discarded_sampling_policy_tokens_list[target_idx] += int(
+                running_action_masks[target_idx][
+                    int(config.prompt_length):
+                ].sum().item()
+            )
+            discarded_simulator_actions_list[target_idx] += int(
+                info_list[target_idx].get("env_local_step", 0)
+            ) + len(info_list[target_idx].get("replay_history_actions", []))
+            dynamic_resample_rounds_list[target_idx] += 1
+
+        def _install_official_retry(group_indices, retry_result):
+            for result_group_idx, group_idx in enumerate(group_indices):
+                group_idx = int(group_idx)
+                group_start = group_idx * int(sampling_params.n)
+                result_start = result_group_idx * int(sampling_params.n)
+                online_rbs_applied_groups.discard(group_idx)
+                for branch_idx in range(int(sampling_params.n)):
+                    target_idx = group_start + branch_idx
+                    result_idx = result_start + branch_idx
+                    _discard_current_branch(target_idx)
+                    running_states[target_idx] = retry_result["states"][
+                        result_idx
+                    ]
+                    running_action_masks[target_idx] = retry_result[
+                        "action_masks"
+                    ][result_idx]
+                    running_attn_masks[target_idx] = retry_result[
+                        "attention_masks"
+                    ][result_idx]
+                    reward_tensor_list[target_idx] = retry_result["rewards"][
+                        result_idx
+                    ]
+                    tool_call_cnt_list[target_idx] = retry_result[
+                        "tool_counts"
+                    ][result_idx]
+                    task_success_list[target_idx] = retry_result["successes"][
+                        result_idx
+                    ]
+                    info_list[target_idx] = retry_result["infos"][result_idx]
+                    episode_len[target_idx] = retry_result[
+                        "episode_lengths"
+                    ][result_idx]
+                    mm_input_list[target_idx] = retry_result["mm_inputs"][
+                        result_idx
+                    ]
+                    replay_prefix_token_count_list[target_idx] = 0
+                    rbs_is_sample_list[target_idx] = False
+                    rbs_group_accepted_list[target_idx] = True
+                    policy_turn_boundary_ends_list[target_idx] = []
+                    _reset_replaced_branch_metadata(target_idx)
+
+        def _install_amr_retry(group_idx, retry_result, bundle):
+            group_idx = int(group_idx)
+            group_start = group_idx * int(sampling_params.n)
+            candidate = bundle["candidate"]
+            branch_successes = [
+                bool(value) for value in retry_result["successes"]
+            ]
+            success_count = sum(branch_successes)
+            if len(branch_successes) != int(sampling_params.n):
+                raise RuntimeError("AMR retry must contain exactly four branches")
+            online_rbs_applied_groups.add(group_idx)
+            for branch_idx in range(int(sampling_params.n)):
+                target_idx = group_start + branch_idx
+                _discard_current_branch(target_idx)
+                running_states[target_idx] = retry_result["states"][branch_idx]
+                running_action_masks[target_idx] = retry_result[
+                    "action_masks"
+                ][branch_idx]
+                running_attn_masks[target_idx] = retry_result[
+                    "attention_masks"
+                ][branch_idx]
+                reward_tensor_list[target_idx] = retry_result["rewards"][
+                    branch_idx
+                ]
+                tool_call_cnt_list[target_idx] = retry_result["tool_counts"][
+                    branch_idx
+                ]
+                task_success_list[target_idx] = branch_successes[branch_idx]
+                branch_info = retry_result["infos"][branch_idx]
+                info_list[target_idx] = {
+                    **branch_info,
+                    "recovery_sampling": {
+                        "strategy": (
+                            "goal_completion_maturation_4new"
+                            if amr_scheduled_queue == "completion"
+                            else "adaptive_maturation_4new"
+                        ),
+                        "maturation_queue": amr_scheduled_queue,
+                        "candidate_id": candidate["candidate_id"],
+                        "source_episode_id": candidate["episode_id"],
+                        "source_scene_id": candidate.get(
+                            "source_scene_id", ""
+                        ),
+                        "source_length_bin": candidate.get(
+                            "source_length_bin", -1
+                        ),
+                        "scheduled_pool": candidate["scheduled_pool"],
+                        "scheduled_age_bin": candidate[
+                            "scheduled_age_bin"
+                        ],
+                        "attempt_count_before": candidate["attempt_count"],
+                        "created_optimizer_step": candidate[
+                            "created_optimizer_step"
+                        ],
+                        "scheduled_optimizer_step": candidate[
+                            "scheduled_optimizer_step"
+                        ],
+                        "branch_index": branch_idx,
+                        "branch_type": "current_policy_suffix",
+                        "replay_prefix_actions": candidate[
+                            "best_action_count"
+                        ],
+                        "replay_prefix_turns": candidate["best_turn"],
+                        "official_step_budget": candidate[
+                            "official_step_budget"
+                        ],
+                        "official_turn_budget": candidate[
+                            "official_turn_budget"
+                        ],
+                        "remaining_action_budget": candidate[
+                            "remaining_action_budget"
+                        ],
+                        "remaining_turn_budget": candidate[
+                            "remaining_turn_budget"
+                        ],
+                        "group_success_count": success_count,
+                        "accepted": bool(success_count > 0),
+                    },
+                }
+                episode_len[target_idx] = retry_result[
+                    "episode_lengths"
+                ][branch_idx]
+                mm_input_list[target_idx] = retry_result["mm_inputs"][
+                    branch_idx
+                ]
+                replay_prefix_token_count_list[target_idx] = retry_result[
+                    "prefix_token_counts"
+                ][branch_idx]
+                rbs_is_sample_list[target_idx] = True
+                rbs_group_accepted_list[target_idx] = bool(success_count > 0)
+                policy_turn_boundary_ends_list[target_idx] = []
+                _reset_replaced_branch_metadata(target_idx)
+                recovery_triggered_list[target_idx] = True
+                recovery_accepted_list[target_idx] = bool(success_count > 0)
+                recovery_branch_success_list[target_idx] = branch_successes[
+                    branch_idx
+                ]
+                recovery_attempted_branches_list[target_idx] = 1
+                recovery_successful_branches_list[target_idx] = int(
+                    branch_successes[branch_idx]
+                )
+                recovery_original_failed_list[target_idx] = True
+                recovery_extra_steps_list[target_idx] = int(
+                    branch_info.get("env_local_step", 0)
+                )
+                try:
+                    recovery_regret_reduction_list[target_idx] = float(
+                        candidate["final_distance"]
+                    ) - float(branch_info.get("distance_to_goal"))
+                except (TypeError, ValueError):
+                    recovery_regret_reduction_list[target_idx] = 0.0
+            if (
+                amr_scheduled_buffer is None
+                or amr_scheduled_cfg is None
+                or amr_scheduled_queue is None
+            ):
+                raise RuntimeError(
+                    "maturation result lacks its scheduled queue state"
+                )
+            amr_scheduled_buffer.record_result(
+                bundle,
+                current_step=online_rbs_source_step,
+                success_count=success_count,
+            )
+            amr_attempt_records[group_idx] = {
+                "maturation_queue": amr_scheduled_queue,
+                "candidate_id": candidate["candidate_id"],
+                "source_episode_id": candidate["episode_id"],
+                "scheduled_pool": candidate["scheduled_pool"],
+                "scheduled_age_bin": candidate["scheduled_age_bin"],
+                "attempt_count_before": candidate["attempt_count"],
+                "success_count": success_count,
+                "prefix_replay_actions": candidate["best_action_count"],
+                "prefix_replay_turns": candidate["best_turn"],
+                "remaining_action_budget": candidate[
+                    "remaining_action_budget"
+                ],
+                "remaining_turn_budget": candidate[
+                    "remaining_turn_budget"
+                ],
+                "recycled_after_attempt": bool(
+                    success_count == 0
+                    and int(candidate["attempt_count"]) + 1
+                    < int(amr_scheduled_cfg.get("max_attempts", 2))
+                ),
+            }
+            state_path = _persist_amr_buffer(
+                config,
+                amr_scheduled_cfg,
+                amr_scheduled_buffer,
+                current_step=online_rbs_source_step,
+                queue_type=amr_scheduled_queue,
+            )
+            print(
+                " [Dual-State AMR] result "
+                f"target_initial_group={group_idx}, K={success_count}/4, "
+                f"queue={amr_scheduled_queue}, "
+                f"candidate={candidate['candidate_id']}, "
+                f"state={state_path}, "
+                f"buffer={amr_scheduled_buffer.stats(current_step=online_rbs_source_step)}"
+            )
+            return success_count
+
+        initial_zero_groups = [
+            group_idx
+            for group_idx in range(batch_size)
+            if not any(
+                task_success_list[
+                    group_idx
+                    * int(sampling_params.n):(group_idx + 1)
+                    * int(sampling_params.n)
+                ]
+            )
+        ]
+        amr_target_group = None
+        if maturation_enabled and amr_scheduled_bundle is not None:
+            if not initial_zero_groups:
+                raise RuntimeError(
+                    "AMR candidate was popped without an initial 0/4 slot"
+                )
+            amr_target_group = initial_zero_groups[0]
+            amr_candidate = amr_scheduled_bundle["candidate"]
+            amr_result = _run_counterfactual_resample_batch(
+                [amr_target_group],
+                candidates=[amr_candidate],
+                bundles=[amr_scheduled_bundle],
+                n_branches=4,
+                retry_round=1,
+            )
+            _install_amr_retry(
+                amr_target_group, amr_result, amr_scheduled_bundle
+            )
+
+        if maturation_enabled:
+            # Every newly mined state is delayed in the buffer; none is used
+            # by the immediate historical-anchor C path.
+            c_groups = []
+            ordinary_first_groups = [
+                group_idx
+                for group_idx in initial_zero_groups
+                if group_idx != amr_target_group
+            ]
+        else:
+            c_groups = [
+                group_idx
+                for group_idx in initial_zero_groups
+                if group_idx in online_rbs_group_candidates
+            ]
+            ordinary_first_groups = [
+                group_idx
+                for group_idx in initial_zero_groups
+                if group_idx not in online_rbs_group_candidates
+            ]
+
+        if c_groups:
+            c_candidates = [
+                online_rbs_group_candidates[group_idx]
+                for group_idx in c_groups
+            ]
+            c_result = _run_counterfactual_resample_batch(
+                c_groups,
+                candidates=c_candidates,
+                n_branches=3,
+                retry_round=1,
+            )
+            for result_group_idx, (group_idx, candidate) in enumerate(
+                zip(c_groups, c_candidates)
+            ):
+                group_start = group_idx * int(sampling_params.n)
+                source_idx = int(candidate["source_rollout_index"])
+                best_turn = int(candidate["best_turn"])
+                if best_turn <= 0 or best_turn > len(
+                    policy_turn_boundary_ends_list[source_idx]
+                ):
+                    raise RuntimeError(
+                        "counterfactual best turn has no recorded tensor "
+                        f"boundary: best_turn={best_turn}"
+                    )
+                prefix_end = int(
+                    policy_turn_boundary_ends_list[source_idx][best_turn - 1]
+                )
+                prefix_start = int(config.prompt_length)
+                if prefix_end <= prefix_start:
+                    raise RuntimeError("counterfactual tensor prefix is empty")
+                original_state = running_states[source_idx]
+                original_action_mask = running_action_masks[source_idx].clone()
+                original_attention_mask = running_attn_masks[source_idx]
+                original_reward = reward_tensor_list[source_idx].clone()
+                original_action_mask[prefix_start:prefix_end] = 0
+                original_reward[prefix_start:prefix_end] = 0
+                original_prefix_tokens = prefix_end - prefix_start
+                original_info = deepcopy(info_list[source_idx])
+                original_success = bool(task_success_list[source_idx])
+                if original_success:
+                    raise RuntimeError(
+                        "counterfactual original suffix must be a failure"
+                    )
+
+                result_start = result_group_idx * 3
+                for branch_idx in range(3):
+                    result_idx = result_start + branch_idx
+                    if (
+                        c_result["prefix_token_counts"][result_idx]
+                        != original_prefix_tokens
+                    ):
+                        raise RuntimeError(
+                            "replayed model prefix length differs from the "
+                            "original causal context: "
+                            f"{c_result['prefix_token_counts'][result_idx]} "
+                            f"!= {original_prefix_tokens}"
+                        )
+                    replayed_prefix = c_result["states"][result_idx][
+                        prefix_start:prefix_end
+                    ]
+                    original_prefix = original_state[
+                        prefix_start:prefix_end
+                    ]
+                    if not torch.equal(replayed_prefix, original_prefix):
+                        raise RuntimeError(
+                            "replayed model token context differs from the "
+                            "original rollout prefix"
+                        )
+
+                old_group_indices = list(
+                    range(group_start, group_start + int(sampling_params.n))
+                )
+                old_discard_tokens = [
+                    int(
+                        running_action_masks[idx][
+                            int(config.prompt_length):
+                        ].sum().item()
+                    )
+                    for idx in old_group_indices
+                ]
+                old_discard_actions = [
+                    int(info_list[idx].get("env_local_step", 0))
+                    for idx in old_group_indices
+                ]
+                old_rounds = [
+                    int(dynamic_resample_rounds_list[idx])
+                    for idx in old_group_indices
+                ]
+
+                for branch_idx in range(int(sampling_params.n)):
+                    target_idx = group_start + branch_idx
+                    if branch_idx == 0:
+                        running_states[target_idx] = original_state
+                        running_action_masks[target_idx] = original_action_mask
+                        running_attn_masks[target_idx] = (
+                            original_attention_mask
+                        )
+                        reward_tensor_list[target_idx] = original_reward
+                        tool_call_cnt_list[target_idx] = tool_call_cnt_list[
+                            source_idx
+                        ]
+                        task_success_list[target_idx] = original_success
+                        episode_len[target_idx] = episode_len[source_idx]
+                        mm_input_list[target_idx] = mm_input_list[source_idx]
+                        branch_info = original_info
+                        branch_type = "original_failed_suffix"
+                        branch_success = original_success
+                    else:
+                        result_idx = result_start + branch_idx - 1
+                        running_states[target_idx] = c_result["states"][
+                            result_idx
+                        ]
+                        running_action_masks[target_idx] = c_result[
+                            "action_masks"
+                        ][result_idx]
+                        running_attn_masks[target_idx] = c_result[
+                            "attention_masks"
+                        ][result_idx]
+                        reward_tensor_list[target_idx] = c_result["rewards"][
+                            result_idx
+                        ]
+                        tool_call_cnt_list[target_idx] = c_result[
+                            "tool_counts"
+                        ][result_idx]
+                        task_success_list[target_idx] = c_result["successes"][
+                            result_idx
+                        ]
+                        episode_len[target_idx] = c_result[
+                            "episode_lengths"
+                        ][result_idx]
+                        mm_input_list[target_idx] = c_result["mm_inputs"][
+                            result_idx
+                        ]
+                        branch_info = c_result["infos"][result_idx]
+                        branch_type = "resampled_suffix"
+                        branch_success = bool(
+                            c_result["successes"][result_idx]
+                        )
+                    policy_turn_boundary_ends_list[target_idx] = []
+                    replay_prefix_token_count_list[
+                        target_idx
+                    ] = original_prefix_tokens
+                    rbs_is_sample_list[target_idx] = True
+                    _reset_replaced_branch_metadata(target_idx)
+                    dynamic_resample_rounds_list[target_idx] = (
+                        old_rounds[branch_idx] + 1
+                    )
+                    if old_group_indices[branch_idx] != source_idx:
+                        discarded_sampling_policy_tokens_list[
+                            target_idx
+                        ] += old_discard_tokens[branch_idx]
+                        discarded_simulator_actions_list[
+                            target_idx
+                        ] += old_discard_actions[branch_idx]
+                    recovery_triggered_list[target_idx] = True
+                    recovery_branch_success_list[
+                        target_idx
+                    ] = branch_success
+                    recovery_attempted_branches_list[target_idx] = 1
+                    recovery_successful_branches_list[target_idx] = int(
+                        branch_success
+                    )
+                    recovery_original_failed_list[target_idx] = True
+                    branch_distance = branch_info.get("distance_to_goal")
+                    try:
+                        recovery_regret_reduction_list[target_idx] = float(
+                            candidate["final_distance"]
+                        ) - float(branch_distance)
+                    except (TypeError, ValueError):
+                        recovery_regret_reduction_list[target_idx] = 0.0
+                    recovery_extra_steps_list[target_idx] = int(
+                        branch_info.get("env_local_step", 0)
+                    )
+                    info_list[target_idx] = {
+                        **branch_info,
+                        "recovery_sampling": {
+                            "strategy": "counterfactual_budget_preserving_rbs",
+                            "candidate_id": candidate["candidate_id"],
+                            "source_rollout_index": source_idx,
+                            "branch_index": branch_idx,
+                            "branch_type": branch_type,
+                            "start_distance": candidate["start_distance"],
+                            "best_distance": candidate["best_distance"],
+                            "replay_prefix_actions": candidate[
+                                "best_action_count"
+                            ],
+                            "replay_prefix_turns": candidate["best_turn"],
+                            "official_step_budget": candidate[
+                                "official_step_budget"
+                            ],
+                            "official_turn_budget": candidate[
+                                "official_turn_budget"
+                            ],
+                            "remaining_action_budget": candidate[
+                                "remaining_action_budget"
+                            ],
+                            "remaining_turn_budget": candidate[
+                                "remaining_turn_budget"
+                            ],
+                            "original_final_distance": candidate[
+                                "final_distance"
+                            ],
+                        },
+                    }
+
+                group_successes = task_success_list[
+                    group_start:group_start + int(sampling_params.n)
+                ]
+                group_accepted = any(group_successes)
+                online_rbs_applied_groups.add(group_idx)
+                for target_idx in range(
+                    group_start, group_start + int(sampling_params.n)
+                ):
+                    recovery_accepted_list[target_idx] = group_accepted
+                    rbs_group_accepted_list[target_idx] = group_accepted
+                    info_list[target_idx]["recovery_sampling"][
+                        "group_success_count"
+                    ] = int(sum(bool(value) for value in group_successes))
+                    info_list[target_idx]["recovery_sampling"][
+                        "accepted"
+                    ] = group_accepted
+
+        if ordinary_first_groups:
+            ordinary_result = _run_counterfactual_resample_batch(
+                ordinary_first_groups,
+                candidates=[None] * len(ordinary_first_groups),
+                n_branches=4,
+                retry_round=1,
+            )
+            _install_official_retry(
+                ordinary_first_groups, ordinary_result
+            )
+
+        second_retry_groups = [
+            group_idx
+            for group_idx in range(batch_size)
+            if not any(
+                task_success_list[
+                    group_idx
+                    * int(sampling_params.n):(group_idx + 1)
+                    * int(sampling_params.n)
+                ]
+            )
+        ]
+        if second_retry_groups:
+            second_result = _run_counterfactual_resample_batch(
+                second_retry_groups,
+                candidates=[None] * len(second_retry_groups),
+                n_branches=4,
+                retry_round=2,
+            )
+            _install_official_retry(second_retry_groups, second_result)
+
+    # Legacy buffered online RBS and baseline dynamic sampling keep their
+    # original homogeneous n=4 replacement path.
     if (
         not is_validate
         and not state_action_il_enabled
         and config.agent.get('enable_dynamic_sampling', False)
+        and not counterfactual_rbs_enabled
     ):
         max_sample_attempts = int(config.agent.get('max_sample_attempts'))
         assert max_sample_attempts > 0
@@ -3185,8 +4641,27 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     ]
     
     for idx, info in enumerate(info_list):
+        initial_group_idx = idx // int(sampling_params.n)
         info_list[idx] = {
             **info,
+            "initial_normal_episode_id": initial_episode_ids[
+                initial_group_idx
+            ],
+            "initial_normal_group_success_count": (
+                initial_group_success_counts[initial_group_idx]
+            ),
+            "initial_normal_length_bin": initial_length_bins[
+                initial_group_idx
+            ],
+            "initial_normal_raw_gt_length": initial_raw_gt_lengths[
+                initial_group_idx
+            ],
+            "initial_normal_frontier_role": initial_frontier_roles[
+                initial_group_idx
+            ],
+            "amr_attempt": deepcopy(
+                amr_attempt_records.get(initial_group_idx)
+            ),
             "recovery_triggered": recovery_triggered_list[idx],
             "recovery_accepted": recovery_accepted_list[idx],
             "recovery_branch_success": recovery_branch_success_list[idx],
@@ -3995,6 +5470,12 @@ class ParallelVlnceEnv:
                     ),
                     strict_budget_enforcement=bool(
                         rbs_cfg.get("enable", False)
+                        and not (
+                            rbs_cfg.get("online", {}).get("enable", False)
+                            and rbs_cfg.get("online", {})
+                            .get("counterfactual", {})
+                            .get("enable", False)
+                        )
                     ),
                     max_subgoals=max_subgoals,
                     navigation_state_prompt_source=sgca_prompt_source,

@@ -10,7 +10,9 @@ import torch
 from tools.rbs import build_rbs_pair
 from tools.rbs.common import (
     OnlineRBSReplayBuffer,
+    counterfactual_candidate_from_info,
     recoverable_candidate_from_info,
+    select_counterfactual_rbs_group_candidates,
     select_online_rbs_group_candidates,
 )
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
@@ -63,6 +65,8 @@ def _recoverable_info():
         "rollout_start_distance": 8.0,
         "distance_to_goal": 6.0,
         "env_local_step": 7,
+        "step_budget": 60,
+        "turn_budget": 20,
         "replay_history_actions": [],
         "replay_trace": [signatures[0]],
         "gen_traj": [
@@ -103,6 +107,57 @@ def _recoverable_info():
             },
         ],
     }
+
+
+def test_counterfactual_candidate_preserves_official_remaining_budgets():
+    candidate = counterfactual_candidate_from_info(
+        _recoverable_info(),
+        source_step=7,
+        source_rollout_index=2,
+        min_remaining_actions=20,
+        min_remaining_turns=8,
+    )
+    assert candidate is not None
+    assert candidate["best_distance"] == 4.0
+    assert candidate["best_action_count"] == 3
+    assert candidate["best_turn"] == 2
+    assert candidate["remaining_action_budget"] == 57
+    assert candidate["remaining_turn_budget"] == 18
+    assert candidate["expert_actions"] == []
+
+    too_tight = _recoverable_info()
+    too_tight["step_budget"] = 22
+    assert counterfactual_candidate_from_info(
+        too_tight,
+        source_step=7,
+        source_rollout_index=2,
+        min_remaining_actions=20,
+    ) is None
+
+
+def test_counterfactual_selection_is_only_initial_zero_of_four_and_tie_is_shorter():
+    shorter = _recoverable_info()
+    shorter["episode_id"] = 12
+    shorter["gen_traj"][0]["distance_to_goal"] = 4.4
+    shorter["gen_traj"][1]["distance_to_goal"] = 4.3
+    shorter["gen_traj"][2]["distance_to_goal"] = 5.0
+    shorter["distance_to_goal"] = 6.0
+    selected = select_counterfactual_rbs_group_candidates(
+        [_recoverable_info(), shorter, {}, {}],
+        [False, False, False, False],
+        rollout_n=4,
+        source_step=9,
+    )
+    assert list(selected) == [0]
+    assert selected[0]["episode_id"] == 12
+    assert selected[0]["best_action_count"] == 1
+
+    assert select_counterfactual_rbs_group_candidates(
+        [_recoverable_info(), shorter, {}, {}],
+        [False, True, False, False],
+        rollout_n=4,
+        source_step=9,
+    ) == {}
 
 
 def test_exact_turn_replay_and_context_validation():

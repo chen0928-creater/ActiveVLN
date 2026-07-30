@@ -7,6 +7,7 @@ import re
 import cv2
 import random
 import argparse
+import queue
 from PIL import Image
 import multiprocessing as mp
 from openai import OpenAI
@@ -194,15 +195,33 @@ def evaluate_agent(result_queue, action_space, api_key, base_url, config, datase
             result_dict["early_stop_reason"] = early_stop_reason
             count+=1
 
-            with open(os.path.join(os.path.join(result_path, "log"),"stats_{}_{}.json".format(env.current_episode.episode_id, i)), "w") as f:
+            stats_path = os.path.join(
+                result_path,
+                "log",
+                "stats_{}_{}.json".format(env.current_episode.episode_id, i),
+            )
+            stats_tmp = "{}.tmp.{}".format(stats_path, os.getpid())
+            with open(stats_tmp, "w") as f:
                 json.dump(result_dict, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(stats_tmp, stats_path)
                 
             extra_info = {
                 "conversations": [item for item in agent.conversations if item['role'] == 'assistant'],
                 # "locations": env._task.measurements.measures['ndtw'].locations
             }
-            with open(os.path.join(os.path.join(result_path, "extra_info"),"info_{}_{}.json".format(env.current_episode.episode_id, i)), "w") as f:
+            info_path = os.path.join(
+                result_path,
+                "extra_info",
+                "info_{}_{}.json".format(env.current_episode.episode_id, i),
+            )
+            info_tmp = "{}.tmp.{}".format(info_path, os.getpid())
+            with open(info_tmp, "w") as f:
                 json.dump(extra_info, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(info_tmp, info_path)
             
             
             t_dict["t_episode"] = time.time() - episode_start_time
@@ -575,14 +594,40 @@ def main():
         p.start()
         processes.append(p)
 
-    with tqdm(total=num_episodes*args.num_generations, desc="Evaluating") as pbar:
-        for _ in range(num_episodes * args.num_generations):
-            result = result_queue.get()
+    expected_results = num_episodes * args.num_generations
+    with tqdm(total=expected_results, desc="Evaluating") as pbar:
+        completed_results = 0
+        while completed_results < expected_results:
+            try:
+                result = result_queue.get(timeout=30)
+            except queue.Empty:
+                failed = [
+                    (p.pid, p.exitcode)
+                    for p in processes
+                    if p.exitcode not in (None, 0)
+                ]
+                all_exited = all(p.exitcode is not None for p in processes)
+                if failed or all_exited:
+                    for p in processes:
+                        if p.is_alive():
+                            p.terminate()
+                    for p in processes:
+                        p.join(timeout=10)
+                    raise RuntimeError(
+                        "evaluation workers ended before all results were "
+                        f"reported: completed={completed_results}/"
+                        f"{expected_results}, failed={failed}"
+                    )
+                continue
+            completed_results += 1
             pbar.update(1)
             pbar.set_postfix(**result)
     
     for p in processes:
         p.join()
+    failed = [(p.pid, p.exitcode) for p in processes if p.exitcode != 0]
+    if failed:
+        raise RuntimeError(f"evaluation workers failed: {failed}")
     
 if __name__ == "__main__":
     main()

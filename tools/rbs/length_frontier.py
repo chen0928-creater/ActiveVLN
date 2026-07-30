@@ -1,0 +1,2136 @@
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import random
+from collections import Counter, deque
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+
+LENGTH_BIN_NAMES = ("B0", "B1", "B2", "B3", "B4")
+EXPECTED_R2R_4000_BIN_COUNTS = (813, 822, 799, 809, 757)
+PROGRESSIVE_GROUP_WEIGHTS = (0.0, 1.0, 1.0, 0.5, 0.0)
+
+
+def raw_length_bin(raw_length: int) -> int:
+    raw_length = int(raw_length)
+    if raw_length <= 42:
+        return 0
+    if raw_length <= 51:
+        return 1
+    if raw_length <= 60:
+        return 2
+    if raw_length <= 73:
+        return 3
+    return 4
+
+
+def outcome_metrics(counts: Sequence[float]) -> dict[str, float]:
+    if len(counts) != 5:
+        raise ValueError("K-count vector must have five entries")
+    total = float(sum(float(value) for value in counts))
+    if total <= 0:
+        q = [0.2] * 5
+    else:
+        q = [float(value) / total for value in counts]
+    return {
+        **{f"q{k}": q[k] for k in range(5)},
+        "B": 0.75 * (q[1] + q[3]) + q[2],
+        "R": 0.25 * q[1] + 0.5 * q[2] + 0.75 * q[3] + q[4],
+        "D": q[4] - q[0],
+        "A": q[1] - q[3],
+    }
+
+
+def progressive_group_score(success_count: int) -> float:
+    """Direction-aware acquisition score for one four-branch initial group.
+
+    ``B + 0.25 A`` gives weights ``0, 1, 1, 0.5, 0`` for K=0..4.  This keeps
+    1/4 and 2/4 as the strongest capability-acquisition evidence while
+    retaining half credit for a useful but already easier 3/4 group.
+    """
+
+    success_count = int(success_count)
+    if not 0 <= success_count <= 4:
+        raise ValueError(f"success_count must be in [0, 4], got {success_count}")
+    return float(PROGRESSIVE_GROUP_WEIGHTS[success_count])
+
+
+def _quantile(values: Sequence[float], probability: float) -> float:
+    if not values:
+        return 0.0
+    probability = float(probability)
+    if not 0.0 <= probability <= 1.0:
+        raise ValueError("quantile probability must be in [0, 1]")
+    ordered = sorted(float(value) for value in values)
+    position = probability * (len(ordered) - 1)
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _read_json(path: str | Path) -> Any:
+    import gzip
+
+    path = Path(path)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt") as handle:
+        return json.load(handle)
+
+
+def _integer_compositions(total: int, parts: int):
+    if parts == 1:
+        yield (int(total),)
+        return
+    for value in range(int(total) + 1):
+        for suffix in _integer_compositions(int(total) - value, parts - 1):
+            yield (value,) + suffix
+
+
+class LengthFrontierController:
+    """Direction-aware, raw-GT-length sampler for eight initial GRPO groups.
+
+    The controller deliberately owns episode selection in the trainer driver,
+    rather than inside rollout workers. This gives checkpoint-resumable queues
+    and one group-level posterior update per initial episode.
+    """
+
+    schema_version = "activevln.length_frontier.v3"
+    progressive31_schema_version = "activevln.length_frontier.v3.1"
+    local_schema_version = "activevln.length_frontier.v2"
+    legacy_schema_version = "activevln.length_frontier.v1"
+
+    def __init__(
+        self,
+        *,
+        dataset,
+        raw_gt_path: str,
+        train_episodes_path: str,
+        seed: int,
+        batch_size: int = 8,
+        warmup_steps: int = 20,
+        controller_period: int = 20,
+        posterior_decay: float = 0.85,
+        min_frontier_slots: int = 2,
+        max_frontier_slots: int = 5,
+        exploration_slots: int = 1,
+        max_per_length_bin: int = 3,
+        max_per_scene: int = 2,
+        health_r_low: float = 0.47,
+        health_r_high: float = 0.53,
+        health_d_max: float = 0.10,
+        b_tie_tolerance: float = 0.01,
+        kl_tie_tolerance: float = 1.0e-8,
+        a_drop_trigger: float = 0.08,
+        posterior_direction_trigger: float = 0.80,
+        direction_mc_samples: int = 512,
+        sampling_mode: str = "global_v1",
+        progressive_history_steps: int = 50,
+        progressive_min_groups: int = 20,
+        progressive_min_mixed_groups: int = 5,
+        progressive_bootstrap_samples: int = 1000,
+        progressive_ci_lower: float = 0.10,
+        progressive_ci_upper: float = 0.90,
+        progressive_promotion_windows: int = 2,
+        progressive_rollback_windows: int = 3,
+        progressive_cooldown_steps: int = 20,
+        progressive_hard_slot_r_high: float = 0.50,
+        progressive_hard_slot_r_low: float = 0.45,
+        progressive_hard_slot_tail_margin: float = 0.03,
+        progressive_hard_slot_windows: int = 2,
+        progressive_probe_ratio: float = 0.80,
+        progressive_probe_probability: float = 0.80,
+        progressive_probe_score_threshold: float = 0.75,
+        progressive_transition_lcb_ratio: float = 0.70,
+        progressive_rollback_ratio: float = 0.70,
+        progressive_rollback_probability: float = 0.20,
+        expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
+    ) -> None:
+        if int(batch_size) != 8:
+            raise ValueError("first-version length frontier requires train_batch_size=8")
+        if not 0.0 < float(posterior_decay) <= 1.0:
+            raise ValueError("posterior_decay must be in (0, 1]")
+        if not (
+            0
+            <= int(min_frontier_slots)
+            <= int(max_frontier_slots)
+            <= int(batch_size) - int(exploration_slots) - 2
+        ):
+            raise ValueError("frontier slot bounds violate the two-uniform-slot floor")
+
+        self.dataset = dataset
+        self.seed = int(seed)
+        self.rng = random.Random(self.seed)
+        self.batch_size = int(batch_size)
+        self.warmup_steps = int(warmup_steps)
+        self.controller_period = int(controller_period)
+        self.posterior_decay = float(posterior_decay)
+        self.min_frontier_slots = int(min_frontier_slots)
+        self.max_frontier_slots = int(max_frontier_slots)
+        self.exploration_slots = int(exploration_slots)
+        self.max_per_length_bin = int(max_per_length_bin)
+        self.max_per_scene = int(max_per_scene)
+        self.health_r_low = float(health_r_low)
+        self.health_r_high = float(health_r_high)
+        self.health_d_max = float(health_d_max)
+        self.b_tie_tolerance = float(b_tie_tolerance)
+        self.kl_tie_tolerance = float(kl_tie_tolerance)
+        self.a_drop_trigger = float(a_drop_trigger)
+        self.posterior_direction_trigger = float(
+            posterior_direction_trigger
+        )
+        self.direction_mc_samples = int(direction_mc_samples)
+        self.sampling_mode = str(sampling_mode).strip().lower()
+        if self.sampling_mode not in {
+            "global_v1",
+            "local_v2",
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            raise ValueError(
+                "length-frontier sampling_mode must be global_v1, local_v2, "
+                "progressive_v3, or progressive_v3_1"
+            )
+        if self.sampling_mode == "local_v2" and (
+            self.min_frontier_slots != 2
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 1
+        ):
+            raise ValueError(
+                f"{self.sampling_mode} freezes the 8-group layout at "
+                "5 uniform + 2 frontier + 1 coverage-exploration"
+            )
+        if self.sampling_mode == "progressive_v3" and (
+            self.min_frontier_slots != 2
+            or self.max_frontier_slots not in {2, 3}
+            or self.exploration_slots != 1
+        ):
+            raise ValueError(
+                "progressive_v3 requires min slots=2, max slots in {2,3}, "
+                "and one coverage slot"
+            )
+        if self.sampling_mode == "progressive_v3_1" and (
+            self.min_frontier_slots != 2
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 1
+        ):
+            raise ValueError(
+                "progressive_v3_1 freezes the 8-group layout at "
+                "5 uniform + 1 main + 1 harder probe + 1 coverage"
+            )
+        self.progressive_history_steps = int(progressive_history_steps)
+        self.progressive_min_groups = int(progressive_min_groups)
+        self.progressive_min_mixed_groups = int(
+            progressive_min_mixed_groups
+        )
+        self.progressive_bootstrap_samples = int(
+            progressive_bootstrap_samples
+        )
+        self.progressive_ci_lower = float(progressive_ci_lower)
+        self.progressive_ci_upper = float(progressive_ci_upper)
+        self.progressive_promotion_windows = int(
+            progressive_promotion_windows
+        )
+        self.progressive_rollback_windows = int(
+            progressive_rollback_windows
+        )
+        self.progressive_cooldown_steps = int(
+            progressive_cooldown_steps
+        )
+        self.progressive_hard_slot_r_high = float(
+            progressive_hard_slot_r_high
+        )
+        self.progressive_hard_slot_r_low = float(
+            progressive_hard_slot_r_low
+        )
+        self.progressive_hard_slot_tail_margin = float(
+            progressive_hard_slot_tail_margin
+        )
+        self.progressive_hard_slot_windows = int(
+            progressive_hard_slot_windows
+        )
+        self.progressive_probe_ratio = float(progressive_probe_ratio)
+        self.progressive_probe_probability = float(
+            progressive_probe_probability
+        )
+        self.progressive_probe_score_threshold = float(
+            progressive_probe_score_threshold
+        )
+        self.progressive_transition_lcb_ratio = float(
+            progressive_transition_lcb_ratio
+        )
+        self.progressive_rollback_ratio = float(
+            progressive_rollback_ratio
+        )
+        self.progressive_rollback_probability = float(
+            progressive_rollback_probability
+        )
+        if self.progressive_history_steps < self.controller_period:
+            raise ValueError(
+                "progressive history must cover at least one controller period"
+            )
+        if self.progressive_min_groups <= 0:
+            raise ValueError("progressive_min_groups must be positive")
+        if not 0 <= self.progressive_min_mixed_groups <= self.progressive_min_groups:
+            raise ValueError(
+                "progressive_min_mixed_groups must be in "
+                "[0, progressive_min_groups]"
+            )
+        if self.progressive_bootstrap_samples <= 0:
+            raise ValueError("progressive_bootstrap_samples must be positive")
+        if not (
+            0.0
+            <= self.progressive_ci_lower
+            < self.progressive_ci_upper
+            <= 1.0
+        ):
+            raise ValueError("invalid progressive bootstrap interval")
+        if (
+            self.progressive_promotion_windows <= 0
+            or self.progressive_rollback_windows <= 0
+            or self.progressive_cooldown_steps < 0
+            or self.progressive_hard_slot_windows <= 0
+        ):
+            raise ValueError("invalid progressive hysteresis configuration")
+        if not (
+            0.0
+            <= self.progressive_hard_slot_r_low
+            < self.progressive_hard_slot_r_high
+            <= 1.0
+            and 0.0 <= self.progressive_hard_slot_tail_margin <= 1.0
+        ):
+            raise ValueError("invalid progressive hard-slot thresholds")
+        if not (
+            0.0 < self.progressive_probe_ratio <= 1.0
+            and 0.0 <= self.progressive_probe_probability <= 1.0
+            and 0.0 <= self.progressive_probe_score_threshold <= 1.0
+            and 0.0 < self.progressive_transition_lcb_ratio <= 1.0
+            and 0.0 < self.progressive_rollback_ratio <= 1.0
+            and 0.0 <= self.progressive_rollback_probability <= 1.0
+        ):
+            raise ValueError("invalid progressive-v3.1 thresholds")
+
+        raw_gt = _read_json(raw_gt_path)
+        episode_rows = _read_json(train_episodes_path)["episodes"]
+        scene_by_episode = {
+            int(row["episode_id"]): str(row["scene_id"]) for row in episode_rows
+        }
+
+        self.index_metadata: dict[int, dict[str, Any]] = {}
+        self.episode_to_index: dict[int, int] = {}
+        self.indices_by_bin: list[list[int]] = [[] for _ in range(5)]
+        for index, extra_info in enumerate(dataset.dataframe["extra_info"]):
+            episode_id = int(extra_info["episode_id"])
+            raw_entry = raw_gt.get(str(episode_id), raw_gt.get(episode_id))
+            if raw_entry is None:
+                raise KeyError(f"raw train GT lacks episode {episode_id}")
+            if episode_id not in scene_by_episode:
+                raise KeyError(f"train episode metadata lacks episode {episode_id}")
+            raw_length = len(raw_entry["actions"])
+            length_bin = raw_length_bin(raw_length)
+            if episode_id in self.episode_to_index:
+                raise ValueError(f"duplicate train episode ID: {episode_id}")
+            metadata = {
+                "index": int(index),
+                "episode_id": episode_id,
+                "scene_id": scene_by_episode[episode_id],
+                "raw_gt_length": int(raw_length),
+                "length_bin": int(length_bin),
+                "length_bin_name": LENGTH_BIN_NAMES[length_bin],
+            }
+            self.index_metadata[index] = metadata
+            self.episode_to_index[episode_id] = index
+            self.indices_by_bin[length_bin].append(index)
+
+        observed_counts = tuple(len(values) for values in self.indices_by_bin)
+        if expected_bin_counts is not None and observed_counts != tuple(
+            int(value) for value in expected_bin_counts
+        ):
+            raise RuntimeError(
+                "raw-GT length-bin counts do not match the frozen R2R-4000 "
+                f"contract: observed={observed_counts}, "
+                f"expected={tuple(expected_bin_counts)}"
+            )
+        self.original_distribution = [
+            count / float(len(self.index_metadata)) for count in observed_counts
+        ]
+        self.dataset_fingerprint = hashlib.sha256(
+            json.dumps(
+                [
+                    (
+                        self.index_metadata[index]["episode_id"],
+                        self.index_metadata[index]["raw_gt_length"],
+                        self.index_metadata[index]["scene_id"],
+                    )
+                    for index in sorted(self.index_metadata)
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        self.alpha = [[1.0] * 5 for _ in range(5)]
+        self.frontier_slots = self.min_frontier_slots
+        self.bin_visit_counts = [0] * 5
+        self.frontier_visit_counts = [0] * 5
+        self.bin_cycles = [0] * 5
+        self.bin_queues: list[deque[int]] = [deque() for _ in range(5)]
+        for length_bin in range(5):
+            self._refill_bin(length_bin)
+
+        self.window_steps: deque[dict[str, Any]] = deque(
+            maxlen=self.controller_period
+        )
+        self.a_ref: float | None = None
+        self.drift_windows = 0
+        self.healthy_windows = 0
+        self.last_control_step = 0
+        self.last_sample: dict[str, Any] | None = None
+        self.control_history: list[dict[str, Any]] = []
+        # Keep controller/bootstrap randomness independent from the episode
+        # queue RNG. A controller update must not silently alter within-bin
+        # episode order.
+        self.progressive_rng = random.Random(self.seed + 1_000_003)
+        self.progressive_history: deque[dict[str, Any]] = deque(
+            maxlen=self.progressive_history_steps * self.batch_size
+        )
+        self.frontier_level: int | None = None
+        self.promotion_counter = 0
+        self.promotion_probe_bin: int | None = None
+        self.rollback_counter = 0
+        self.cooldown_until = -1
+        self.progressive_last_report: dict[str, Any] | None = None
+        self.hard_slot_promotion_counter = 0
+        self.hard_slot_rollback_counter = 0
+
+    def _refill_bin(self, length_bin: int) -> None:
+        values = list(self.indices_by_bin[int(length_bin)])
+        self.rng.shuffle(values)
+        self.bin_queues[int(length_bin)] = deque(values)
+        self.bin_cycles[int(length_bin)] += 1
+
+    def _posterior_means(self) -> list[dict[str, float]]:
+        return [outcome_metrics(row) for row in self.alpha]
+
+    def _progressive_config(self) -> dict[str, Any]:
+        config = {
+            "history_steps": self.progressive_history_steps,
+            "min_groups": self.progressive_min_groups,
+            "min_mixed_groups": self.progressive_min_mixed_groups,
+            "bootstrap_samples": self.progressive_bootstrap_samples,
+            "ci_lower": self.progressive_ci_lower,
+            "ci_upper": self.progressive_ci_upper,
+            "promotion_windows": self.progressive_promotion_windows,
+            "rollback_windows": self.progressive_rollback_windows,
+            "cooldown_steps": self.progressive_cooldown_steps,
+            "hard_slot_r_high": self.progressive_hard_slot_r_high,
+            "hard_slot_r_low": self.progressive_hard_slot_r_low,
+            "hard_slot_tail_margin": (
+                self.progressive_hard_slot_tail_margin
+            ),
+            "hard_slot_windows": self.progressive_hard_slot_windows,
+            "group_weights": list(PROGRESSIVE_GROUP_WEIGHTS),
+        }
+        if self.sampling_mode == "progressive_v3_1":
+            config.update(
+                {
+                    "signal": "successful_positive_advantage_squared",
+                    "probe_scope": "all_harder_bins",
+                    "probe_ratio": self.progressive_probe_ratio,
+                    "probe_probability": (
+                        self.progressive_probe_probability
+                    ),
+                    "probe_score_threshold": (
+                        self.progressive_probe_score_threshold
+                    ),
+                    "transition_lcb_ratio": (
+                        self.progressive_transition_lcb_ratio
+                    ),
+                    "rollback_ratio": self.progressive_rollback_ratio,
+                    "rollback_probability": (
+                        self.progressive_rollback_probability
+                    ),
+                    "fixed_frontier_slots": 2,
+                }
+            )
+        return config
+
+    def _bootstrap_interval(
+        self, values: Sequence[float]
+    ) -> tuple[float, float]:
+        values = [float(value) for value in values]
+        if not values:
+            return 0.0, 0.0
+        sample_count = len(values)
+        bootstrap_means = []
+        for _ in range(self.progressive_bootstrap_samples):
+            total = 0.0
+            for _ in range(sample_count):
+                total += values[
+                    self.progressive_rng.randrange(sample_count)
+                ]
+            bootstrap_means.append(total / sample_count)
+        return (
+            _quantile(bootstrap_means, self.progressive_ci_lower),
+            _quantile(bootstrap_means, self.progressive_ci_upper),
+        )
+
+    def _bootstrap_probability_at_least_ratio(
+        self,
+        candidate_values: Sequence[float],
+        reference_values: Sequence[float],
+        ratio: float,
+    ) -> float:
+        candidate_values = [float(value) for value in candidate_values]
+        reference_values = [float(value) for value in reference_values]
+        if not candidate_values or not reference_values:
+            return 0.0
+        candidate_count = len(candidate_values)
+        reference_count = len(reference_values)
+        wins = 0
+        for _ in range(self.progressive_bootstrap_samples):
+            candidate_mean = sum(
+                candidate_values[
+                    self.progressive_rng.randrange(candidate_count)
+                ]
+                for _ in range(candidate_count)
+            ) / candidate_count
+            reference_mean = sum(
+                reference_values[
+                    self.progressive_rng.randrange(reference_count)
+                ]
+                for _ in range(reference_count)
+            ) / reference_count
+            wins += int(candidate_mean >= float(ratio) * reference_mean)
+        return wins / float(self.progressive_bootstrap_samples)
+
+    def _progressive_expand_values_by_bin(self) -> list[list[float]]:
+        values: list[list[float]] = [[] for _ in range(5)]
+        for observation in self.progressive_history:
+            values[int(observation["length_bin"])].append(
+                float(observation.get("e_expand", 0.0))
+            )
+        return values
+
+    def _progressive_role_efficiency(self) -> dict[str, Any]:
+        totals = {
+            "frontier": {"groups": 0, "numerator": 0.0, "tokens": 0.0},
+            "uniform": {"groups": 0, "numerator": 0.0, "tokens": 0.0},
+            "coverage": {"groups": 0, "numerator": 0.0, "tokens": 0.0},
+        }
+        for observation in self.progressive_history:
+            role = str(observation.get("frontier_role", "unknown"))
+            if "frontier" in role:
+                category = "frontier"
+            elif role == "uniform":
+                category = "uniform"
+            else:
+                category = "coverage"
+            totals[category]["groups"] += 1
+            totals[category]["numerator"] += float(
+                observation.get("e_expand_numerator", 0.0)
+            )
+            totals[category]["tokens"] += float(
+                observation.get("sampled_tokens", 0.0)
+            )
+        for row in totals.values():
+            row["token_efficiency"] = (
+                row["numerator"] / row["tokens"]
+                if row["tokens"] > 0.0
+                else 0.0
+            )
+        uniform_efficiency = totals["uniform"]["token_efficiency"]
+        frontier_efficiency = totals["frontier"]["token_efficiency"]
+        return {
+            **totals,
+            "frontier_to_uniform_ratio": (
+                frontier_efficiency / uniform_efficiency
+                if uniform_efficiency > 0.0
+                else 0.0
+            ),
+        }
+
+    def _progressive_bin_statistics(self) -> list[dict[str, Any]]:
+        by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        for observation in self.progressive_history:
+            by_bin[int(observation["length_bin"])].append(observation)
+
+        rows = []
+        for length_bin, observations in enumerate(by_bin):
+            counts = [0] * 5
+            progress_values = []
+            acquisition_values = []
+            expand_values = []
+            for observation in observations:
+                success_count = int(observation["success_count"])
+                counts[success_count] += 1
+                progress_values.append(
+                    float(observation["progress_score"])
+                )
+                acquisition_values.append(
+                    float(observation.get("g_acq", 0.0))
+                )
+                expand_values.append(
+                    float(observation.get("e_expand", 0.0))
+                )
+            progress_lcb, progress_ucb = self._bootstrap_interval(
+                progress_values
+            )
+            g_acq_lcb, g_acq_ucb = self._bootstrap_interval(
+                acquisition_values
+            )
+            expand_lcb, expand_ucb = self._bootstrap_interval(
+                expand_values
+            )
+            metrics = outcome_metrics(counts)
+            recent_count = len(observations)
+            mixed_count = sum(counts[1:4])
+
+            def mean_field(name: str) -> float:
+                if not observations:
+                    return 0.0
+                return sum(
+                    float(observation.get(name, 0.0))
+                    for observation in observations
+                ) / len(observations)
+
+            rows.append(
+                {
+                    "length_bin": length_bin,
+                    "name": LENGTH_BIN_NAMES[length_bin],
+                    "recent_group_count": recent_count,
+                    "mixed_group_count": mixed_count,
+                    "evidence_ready": (
+                        recent_count >= self.progressive_min_groups
+                        and mixed_count
+                        >= self.progressive_min_mixed_groups
+                    ),
+                    "counts": counts,
+                    **metrics,
+                    "mean_progress_score": (
+                        sum(progress_values) / len(progress_values)
+                        if progress_values
+                        else 0.0
+                    ),
+                    "progress_lcb": progress_lcb,
+                    "progress_ucb": progress_ucb,
+                    "mean_g_all": mean_field("g_all"),
+                    "mean_g_acq": mean_field("g_acq"),
+                    "g_acq_lcb": g_acq_lcb,
+                    "g_acq_ucb": g_acq_ucb,
+                    "mean_e_expand": (
+                        sum(expand_values) / len(expand_values)
+                        if expand_values
+                        else 0.0
+                    ),
+                    "e_expand_lcb": expand_lcb,
+                    "e_expand_ucb": expand_ucb,
+                    "sum_e_expand_numerator": sum(
+                        float(
+                            observation.get(
+                                "e_expand_numerator", 0.0
+                            )
+                        )
+                        for observation in observations
+                    ),
+                    "token_efficiency": (
+                        sum(
+                            float(
+                                observation.get(
+                                    "e_expand_numerator", 0.0
+                                )
+                            )
+                            for observation in observations
+                        )
+                        / max(
+                            1.0,
+                            sum(
+                                float(
+                                    observation.get(
+                                        "sampled_tokens", 0.0
+                                    )
+                                )
+                                for observation in observations
+                            ),
+                        )
+                    ),
+                    "mean_actor_tokens": mean_field("actor_tokens"),
+                    "mean_sampled_tokens": mean_field("sampled_tokens"),
+                    "mean_simulator_actions": mean_field(
+                        "simulator_actions"
+                    ),
+                    "mean_reward_std": mean_field("reward_std"),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _progressive_candidate_ready(
+        candidate: Mapping[str, Any],
+        reference: Mapping[str, Any],
+    ) -> bool:
+        return bool(
+            candidate["evidence_ready"]
+            and reference["evidence_ready"]
+            and float(candidate["progress_ucb"])
+            >= float(reference["progress_lcb"])
+        )
+
+    def _initialize_progressive_level(
+        self, stats: Sequence[Mapping[str, Any]]
+    ) -> tuple[int, list[int]]:
+        evidence_bins = [
+            row for row in stats if bool(row["evidence_ready"])
+        ]
+        if not evidence_bins:
+            # This is reachable only during a very short fresh warmup. Pick
+            # the most observed bin, breaking ties toward the harder bin.
+            level = max(
+                range(5),
+                key=lambda length_bin: (
+                    int(stats[length_bin]["recent_group_count"]),
+                    length_bin,
+                ),
+            )
+            return int(level), []
+        max_lcb = max(float(row["progress_lcb"]) for row in evidence_bins)
+        learnable = [
+            int(row["length_bin"])
+            for row in evidence_bins
+            if float(row["progress_ucb"]) >= max_lcb
+        ]
+        return max(learnable), learnable
+
+    def _initialize_progressive31_level(
+        self, stats: Sequence[Mapping[str, Any]]
+    ) -> tuple[int, list[int]]:
+        evidence_bins = [
+            row for row in stats if bool(row["evidence_ready"])
+        ]
+        if not evidence_bins:
+            level = max(
+                range(5),
+                key=lambda length_bin: (
+                    int(stats[length_bin]["recent_group_count"]),
+                    int(stats[length_bin]["mixed_group_count"]),
+                    -length_bin,
+                ),
+            )
+            return int(level), []
+        selected = max(
+            evidence_bins,
+            key=lambda row: (
+                float(row["e_expand_lcb"]),
+                float(row["mean_e_expand"]),
+                float(row["token_efficiency"]),
+                -int(row["length_bin"]),
+            ),
+        )
+        return int(selected["length_bin"]), [
+            int(row["length_bin"]) for row in evidence_bins
+        ]
+
+    def _select_progressive31_probe(
+        self,
+        *,
+        stats: Sequence[Mapping[str, Any]],
+        main_bin: int,
+    ) -> dict[str, Any]:
+        main_bin = int(main_bin)
+        if main_bin >= 4:
+            return {
+                "probe_bin": 3,
+                "probe_reason": "upper_boundary_consolidate_previous",
+                "readiness_probability": 0.0,
+                "cost_ratio": 0.0,
+                "probe_score": 0.0,
+                "candidates": [],
+            }
+
+        expand_values = self._progressive_expand_values_by_bin()
+        main_efficiency = float(stats[main_bin]["token_efficiency"])
+        candidates = []
+        for length_bin in range(main_bin + 1, 5):
+            row = stats[length_bin]
+            if not bool(row["evidence_ready"]):
+                continue
+            readiness_probability = (
+                self._bootstrap_probability_at_least_ratio(
+                    expand_values[length_bin],
+                    expand_values[main_bin],
+                    self.progressive_probe_ratio,
+                )
+            )
+            candidate_efficiency = float(row["token_efficiency"])
+            cost_ratio = (
+                min(1.0, candidate_efficiency / main_efficiency)
+                if main_efficiency > 0.0
+                else 1.0
+            )
+            probe_score = readiness_probability * cost_ratio
+            candidates.append(
+                {
+                    "length_bin": length_bin,
+                    "name": LENGTH_BIN_NAMES[length_bin],
+                    "readiness_probability": readiness_probability,
+                    "token_efficiency": candidate_efficiency,
+                    "cost_ratio": cost_ratio,
+                    "probe_score": probe_score,
+                }
+            )
+
+        if candidates:
+            selected = max(
+                candidates,
+                key=lambda row: (
+                    float(row["probe_score"]),
+                    float(row["readiness_probability"]),
+                    float(row["cost_ratio"]),
+                    -int(row["length_bin"]),
+                ),
+            )
+            return {
+                "probe_bin": int(selected["length_bin"]),
+                "probe_reason": "global_harder_probe_score",
+                "readiness_probability": float(
+                    selected["readiness_probability"]
+                ),
+                "cost_ratio": float(selected["cost_ratio"]),
+                "probe_score": float(selected["probe_score"]),
+                "candidates": candidates,
+            }
+
+        # Coverage remains a separate slot, but a fresh controller can still
+        # lack enough harder-bin evidence to score any probe. In that case the
+        # probe gathers data from the least-observed harder bucket.
+        harder_bins = list(range(main_bin + 1, 5))
+        probe_bin = min(
+            harder_bins,
+            key=lambda length_bin: (
+                int(stats[length_bin]["recent_group_count"]),
+                int(stats[length_bin]["mixed_group_count"]),
+                length_bin,
+            ),
+        )
+        return {
+            "probe_bin": int(probe_bin),
+            "probe_reason": "global_harder_probe_under_observed",
+            "readiness_probability": 0.0,
+            "cost_ratio": 0.0,
+            "probe_score": 0.0,
+            "candidates": [],
+        }
+
+    def _update_progressive31_controller(
+        self, *, step: int
+    ) -> dict[str, Any]:
+        step = int(step)
+        stats = self._progressive_bin_statistics()
+        old_level = self.frontier_level
+        initialized = old_level is None
+        if initialized:
+            self.frontier_level, evidence_bins = (
+                self._initialize_progressive31_level(stats)
+            )
+            self.promotion_counter = 0
+            self.promotion_probe_bin = None
+            self.rollback_counter = 0
+        else:
+            evidence_bins = [
+                int(row["length_bin"])
+                for row in stats
+                if bool(row["evidence_ready"])
+            ]
+
+        level_before_move = int(self.frontier_level)
+        probe = self._select_progressive31_probe(
+            stats=stats,
+            main_bin=level_before_move,
+        )
+        probe_bin_before_move = int(probe["probe_bin"])
+        transition_bin = min(4, level_before_move + 1)
+        transition_safe = bool(
+            level_before_move < 4
+            and stats[level_before_move]["evidence_ready"]
+            and stats[transition_bin]["evidence_ready"]
+            and float(stats[transition_bin]["e_expand_lcb"])
+            >= self.progressive_transition_lcb_ratio
+            * float(stats[level_before_move]["e_expand_lcb"])
+        )
+        promotion_signal = bool(
+            probe_bin_before_move > level_before_move
+            and float(probe["readiness_probability"])
+            >= self.progressive_probe_probability
+            and float(probe["probe_score"])
+            >= self.progressive_probe_score_threshold
+            and transition_safe
+        )
+        if promotion_signal:
+            if self.promotion_probe_bin == probe_bin_before_move:
+                self.promotion_counter += 1
+            else:
+                self.promotion_probe_bin = probe_bin_before_move
+                self.promotion_counter = 1
+        else:
+            self.promotion_counter = 0
+            self.promotion_probe_bin = None
+
+        rollback_probability = 1.0
+        rollback_signal = False
+        if level_before_move > 0:
+            current = stats[level_before_move]
+            previous = stats[level_before_move - 1]
+            if not bool(current["evidence_ready"]):
+                rollback_signal = True
+                rollback_probability = 0.0
+            elif bool(previous["evidence_ready"]):
+                expand_values = self._progressive_expand_values_by_bin()
+                rollback_probability = (
+                    self._bootstrap_probability_at_least_ratio(
+                        expand_values[level_before_move],
+                        expand_values[level_before_move - 1],
+                        self.progressive_rollback_ratio,
+                    )
+                )
+                rollback_signal = (
+                    rollback_probability
+                    < self.progressive_rollback_probability
+                )
+        self.rollback_counter = (
+            self.rollback_counter + 1 if rollback_signal else 0
+        )
+
+        moved = "none"
+        if step >= self.cooldown_until:
+            if (
+                level_before_move < 4
+                and self.promotion_counter
+                >= self.progressive_promotion_windows
+            ):
+                self.frontier_level = level_before_move + 1
+                moved = "promote_one_bin"
+                self.promotion_counter = 0
+                self.promotion_probe_bin = None
+                self.rollback_counter = 0
+                self.cooldown_until = (
+                    step + self.progressive_cooldown_steps
+                )
+            elif (
+                level_before_move > 0
+                and self.rollback_counter
+                >= self.progressive_rollback_windows
+            ):
+                self.frontier_level = level_before_move - 1
+                moved = "rollback_one_bin"
+                self.promotion_counter = 0
+                self.promotion_probe_bin = None
+                self.rollback_counter = 0
+                self.cooldown_until = (
+                    step + self.progressive_cooldown_steps
+                )
+
+        level = int(self.frontier_level)
+        if level != level_before_move:
+            probe = self._select_progressive31_probe(
+                stats=stats,
+                main_bin=level,
+            )
+
+        # v3.1 deliberately fixes two frontier roles. No outcome statistic is
+        # allowed to steal a sixth uniform slot in this formal branch.
+        self.frontier_slots = 2
+        self.hard_slot_promotion_counter = 0
+        self.hard_slot_rollback_counter = 0
+        report = {
+            "step": step,
+            "initialized": initialized,
+            "frontier_level_before": old_level,
+            "frontier_level": level,
+            "frontier_name": LENGTH_BIN_NAMES[level],
+            "probe_bin": int(probe["probe_bin"]),
+            "probe_name": LENGTH_BIN_NAMES[int(probe["probe_bin"])],
+            "probe_reason": str(probe["probe_reason"]),
+            "probe_readiness_probability": float(
+                probe["readiness_probability"]
+            ),
+            "probe_cost_ratio": float(probe["cost_ratio"]),
+            "probe_score": float(probe["probe_score"]),
+            "probe_candidates": probe["candidates"],
+            "evidence_bins": evidence_bins,
+            "promotion_probe_bin": self.promotion_probe_bin,
+            "promotion_counter": self.promotion_counter,
+            "promotion_signal": promotion_signal,
+            "transition_bin": transition_bin,
+            "transition_safe": transition_safe,
+            "rollback_probability": rollback_probability,
+            "rollback_signal": rollback_signal,
+            "rollback_counter": self.rollback_counter,
+            "controller_move": moved,
+            "cooldown_until": self.cooldown_until,
+            "frontier_slots_before": 2,
+            "frontier_slots": 2,
+            "hard_slot_promotion_counter": 0,
+            "hard_slot_rollback_counter": 0,
+            "role_efficiency": self._progressive_role_efficiency(),
+            "bins": stats,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
+
+    def _update_progressive_controller(self, *, step: int) -> dict[str, Any]:
+        step = int(step)
+        stats = self._progressive_bin_statistics()
+        old_level = self.frontier_level
+        initialized = old_level is None
+        evidence_bins = [
+            row for row in stats if bool(row["evidence_ready"])
+        ]
+        max_lcb = (
+            max(float(row["progress_lcb"]) for row in evidence_bins)
+            if evidence_bins
+            else 0.0
+        )
+        learnable_bins = [
+            int(row["length_bin"])
+            for row in evidence_bins
+            if float(row["progress_ucb"]) >= max_lcb
+        ]
+
+        if self.frontier_level is None:
+            self.frontier_level, learnable_bins = (
+                self._initialize_progressive_level(stats)
+            )
+            self.promotion_counter = 0
+            self.rollback_counter = 0
+        else:
+            level = int(self.frontier_level)
+            next_ready = (
+                level < 4
+                and self._progressive_candidate_ready(
+                    stats[level + 1], stats[level]
+                )
+            )
+            current_viable = bool(stats[level]["evidence_ready"])
+            if level > 0 and current_viable and stats[level - 1][
+                "evidence_ready"
+            ]:
+                current_viable = (
+                    float(stats[level]["progress_ucb"])
+                    >= float(stats[level - 1]["progress_lcb"])
+                )
+
+            self.promotion_counter = (
+                self.promotion_counter + 1 if next_ready else 0
+            )
+            self.rollback_counter = (
+                self.rollback_counter + 1
+                if not current_viable
+                else 0
+            )
+            if step >= self.cooldown_until:
+                if (
+                    level < 4
+                    and self.promotion_counter
+                    >= self.progressive_promotion_windows
+                ):
+                    self.frontier_level = level + 1
+                    self.promotion_counter = 0
+                    self.rollback_counter = 0
+                    self.cooldown_until = (
+                        step + self.progressive_cooldown_steps
+                    )
+                elif (
+                    level > 0
+                    and self.rollback_counter
+                    >= self.progressive_rollback_windows
+                ):
+                    self.frontier_level = level - 1
+                    self.promotion_counter = 0
+                    self.rollback_counter = 0
+                    self.cooldown_until = (
+                        step + self.progressive_cooldown_steps
+                    )
+
+        level = int(self.frontier_level)
+        if level == 0:
+            probe_bin = 1
+            probe_reason = "lower_boundary_probe_next"
+        elif level == 4:
+            probe_bin = 3
+            probe_reason = "upper_boundary_consolidate_previous"
+        else:
+            next_row = stats[level + 1]
+            if not bool(next_row["evidence_ready"]):
+                probe_bin = level + 1
+                probe_reason = "next_bin_under_observed"
+            elif self._progressive_candidate_ready(
+                next_row, stats[level]
+            ):
+                probe_bin = level + 1
+                probe_reason = "next_bin_interval_overlaps"
+            else:
+                probe_bin = level - 1
+                probe_reason = "next_bin_not_ready_consolidate_previous"
+
+        window = self._aggregate_window()["aggregate"]
+        raw_easy_tail = (
+            level >= 3
+            and float(window["R"])
+            >= self.progressive_hard_slot_r_high
+            and float(window["q3"]) + float(window["q4"])
+            >= float(window["q0"])
+            + float(window["q1"])
+            + self.progressive_hard_slot_tail_margin
+        )
+        raw_too_hard = (
+            float(window["R"]) <= self.progressive_hard_slot_r_low
+            or float(window["q0"])
+            >= float(window["q4"])
+            + self.progressive_hard_slot_tail_margin
+        )
+        # A bimodal window can contain many K=0 and K=3 groups at once. That
+        # is neither clean evidence to add difficulty nor clean evidence to
+        # remove it, so contradictory triggers deliberately reset both
+        # hysteresis counters.
+        easy_tail = raw_easy_tail and not raw_too_hard
+        too_hard = raw_too_hard and not raw_easy_tail
+        self.hard_slot_promotion_counter = (
+            self.hard_slot_promotion_counter + 1 if easy_tail else 0
+        )
+        self.hard_slot_rollback_counter = (
+            self.hard_slot_rollback_counter + 1 if too_hard else 0
+        )
+        old_frontier_slots = self.frontier_slots
+        if (
+            self.hard_slot_promotion_counter
+            >= self.progressive_hard_slot_windows
+            and self.frontier_slots < self.max_frontier_slots
+        ):
+            self.frontier_slots += 1
+            self.hard_slot_promotion_counter = 0
+            self.hard_slot_rollback_counter = 0
+        elif (
+            self.hard_slot_rollback_counter
+            >= self.progressive_hard_slot_windows
+            and self.frontier_slots > self.min_frontier_slots
+        ):
+            self.frontier_slots -= 1
+            self.hard_slot_promotion_counter = 0
+            self.hard_slot_rollback_counter = 0
+
+        report = {
+            "step": step,
+            "initialized": initialized,
+            "frontier_level_before": old_level,
+            "frontier_level": level,
+            "frontier_name": LENGTH_BIN_NAMES[level],
+            "probe_bin": int(probe_bin),
+            "probe_name": LENGTH_BIN_NAMES[int(probe_bin)],
+            "probe_reason": probe_reason,
+            "learnable_bins": learnable_bins,
+            "promotion_counter": self.promotion_counter,
+            "rollback_counter": self.rollback_counter,
+            "cooldown_until": self.cooldown_until,
+            "frontier_slots_before": old_frontier_slots,
+            "frontier_slots": self.frontier_slots,
+            "raw_easy_tail": raw_easy_tail,
+            "raw_too_hard": raw_too_hard,
+            "easy_tail": easy_tail,
+            "too_hard": too_hard,
+            "hard_slot_promotion_counter": (
+                self.hard_slot_promotion_counter
+            ),
+            "hard_slot_rollback_counter": (
+                self.hard_slot_rollback_counter
+            ),
+            "bins": stats,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
+
+    def _normalize_progressive_observation(
+        self,
+        *,
+        step: int,
+        observation: Mapping[str, Any] | Sequence[Any],
+    ) -> dict[str, Any]:
+        if isinstance(observation, Mapping):
+            length_bin = int(observation["length_bin"])
+            success_count = int(
+                observation.get("success_count", observation.get("K"))
+            )
+            if (
+                self.sampling_mode == "progressive_v3_1"
+                and 0 < success_count < 4
+                and (
+                    "e_expand" not in observation
+                    or "e_expand_numerator" not in observation
+                )
+            ):
+                raise RuntimeError(
+                    "progressive_v3_1 mixed groups require exact "
+                    "e_expand and e_expand_numerator"
+                )
+            values = {
+                name: float(observation.get(name, 0.0))
+                for name in (
+                    "g_all",
+                    "g_acq",
+                    "e_expand",
+                    "e_expand_numerator",
+                    "actor_tokens",
+                    "sampled_tokens",
+                    "simulator_actions",
+                    "reward_std",
+                )
+            }
+            episode_id = int(observation.get("episode_id", -1))
+            frontier_role = str(
+                observation.get("frontier_role", "unknown")
+            )
+        else:
+            if len(observation) != 2:
+                raise ValueError(
+                    "tuple progressive observations must be (bin, K)"
+                )
+            length_bin = int(observation[0])
+            success_count = int(observation[1])
+            values = {
+                "g_all": 0.0,
+                "g_acq": 0.0,
+                "e_expand": 0.0,
+                "e_expand_numerator": 0.0,
+                "actor_tokens": 0.0,
+                "sampled_tokens": 0.0,
+                "simulator_actions": 0.0,
+                "reward_std": 0.0,
+            }
+            episode_id = -1
+            frontier_role = "unknown"
+        if not 0 <= length_bin < 5 or not 0 <= success_count <= 4:
+            raise ValueError(
+                f"invalid progressive observation: "
+                f"bin={length_bin}, K={success_count}"
+            )
+        if any(not math.isfinite(value) or value < 0.0 for value in values.values()):
+            raise ValueError(
+                f"progressive diagnostic values must be finite/nonnegative: "
+                f"{values}"
+            )
+        if success_count in {0, 4} and (
+            values["e_expand"] != 0.0
+            or values["e_expand_numerator"] != 0.0
+        ):
+            raise RuntimeError(
+                "non-mixed groups must have zero expansion signal: "
+                f"K={success_count}, values={values}"
+            )
+        return {
+            "step": int(step),
+            "episode_id": episode_id,
+            "frontier_role": frontier_role,
+            "length_bin": length_bin,
+            "success_count": success_count,
+            "progress_score": progressive_group_score(success_count),
+            **values,
+        }
+
+    def initialize_progressive_state(
+        self,
+        *,
+        step: int,
+        observations: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        if self.sampling_mode not in {
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            raise RuntimeError(
+                "progressive state requires a progressive sampling mode"
+            )
+        if self.progressive_history:
+            raise RuntimeError("progressive history is already initialized")
+        for observation in observations:
+            self.progressive_history.append(
+                self._normalize_progressive_observation(
+                    step=int(observation["step"]),
+                    observation=observation,
+                )
+            )
+        if self.sampling_mode == "progressive_v3_1":
+            report = self._update_progressive31_controller(step=int(step))
+        else:
+            report = self._update_progressive_controller(step=int(step))
+        self.last_control_step = int(step)
+        return report
+
+    def _pop_from_bin(
+        self,
+        length_bin: int,
+        *,
+        selected: set[int],
+        bin_counts: Counter,
+        scene_counts: Counter,
+    ) -> int | None:
+        length_bin = int(length_bin)
+        if bin_counts[length_bin] >= self.max_per_length_bin:
+            return None
+        for refill_attempt in range(2):
+            queue = self.bin_queues[length_bin]
+            inspected = 0
+            while inspected < len(queue):
+                index = queue.popleft()
+                inspected += 1
+                metadata = self.index_metadata[index]
+                if (
+                    index in selected
+                    or scene_counts[metadata["scene_id"]] >= self.max_per_scene
+                ):
+                    queue.append(index)
+                    continue
+                return index
+            if refill_attempt == 0:
+                self._refill_bin(length_bin)
+        return None
+
+    def _choose_uniform_bin(self, bin_counts: Counter) -> list[int]:
+        eligible = [
+            length_bin
+            for length_bin in range(5)
+            if bin_counts[length_bin] < self.max_per_length_bin
+        ]
+        weighted = []
+        for length_bin in eligible:
+            weight = self.original_distribution[length_bin]
+            weighted.extend([length_bin] * max(1, int(round(weight * 1000))))
+        self.rng.shuffle(weighted)
+        return weighted or eligible
+
+    def _sample_dirichlet_metrics(self, length_bin: int) -> dict[str, float]:
+        draws = [
+            self.rng.gammavariate(max(float(value), 1.0e-6), 1.0)
+            for value in self.alpha[int(length_bin)]
+        ]
+        return outcome_metrics(draws)
+
+    def _choose_exploration_bins(self, bin_counts: Counter) -> list[int]:
+        if self.sampling_mode in {
+            "local_v2",
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            # This is a real coverage slot. Normalizing by bucket population
+            # prevents a slightly smaller raw-GT bucket from being treated as
+            # sufficiently explored merely because it contains fewer rows.
+            rows = []
+            recent_counts = [0] * 5
+            ci_widths = [0.0] * 5
+            if (
+                self.sampling_mode
+                in {"progressive_v3", "progressive_v3_1"}
+                and self.progressive_history
+            ):
+                latest_step = max(
+                    int(row["step"]) for row in self.progressive_history
+                )
+                first_step = latest_step - self.controller_period + 1
+                for row in self.progressive_history:
+                    if int(row["step"]) >= first_step:
+                        recent_counts[int(row["length_bin"])] += 1
+                if self.progressive_last_report is not None:
+                    for row in self.progressive_last_report["bins"]:
+                        length_bin = int(row["length_bin"])
+                        if self.sampling_mode == "progressive_v3_1":
+                            ci_widths[length_bin] = float(
+                                row["e_expand_ucb"]
+                            ) - float(row["e_expand_lcb"])
+                        else:
+                            ci_widths[length_bin] = float(
+                                row["progress_ucb"]
+                            ) - float(row["progress_lcb"])
+            for length_bin in range(5):
+                if bin_counts[length_bin] >= self.max_per_length_bin:
+                    continue
+                if self.sampling_mode in {
+                    "progressive_v3",
+                    "progressive_v3_1",
+                }:
+                    expected = (
+                        max(1, sum(recent_counts))
+                        * self.original_distribution[length_bin]
+                    )
+                    normalized_visits = recent_counts[length_bin] / expected
+                    recent_count = recent_counts[length_bin]
+                    uncertainty_key = -ci_widths[length_bin]
+                else:
+                    normalized_visits = self.bin_visit_counts[
+                        length_bin
+                    ] / float(max(1, len(self.indices_by_bin[length_bin])))
+                    recent_count = self.bin_visit_counts[length_bin]
+                    uncertainty_key = 0.0
+                rows.append(
+                    (
+                        normalized_visits,
+                        recent_count,
+                        uncertainty_key,
+                        self.rng.random(),
+                        length_bin,
+                    )
+                )
+            rows.sort()
+            return [row[-1] for row in rows]
+
+        max_visits = max(self.bin_visit_counts) if self.bin_visit_counts else 0
+        rows = []
+        for length_bin in range(5):
+            if bin_counts[length_bin] >= self.max_per_length_bin:
+                continue
+            sampled = self._sample_dirichlet_metrics(length_bin)
+            under_visit = (max_visits + 1.0) / (
+                self.bin_visit_counts[length_bin] + 1.0
+            )
+            rows.append(
+                (
+                    sampled["B"],
+                    under_visit,
+                    -self.bin_visit_counts[length_bin],
+                    -length_bin,
+                    length_bin,
+                )
+            )
+        rows.sort(reverse=True)
+        return [row[-1] for row in rows]
+
+    def _local_frontier_bin_order(
+        self,
+        candidates: Sequence[int],
+        *,
+        excluded: set[int] | None = None,
+    ) -> list[int]:
+        excluded = set() if excluded is None else set(excluded)
+        posterior = self._posterior_means()
+        rows = []
+        for length_bin in candidates:
+            length_bin = int(length_bin)
+            if length_bin in excluded:
+                continue
+            metrics = posterior[length_bin]
+            rows.append(
+                (
+                    -float(metrics["B"]),
+                    abs(float(metrics["R"]) - 0.5),
+                    int(self.frontier_visit_counts[length_bin]),
+                    self.rng.random(),
+                    length_bin,
+                )
+            )
+        rows.sort()
+        return [row[-1] for row in rows]
+
+    def _allocation_metrics(self, counts: Sequence[int]) -> dict[str, float]:
+        posterior = self._posterior_means()
+        pi = [float(count) / self.batch_size for count in counts]
+        result = {
+            key: sum(pi[b] * posterior[b][key] for b in range(5))
+            for key in ("B", "R", "D", "A")
+        }
+        result["KL"] = sum(
+            p * math.log(p / self.original_distribution[b])
+            for b, p in enumerate(pi)
+            if p > 0
+        )
+        result["health_violation"] = (
+            max(self.health_r_low - result["R"], 0.0)
+            + max(result["R"] - self.health_r_high, 0.0)
+            + max(result["D"] - self.health_d_max, 0.0)
+        )
+        return result
+
+    def _frontier_allocation(self, base_counts: Counter) -> tuple[int, ...]:
+        rows = []
+        for allocation in _integer_compositions(self.frontier_slots, 5):
+            final_counts = tuple(
+                int(base_counts[length_bin]) + allocation[length_bin]
+                for length_bin in range(5)
+            )
+            if any(
+                count > self.max_per_length_bin for count in final_counts
+            ):
+                continue
+            metrics = self._allocation_metrics(final_counts)
+            rows.append((allocation, final_counts, metrics))
+        if not rows:
+            raise RuntimeError("no legal frontier allocation for the 8-slot batch")
+
+        min_violation = min(row[2]["health_violation"] for row in rows)
+        rows = [
+            row
+            for row in rows
+            if abs(row[2]["health_violation"] - min_violation) <= 1.0e-12
+        ]
+        best_b = max(row[2]["B"] for row in rows)
+        rows = [
+            row
+            for row in rows
+            if best_b - row[2]["B"] < self.b_tie_tolerance
+        ]
+        best_kl = min(row[2]["KL"] for row in rows)
+        rows = [
+            row
+            for row in rows
+            if row[2]["KL"] - best_kl <= self.kl_tie_tolerance
+        ]
+        rows.sort(
+            key=lambda row: (
+                -row[2]["A"],
+                tuple(-value for value in row[0]),
+            )
+        )
+        return tuple(int(value) for value in rows[0][0])
+
+    def sample_batch(self, *, step: int) -> tuple[list[int], dict[str, Any]]:
+        step = int(step)
+        selected: list[int] = []
+        selected_set: set[int] = set()
+        bin_counts: Counter = Counter()
+        scene_counts: Counter = Counter()
+        roles: list[str] = []
+
+        def choose_from_bins(bin_order: Sequence[int], role: str) -> None:
+            for length_bin in bin_order:
+                index = self._pop_from_bin(
+                    length_bin,
+                    selected=selected_set,
+                    bin_counts=bin_counts,
+                    scene_counts=scene_counts,
+                )
+                if index is None:
+                    continue
+                metadata = self.index_metadata[index]
+                selected.append(index)
+                selected_set.add(index)
+                bin_counts[metadata["length_bin"]] += 1
+                scene_counts[metadata["scene_id"]] += 1
+                self.bin_visit_counts[metadata["length_bin"]] += 1
+                roles.append(role)
+                if role.startswith(
+                    ("local_frontier", "progressive_frontier")
+                ):
+                    self.frontier_visit_counts[metadata["length_bin"]] += 1
+                return
+            raise RuntimeError(
+                f"unable to satisfy length/scene coverage for role={role}"
+            )
+
+        if step <= self.warmup_steps:
+            for _ in range(self.batch_size):
+                choose_from_bins(self._choose_uniform_bin(bin_counts), "uniform")
+            allocation = (0, 0, 0, 0, 0)
+        elif self.sampling_mode == "global_v1":
+            uniform_slots = (
+                self.batch_size - self.frontier_slots - self.exploration_slots
+            )
+            for _ in range(uniform_slots):
+                choose_from_bins(self._choose_uniform_bin(bin_counts), "uniform")
+            for _ in range(self.exploration_slots):
+                choose_from_bins(
+                    self._choose_exploration_bins(bin_counts), "exploration"
+                )
+            allocation = self._frontier_allocation(bin_counts)
+            for length_bin, count in enumerate(allocation):
+                for _ in range(count):
+                    fallback_order = [length_bin] + [
+                        other
+                        for other in range(5)
+                        if other != length_bin
+                    ]
+                    choose_from_bins(fallback_order, "frontier")
+        elif self.sampling_mode == "local_v2":
+            # Reserve the two local-frontier slots before sampling the five
+            # uniform groups. This prevents the global per-bin cap or a scene
+            # collision in an earlier uniform draw from silently stealing the
+            # B1/B2 and B2/B3 capacity-boundary slots.
+            chosen_frontier_bins: list[int] = []
+            slot1_order = self._local_frontier_bin_order((1, 2))
+            if self._posterior_means()[0]["R"] <= 0.55:
+                slot1_order.append(0)
+            choose_from_bins(slot1_order, "local_frontier_1")
+            chosen_frontier_bins.append(
+                int(self.index_metadata[selected[-1]]["length_bin"])
+            )
+
+            slot2_order = self._local_frontier_bin_order(
+                (2, 3), excluded=set(chosen_frontier_bins)
+            )
+            if not slot2_order:
+                slot2_order = self._local_frontier_bin_order((2, 3))
+            else:
+                slot2_order.extend(
+                    value
+                    for value in self._local_frontier_bin_order((2, 3))
+                    if value not in slot2_order
+                )
+            choose_from_bins(slot2_order, "local_frontier_2")
+            chosen_frontier_bins.append(
+                int(self.index_metadata[selected[-1]]["length_bin"])
+            )
+
+            for _ in range(5):
+                choose_from_bins(self._choose_uniform_bin(bin_counts), "uniform")
+            choose_from_bins(
+                self._choose_exploration_bins(bin_counts),
+                "coverage_exploration",
+            )
+            allocation = tuple(
+                chosen_frontier_bins.count(length_bin)
+                for length_bin in range(5)
+            )
+        else:
+            if (
+                self.frontier_level is None
+                or self.progressive_last_report is None
+            ):
+                raise RuntimeError(
+                    f"{self.sampling_mode} reached a frontier sampling step before "
+                    "its controller state was initialized"
+                )
+            planned_main = int(self.frontier_level)
+            planned_probe = int(
+                self.progressive_last_report["probe_bin"]
+            )
+
+            def adjacent_fallbacks(length_bin: int) -> list[int]:
+                return sorted(
+                    range(5),
+                    key=lambda candidate: (
+                        abs(candidate - int(length_bin)),
+                        -candidate,
+                    ),
+                )
+
+            choose_from_bins(
+                adjacent_fallbacks(planned_main),
+                "progressive_frontier_main",
+            )
+            actual_main = int(
+                self.index_metadata[selected[-1]]["length_bin"]
+            )
+            probe_order = [
+                length_bin
+                for length_bin in adjacent_fallbacks(planned_probe)
+                if length_bin != actual_main
+            ]
+            probe_order.extend(
+                length_bin
+                for length_bin in adjacent_fallbacks(planned_probe)
+                if length_bin not in probe_order
+            )
+            choose_from_bins(
+                probe_order,
+                "progressive_frontier_probe",
+            )
+            actual_probe = int(
+                self.index_metadata[selected[-1]]["length_bin"]
+            )
+
+            actual_hard_extra_bins = []
+            hardest_planned_bin = max(planned_main, planned_probe)
+            for extra_index in range(max(0, self.frontier_slots - 2)):
+                choose_from_bins(
+                    adjacent_fallbacks(hardest_planned_bin),
+                    f"progressive_frontier_hard_extra_{extra_index + 1}",
+                )
+                actual_hard_extra_bins.append(
+                    int(self.index_metadata[selected[-1]]["length_bin"])
+                )
+
+            uniform_slots = (
+                self.batch_size
+                - self.frontier_slots
+                - self.exploration_slots
+            )
+            for _ in range(uniform_slots):
+                choose_from_bins(
+                    self._choose_uniform_bin(bin_counts), "uniform"
+                )
+            choose_from_bins(
+                self._choose_exploration_bins(bin_counts),
+                "coverage_exploration",
+            )
+            chosen_frontier_bins = [
+                actual_main,
+                actual_probe,
+                *actual_hard_extra_bins,
+            ]
+            allocation = tuple(
+                chosen_frontier_bins.count(length_bin)
+                for length_bin in range(5)
+            )
+
+        if len(selected) != self.batch_size or len(selected_set) != self.batch_size:
+            raise RuntimeError("length frontier did not produce eight unique episodes")
+        if max(bin_counts.values()) > self.max_per_length_bin:
+            raise RuntimeError("length-bin coverage constraint was violated")
+        if max(scene_counts.values()) > self.max_per_scene:
+            raise RuntimeError("scene coverage constraint was violated")
+
+        metadata = {
+            "step": step,
+            "frontier_slots": (
+                0 if step <= self.warmup_steps else self.frontier_slots
+            ),
+            "roles": roles,
+            "indices": list(selected),
+            "episode_ids": [
+                self.index_metadata[index]["episode_id"] for index in selected
+            ],
+            "length_bins": [
+                self.index_metadata[index]["length_bin"] for index in selected
+            ],
+            "raw_gt_lengths": [
+                self.index_metadata[index]["raw_gt_length"] for index in selected
+            ],
+            "scenes": [
+                self.index_metadata[index]["scene_id"] for index in selected
+            ],
+            "frontier_allocation": list(allocation),
+            "sampling_mode": self.sampling_mode,
+            "batch_bin_counts": [
+                int(bin_counts[length_bin]) for length_bin in range(5)
+            ],
+        }
+        metadata["predicted"] = self._allocation_metrics(
+            metadata["batch_bin_counts"]
+        )
+        if self.sampling_mode in {
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            metadata["progressive"] = {
+                "frontier_level": int(self.frontier_level),
+                "frontier_name": LENGTH_BIN_NAMES[int(self.frontier_level)],
+                "planned_main_bin": int(planned_main),
+                "planned_probe_bin": int(planned_probe),
+                "actual_main_bin": int(actual_main),
+                "actual_probe_bin": int(actual_probe),
+                "actual_hard_extra_bins": actual_hard_extra_bins,
+                "frontier_slots": self.frontier_slots,
+                "uniform_slots": uniform_slots,
+                "probe_reason": self.progressive_last_report[
+                    "probe_reason"
+                ],
+                "promotion_counter": self.promotion_counter,
+                "rollback_counter": self.rollback_counter,
+                "cooldown_until": self.cooldown_until,
+            }
+        self.last_sample = metadata
+        return selected, metadata
+
+    def annotate_extra_infos(
+        self, extra_infos: Sequence[Mapping[str, Any]]
+    ) -> None:
+        if self.last_sample is None:
+            raise RuntimeError("sample_batch must run before annotation")
+        expected_ids = self.last_sample["episode_ids"]
+        if len(extra_infos) != self.batch_size:
+            raise RuntimeError("unexpected frontier batch size during annotation")
+        for position, extra_info in enumerate(extra_infos):
+            episode_id = int(extra_info["episode_id"])
+            if episode_id != int(expected_ids[position]):
+                raise RuntimeError(
+                    "sampled episode/order changed during collation: "
+                    f"{episode_id} != {expected_ids[position]}"
+                )
+            metadata = self.index_metadata[self.episode_to_index[episode_id]]
+            extra_info["raw_gt_length"] = metadata["raw_gt_length"]
+            extra_info["length_bin"] = metadata["length_bin"]
+            extra_info["length_bin_name"] = metadata["length_bin_name"]
+            extra_info["scene_id"] = metadata["scene_id"]
+            extra_info["frontier_role"] = self.last_sample["roles"][position]
+
+    def _aggregate_window(self) -> dict[str, Any]:
+        aggregate = [0] * 5
+        by_bin = [[0] * 5 for _ in range(5)]
+        for step_row in self.window_steps:
+            for length_bin, success_count in step_row["groups"]:
+                aggregate[int(success_count)] += 1
+                by_bin[int(length_bin)][int(success_count)] += 1
+        return {
+            "aggregate": outcome_metrics(aggregate),
+            "aggregate_counts": aggregate,
+            "by_bin": [
+                {**outcome_metrics(counts), "counts": counts}
+                for counts in by_bin
+            ],
+        }
+
+    def _posterior_probability_q3_gt_q1(self) -> float:
+        wins = 0
+        for _ in range(self.direction_mc_samples):
+            aggregate_draw = [0.0] * 5
+            for length_bin in range(5):
+                weight = self.original_distribution[length_bin]
+                draws = [
+                    self.rng.gammavariate(max(value, 1.0e-6), 1.0)
+                    for value in self.alpha[length_bin]
+                ]
+                total = sum(draws)
+                for k in range(5):
+                    aggregate_draw[k] += weight * draws[k] / total
+            wins += int(aggregate_draw[3] > aggregate_draw[1])
+        return wins / float(self.direction_mc_samples)
+
+    def observe_initial_groups(
+        self,
+        *,
+        step: int,
+        groups: Sequence[Mapping[str, Any] | Sequence[Any]],
+    ) -> dict[str, Any]:
+        step = int(step)
+        if len(groups) != self.batch_size:
+            raise RuntimeError(
+                f"expected eight initial groups, observed {len(groups)}"
+            )
+        normalized = []
+        progressive_observations = []
+        for group in groups:
+            observation = self._normalize_progressive_observation(
+                step=step,
+                observation=group,
+            )
+            length_bin = int(observation["length_bin"])
+            success_count = int(observation["success_count"])
+            if not 0 <= length_bin < 5 or not 0 <= success_count <= 4:
+                raise ValueError(
+                    f"invalid initial outcome: bin={length_bin}, K={success_count}"
+                )
+            self.alpha[length_bin][success_count] += 1.0
+            normalized.append((length_bin, success_count))
+            progressive_observations.append(observation)
+        self.window_steps.append({"step": step, "groups": normalized})
+        if self.sampling_mode in {
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            self.progressive_history.extend(progressive_observations)
+
+        report = {
+            "step": step,
+            "controlled": False,
+            "frontier_slots": self.frontier_slots,
+            **self._aggregate_window(),
+        }
+        if self.sampling_mode == "local_v2":
+            if (
+                step % self.controller_period == 0
+                and len(self.window_steps) == self.controller_period
+            ):
+                for length_bin in range(5):
+                    self.alpha[length_bin] = [
+                        1.0 + self.posterior_decay * (value - 1.0)
+                        for value in self.alpha[length_bin]
+                    ]
+                self.last_control_step = step
+                report["controlled"] = True
+                self.control_history.append(json.loads(json.dumps(report)))
+            # Local v2 intentionally records R/D/A but never feeds them back
+            # into the number of slots or the loss.
+            report["frontier_slots"] = 2
+            return report
+        if self.sampling_mode in {
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            if (
+                step - self.last_control_step >= self.controller_period
+                and len(self.window_steps) == self.controller_period
+            ):
+                if self.sampling_mode == "progressive_v3_1":
+                    progressive_report = (
+                        self._update_progressive31_controller(step=step)
+                    )
+                else:
+                    progressive_report = (
+                        self._update_progressive_controller(step=step)
+                    )
+                for length_bin in range(5):
+                    self.alpha[length_bin] = [
+                        1.0 + self.posterior_decay * (value - 1.0)
+                        for value in self.alpha[length_bin]
+                    ]
+                self.last_control_step = step
+                report["controlled"] = True
+                report["progressive"] = progressive_report
+                self.control_history.append(json.loads(json.dumps(report)))
+            else:
+                report["progressive"] = self.progressive_last_report
+            if self.sampling_mode == "progressive_v3_1":
+                self.frontier_slots = 2
+            report["frontier_slots"] = self.frontier_slots
+            return report
+        if (
+            step % self.controller_period != 0
+            or len(self.window_steps) < self.controller_period
+        ):
+            return report
+
+        window = report["aggregate"]
+        posterior_direction_probability = (
+            self._posterior_probability_q3_gt_q1()
+        )
+        healthy = (
+            self.health_r_low <= window["R"] <= self.health_r_high
+            and window["D"] <= self.health_d_max
+        )
+        if self.a_ref is None and healthy and step > self.warmup_steps:
+            self.a_ref = float(window["A"])
+        direction_drop = (
+            self.a_ref is not None
+            and float(window["A"]) - self.a_ref < -self.a_drop_trigger
+        )
+        drift = (
+            window["R"] > self.health_r_high
+            or window["D"] > self.health_d_max
+            or direction_drop
+            or posterior_direction_probability
+            > self.posterior_direction_trigger
+        )
+        stable_b = (
+            not self.control_history
+            or window["B"]
+            >= self.control_history[-1]["aggregate"]["B"] - 0.01
+        )
+        recovery_healthy = healthy and not direction_drop and stable_b
+
+        self.drift_windows = self.drift_windows + 1 if drift else 0
+        self.healthy_windows = (
+            self.healthy_windows + 1 if recovery_healthy else 0
+        )
+        old_slots = self.frontier_slots
+        if self.drift_windows >= 2 and self.frontier_slots < self.max_frontier_slots:
+            self.frontier_slots += 1
+            self.drift_windows = 0
+            self.healthy_windows = 0
+        elif (
+            self.healthy_windows >= 2
+            and self.frontier_slots > self.min_frontier_slots
+        ):
+            self.frontier_slots -= 1
+            self.drift_windows = 0
+            self.healthy_windows = 0
+            if self.frontier_slots == self.min_frontier_slots:
+                self.a_ref = float(window["A"])
+
+        for length_bin in range(5):
+            self.alpha[length_bin] = [
+                1.0 + self.posterior_decay * (value - 1.0)
+                for value in self.alpha[length_bin]
+            ]
+        self.last_control_step = step
+        report.update(
+            {
+                "controlled": True,
+                "posterior_probability_q3_gt_q1": (
+                    posterior_direction_probability
+                ),
+                "healthy": healthy,
+                "drift": drift,
+                "direction_drop": direction_drop,
+                "stable_b": stable_b,
+                "a_ref": self.a_ref,
+                "frontier_slots_before": old_slots,
+                "frontier_slots": self.frontier_slots,
+                "drift_windows": self.drift_windows,
+                "healthy_windows": self.healthy_windows,
+            }
+        )
+        self.control_history.append(json.loads(json.dumps(report)))
+        return report
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": (
+                self.progressive31_schema_version
+                if self.sampling_mode == "progressive_v3_1"
+                else self.schema_version
+            ),
+            "sampling_mode": self.sampling_mode,
+            "dataset_fingerprint": self.dataset_fingerprint,
+            "seed": self.seed,
+            "rng_state": self.rng.getstate(),
+            "alpha": self.alpha,
+            "frontier_slots": self.frontier_slots,
+            "bin_visit_counts": self.bin_visit_counts,
+            "frontier_visit_counts": self.frontier_visit_counts,
+            "bin_cycles": self.bin_cycles,
+            "bin_queues": [list(queue) for queue in self.bin_queues],
+            "window_steps": list(self.window_steps),
+            "a_ref": self.a_ref,
+            "drift_windows": self.drift_windows,
+            "healthy_windows": self.healthy_windows,
+            "last_control_step": self.last_control_step,
+            "last_sample": self.last_sample,
+            "control_history": self.control_history,
+            "progressive_config": self._progressive_config(),
+            "progressive_rng_state": self.progressive_rng.getstate(),
+            "progressive_history": list(self.progressive_history),
+            "frontier_level": self.frontier_level,
+            "promotion_counter": self.promotion_counter,
+            "promotion_probe_bin": self.promotion_probe_bin,
+            "rollback_counter": self.rollback_counter,
+            "cooldown_until": self.cooldown_until,
+            "progressive_last_report": self.progressive_last_report,
+            "hard_slot_promotion_counter": (
+                self.hard_slot_promotion_counter
+            ),
+            "hard_slot_rollback_counter": (
+                self.hard_slot_rollback_counter
+            ),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        state_schema = state.get("schema_version")
+        if state_schema not in {
+            self.schema_version,
+            self.progressive31_schema_version,
+            self.local_schema_version,
+            self.legacy_schema_version,
+        }:
+            raise RuntimeError(
+                f"unsupported length-frontier state: {state_schema}"
+            )
+        saved_mode = str(state.get("sampling_mode", "global_v1")).lower()
+        if state_schema in {
+            self.schema_version,
+            self.progressive31_schema_version,
+            self.local_schema_version,
+        } and saved_mode != self.sampling_mode:
+            raise RuntimeError(
+                "length-frontier sampling mode mismatch: "
+                f"{saved_mode} != {self.sampling_mode}"
+            )
+        if (
+            state_schema == self.legacy_schema_version
+            and self.sampling_mode != "global_v1"
+        ):
+            raise RuntimeError(
+                "legacy global_v1 state must be explicitly migrated before "
+                f"starting {self.sampling_mode}; refusing an implicit reset"
+            )
+        if (
+            state_schema == self.local_schema_version
+            and self.sampling_mode
+            in {"progressive_v3", "progressive_v3_1"}
+        ):
+            raise RuntimeError(
+                "local_v2 state must be explicitly migrated before starting "
+                f"{self.sampling_mode}"
+            )
+        if state.get("dataset_fingerprint") != self.dataset_fingerprint:
+            raise RuntimeError("length-frontier dataset fingerprint mismatch")
+        self.rng.setstate(state["rng_state"])
+        self.alpha = [
+            [float(value) for value in row] for row in state["alpha"]
+        ]
+        self.frontier_slots = int(state["frontier_slots"])
+        if (
+            self.sampling_mode == "progressive_v3_1"
+            and self.frontier_slots != 2
+        ):
+            raise RuntimeError(
+                "progressive_v3_1 state must contain exactly two frontier slots"
+            )
+        self.bin_visit_counts = [
+            int(value) for value in state["bin_visit_counts"]
+        ]
+        self.frontier_visit_counts = [
+            int(value)
+            for value in state.get("frontier_visit_counts", [0] * 5)
+        ]
+        self.bin_cycles = [int(value) for value in state["bin_cycles"]]
+        self.bin_queues = [
+            deque(int(value) for value in queue)
+            for queue in state["bin_queues"]
+        ]
+        self.window_steps = deque(
+            state["window_steps"], maxlen=self.controller_period
+        )
+        self.a_ref = (
+            None if state["a_ref"] is None else float(state["a_ref"])
+        )
+        self.drift_windows = int(state["drift_windows"])
+        self.healthy_windows = int(state["healthy_windows"])
+        self.last_control_step = int(state["last_control_step"])
+        self.last_sample = state["last_sample"]
+        self.control_history = list(state["control_history"])
+        if self.sampling_mode in {
+            "progressive_v3",
+            "progressive_v3_1",
+        }:
+            saved_config = state.get("progressive_config")
+            if saved_config != self._progressive_config():
+                raise RuntimeError(
+                    "progressive-v3 configuration mismatch: "
+                    f"saved={saved_config}, current={self._progressive_config()}"
+                )
+            self.progressive_rng.setstate(state["progressive_rng_state"])
+            self.progressive_history = deque(
+                (
+                    dict(observation)
+                    for observation in state["progressive_history"]
+                ),
+                maxlen=self.progressive_history_steps * self.batch_size,
+            )
+            level = state.get("frontier_level")
+            if level is None and self.progressive_history:
+                self.frontier_level = None
+                self.promotion_counter = 0
+                self.promotion_probe_bin = None
+                self.rollback_counter = 0
+                self.hard_slot_promotion_counter = int(
+                    state.get("hard_slot_promotion_counter", 0)
+                )
+                self.hard_slot_rollback_counter = int(
+                    state.get("hard_slot_rollback_counter", 0)
+                )
+                self.cooldown_until = int(
+                    state.get("cooldown_until", -1)
+                )
+                self.progressive_last_report = None
+                if self.sampling_mode == "progressive_v3_1":
+                    self._update_progressive31_controller(
+                        step=self.last_control_step
+                    )
+                else:
+                    self._update_progressive_controller(
+                        step=self.last_control_step
+                    )
+                return
+            if level is None or not 0 <= int(level) < 5:
+                raise RuntimeError(
+                    f"invalid progressive frontier level: {level}"
+                )
+            self.frontier_level = int(level)
+            self.promotion_counter = int(state["promotion_counter"])
+            saved_probe_bin = state.get("promotion_probe_bin")
+            self.promotion_probe_bin = (
+                None
+                if saved_probe_bin is None
+                else int(saved_probe_bin)
+            )
+            self.rollback_counter = int(state["rollback_counter"])
+            self.cooldown_until = int(state["cooldown_until"])
+            self.progressive_last_report = dict(
+                state["progressive_last_report"]
+            )
+            self.hard_slot_promotion_counter = int(
+                state.get("hard_slot_promotion_counter", 0)
+            )
+            self.hard_slot_rollback_counter = int(
+                state.get("hard_slot_rollback_counter", 0)
+            )

@@ -1,0 +1,606 @@
+import gzip
+import json
+
+from tools.rbs.common import (
+    AdaptiveMaturationReplayBuffer,
+    goal_completion_candidate_from_info,
+    select_goal_completion_group_candidates,
+)
+from tools.rbs.length_frontier import (
+    LengthFrontierController,
+    progressive_group_score,
+    raw_length_bin,
+)
+
+
+class _Frame:
+    def __init__(self, extra_infos):
+        self.extra_infos = extra_infos
+
+    def __getitem__(self, key):
+        assert key == "extra_info"
+        return self.extra_infos
+
+
+class _Dataset:
+    def __init__(self, extra_infos):
+        self.dataframe = _Frame(extra_infos)
+
+
+def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
+    lengths = [40, 45, 55, 65, 80]
+    extra_infos = []
+    raw_gt = {}
+    episodes = []
+    episode_id = 1
+    for length in lengths:
+        for offset in range(12):
+            extra_infos.append(
+                {
+                    "episode_id": episode_id,
+                    "gt_actions": ["compressed", "stop"],
+                    "split": "train",
+                }
+            )
+            raw_gt[str(episode_id)] = {"actions": [1] * length}
+            episodes.append(
+                {
+                    "episode_id": episode_id,
+                    "scene_id": f"mp3d/scene_{offset % 6}/scene.glb",
+                }
+            )
+            episode_id += 1
+    gt_path = tmp_path / "train_gt.json.gz"
+    episode_path = tmp_path / "train.json.gz"
+    with gzip.open(gt_path, "wt") as handle:
+        json.dump(raw_gt, handle)
+    with gzip.open(episode_path, "wt") as handle:
+        json.dump({"episodes": episodes}, handle)
+    return LengthFrontierController(
+        dataset=_Dataset(extra_infos),
+        raw_gt_path=str(gt_path),
+        train_episodes_path=str(episode_path),
+        seed=seed,
+        sampling_mode=sampling_mode,
+        max_frontier_slots=(
+            3
+            if sampling_mode == "progressive_v3"
+            else (
+                2
+                if sampling_mode
+                in {"local_v2", "progressive_v3_1"}
+                else 5
+            )
+        ),
+        expected_bin_counts=None,
+    )
+
+
+def test_raw_length_bins_are_frozen():
+    assert [raw_length_bin(value) for value in (42, 43, 51, 52, 60, 61, 73, 74)] == [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+    ]
+
+
+def test_length_frontier_constraints_and_exact_resume(tmp_path):
+    controller = _make_controller(tmp_path)
+    indices, metadata = controller.sample_batch(step=1)
+    assert len(indices) == len(set(indices)) == 8
+    assert max(metadata["batch_bin_counts"]) <= 3
+    assert max(metadata["scenes"].count(scene) for scene in metadata["scenes"]) <= 2
+    controller.observe_initial_groups(
+        step=1,
+        groups=[(length_bin, index % 5) for index, length_bin in zip(indices, metadata["length_bins"])],
+    )
+    state = controller.state_dict()
+
+    expected_indices, expected_metadata = controller.sample_batch(step=2)
+    restored = _make_controller(tmp_path)
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=2)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
+
+
+def test_length_frontier_requires_two_drift_windows(tmp_path):
+    controller = _make_controller(tmp_path)
+    for step in range(1, 41):
+        controller.observe_initial_groups(
+            step=step,
+            groups=[(group % 5, 4) for group in range(8)],
+        )
+    assert controller.frontier_slots == 3
+    assert controller.control_history[-1]["aggregate"]["R"] == 1.0
+    assert controller.control_history[-1]["aggregate"]["D"] == 1.0
+
+
+def test_local_frontier_has_fixed_roles_and_distinct_local_bins(tmp_path):
+    controller = _make_controller(tmp_path, sampling_mode="local_v2")
+    controller.alpha = [
+        [1, 1, 1, 1, 20],
+        [1, 6, 8, 2, 1],
+        [1, 8, 12, 8, 1],
+        [2, 7, 9, 5, 1],
+        [20, 1, 1, 1, 1],
+    ]
+    _, metadata = controller.sample_batch(step=251)
+    assert metadata["sampling_mode"] == "local_v2"
+    assert metadata["roles"].count("uniform") == 5
+    assert metadata["roles"].count("local_frontier_1") == 1
+    assert metadata["roles"].count("local_frontier_2") == 1
+    assert metadata["roles"].count("coverage_exploration") == 1
+    local_bins = [
+        length_bin
+        for role, length_bin in zip(
+            metadata["roles"], metadata["length_bins"]
+        )
+        if role.startswith("local_frontier")
+    ]
+    assert local_bins[0] in {1, 2}
+    assert local_bins[1] in {2, 3}
+    assert len(set(local_bins)) == 2
+    assert max(metadata["batch_bin_counts"]) <= 3
+
+
+def test_progressive_score_is_direction_calibrated():
+    assert [
+        progressive_group_score(success_count)
+        for success_count in range(5)
+    ] == [0.0, 1.0, 1.0, 0.5, 0.0]
+
+
+def _step250_progressive_observations():
+    counts = [
+        [16, 22, 23, 34, 35],
+        [10, 17, 26, 22, 15],
+        [17, 13, 17, 12, 11],
+        [13, 17, 19, 7, 9],
+        [16, 15, 8, 3, 3],
+    ]
+    observations = []
+    observation_index = 0
+    for length_bin, bin_counts in enumerate(counts):
+        for success_count, count in enumerate(bin_counts):
+            for _ in range(count):
+                observations.append(
+                    {
+                        "step": 201 + observation_index % 50,
+                        "episode_id": observation_index + 1,
+                        "frontier_role": "uniform",
+                        "length_bin": length_bin,
+                        "success_count": success_count,
+                        "g_all": (
+                            0.75 if success_count > 0 else 0.0
+                        ),
+                        "g_acq": (
+                            0.75
+                            if 0 < success_count < 4
+                            else 0.0
+                        ),
+                        "actor_tokens": 1000 + 100 * length_bin,
+                        "sampled_tokens": 1100 + 100 * length_bin,
+                        "simulator_actions": 80 + 20 * length_bin,
+                        "reward_std": (
+                            1.0 if 0 < success_count < 4 else 0.0
+                        ),
+                    }
+                )
+                observation_index += 1
+    assert len(observations) == 400
+    return observations
+
+
+def test_progressive_frontier_initializes_online_and_resumes_exactly(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="progressive_v3"
+    )
+    report = controller.initialize_progressive_state(
+        step=250,
+        observations=_step250_progressive_observations(),
+    )
+    assert report["frontier_level"] == 4
+    assert report["probe_bin"] == 3
+    assert 4 in report["learnable_bins"]
+
+    state = controller.state_dict()
+    expected_indices, expected_metadata = controller.sample_batch(step=251)
+    restored = _make_controller(
+        tmp_path, seed=2026, sampling_mode="progressive_v3"
+    )
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=251)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
+    assert actual_metadata["roles"].count(
+        "progressive_frontier_main"
+    ) == 1
+    assert actual_metadata["roles"].count(
+        "progressive_frontier_probe"
+    ) == 1
+    assert actual_metadata["roles"].count("uniform") == 5
+    assert actual_metadata["roles"].count(
+        "coverage_exploration"
+    ) == 1
+    assert actual_metadata["progressive"]["actual_main_bin"] == 4
+    assert actual_metadata["progressive"]["actual_probe_bin"] == 3
+
+
+def test_progressive_frontier_promotes_only_after_two_windows(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=9, sampling_mode="progressive_v3"
+    )
+    controller.frontier_level = 2
+    for step in range(1, 21):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                {"length_bin": 2, "success_count": 1}
+                for _ in range(4)
+            ]
+            + [
+                {"length_bin": 3, "success_count": 1}
+                for _ in range(4)
+            ],
+        )
+    assert controller.frontier_level == 2
+    assert controller.promotion_counter == 1
+    assert report["progressive"]["frontier_level"] == 2
+
+    for step in range(21, 41):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                {"length_bin": 2, "success_count": 1}
+                for _ in range(4)
+            ]
+            + [
+                {"length_bin": 3, "success_count": 1}
+                for _ in range(4)
+            ],
+        )
+    assert controller.frontier_level == 3
+    assert report["progressive"]["frontier_level_before"] == 2
+    assert report["progressive"]["frontier_level"] == 3
+    assert controller.cooldown_until == 60
+
+
+def test_progressive_hard_slot_increases_and_rolls_back_with_hysteresis(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=10, sampling_mode="progressive_v3"
+    )
+    controller.frontier_level = 4
+    controller.progressive_last_report = {
+        "probe_bin": 3,
+        "probe_reason": "upper_boundary_consolidate_previous",
+        "bins": [],
+    }
+
+    for step in range(1, 41):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                {"length_bin": 4, "success_count": 3}
+                for _ in range(8)
+            ],
+        )
+    assert controller.frontier_slots == 3
+    assert report["frontier_slots"] == 3
+    assert report["progressive"]["frontier_slots_before"] == 2
+    assert report["progressive"]["frontier_slots"] == 3
+
+    _, metadata = controller.sample_batch(step=41)
+    assert metadata["roles"].count("uniform") == 4
+    assert metadata["roles"].count(
+        "progressive_frontier_hard_extra_1"
+    ) == 1
+
+    for step in range(41, 81):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                {"length_bin": 4, "success_count": 0}
+                for _ in range(8)
+            ],
+        )
+    assert controller.frontier_slots == 2
+    assert report["frontier_slots"] == 2
+    assert report["progressive"]["frontier_slots_before"] == 3
+    assert report["progressive"]["frontier_slots"] == 2
+
+
+def _progressive31_observations():
+    # Constant per-bin expansion values make bootstrap decisions exact. B1
+    # has the best conservative LCB, while B3 has the best globally harder
+    # readiness-times-token-efficiency score.
+    specs = {
+        0: (0.184, 1000),
+        1: (0.250, 1000),
+        2: (0.210, 1167),
+        3: (0.237, 1129),
+        4: (0.236, 1311),
+    }
+    observations = []
+    episode_id = 1
+    for length_bin, (e_expand, sampled_tokens) in specs.items():
+        for offset in range(20):
+            actor_tokens = 1000
+            observations.append(
+                {
+                    "step": 231 + offset,
+                    "episode_id": episode_id,
+                    "frontier_role": "uniform",
+                    "length_bin": length_bin,
+                    "success_count": 1,
+                    "g_all": 0.75,
+                    "g_acq": 0.75,
+                    "e_expand": e_expand,
+                    "e_expand_numerator": e_expand * actor_tokens,
+                    "actor_tokens": actor_tokens,
+                    "sampled_tokens": sampled_tokens,
+                    "simulator_actions": 100 + 20 * length_bin,
+                    "reward_std": 1.0,
+                }
+            )
+            episode_id += 1
+    return observations
+
+
+def _progressive31_group(length_bin, e_expand, sampled_tokens=1000):
+    return {
+        "length_bin": length_bin,
+        "success_count": 1,
+        "g_all": 0.75,
+        "g_acq": 0.75,
+        "e_expand": e_expand,
+        "e_expand_numerator": e_expand * 1000,
+        "actor_tokens": 1000,
+        "sampled_tokens": sampled_tokens,
+        "simulator_actions": 100 + 20 * length_bin,
+        "reward_std": 1.0,
+    }
+
+
+def test_progressive31_conservative_main_global_probe_and_exact_resume(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="progressive_v3_1"
+    )
+    report = controller.initialize_progressive_state(
+        step=250,
+        observations=_progressive31_observations(),
+    )
+    assert report["frontier_level"] == 1
+    assert report["probe_bin"] == 3
+    assert report["probe_score"] >= 0.75
+    assert report["promotion_counter"] == 1
+    assert report["frontier_slots"] == 2
+
+    state = controller.state_dict()
+    expected_indices, expected_metadata = controller.sample_batch(step=251)
+    restored = _make_controller(
+        tmp_path, seed=2026, sampling_mode="progressive_v3_1"
+    )
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=251)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
+    assert actual_metadata["roles"].count("uniform") == 5
+    assert actual_metadata["roles"].count(
+        "progressive_frontier_main"
+    ) == 1
+    assert actual_metadata["roles"].count(
+        "progressive_frontier_probe"
+    ) == 1
+    assert actual_metadata["roles"].count(
+        "coverage_exploration"
+    ) == 1
+    assert actual_metadata["progressive"]["actual_main_bin"] == 1
+    assert actual_metadata["progressive"]["actual_probe_bin"] == 3
+
+
+def test_progressive31_ucb_trap_cannot_become_main(tmp_path):
+    observations = _progressive31_observations()
+    b4_index = 0
+    for observation in observations:
+        if observation["length_bin"] != 4:
+            continue
+        value = 0.0 if b4_index % 2 == 0 else 0.60
+        observation["e_expand"] = value
+        observation["e_expand_numerator"] = value * 1000
+        b4_index += 1
+    controller = _make_controller(
+        tmp_path, seed=13, sampling_mode="progressive_v3_1"
+    )
+    report = controller.initialize_progressive_state(
+        step=250,
+        observations=observations,
+    )
+    b4 = report["bins"][4]
+    assert b4["e_expand_ucb"] > report["bins"][1]["e_expand_lcb"]
+    assert report["frontier_level"] == 1
+
+
+def test_progressive31_cross_bin_probe_promotes_main_only_one_bin(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=17, sampling_mode="progressive_v3_1"
+    )
+    report = controller.initialize_progressive_state(
+        step=250,
+        observations=_progressive31_observations(),
+    )
+    assert report["frontier_level"] == 1
+    assert report["probe_bin"] == 3
+    for step in range(251, 271):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                _progressive31_group(1, 0.250)
+                for _ in range(4)
+            ]
+            + [
+                _progressive31_group(3, 0.237, 1129)
+                for _ in range(4)
+            ],
+        )
+    assert report["controlled"]
+    assert report["progressive"]["controller_move"] == "promote_one_bin"
+    assert report["progressive"]["frontier_level_before"] == 1
+    assert report["progressive"]["frontier_level"] == 2
+    assert controller.frontier_level == 2
+
+
+def test_progressive31_never_enables_a_third_frontier_slot(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=19, sampling_mode="progressive_v3_1"
+    )
+    controller.initialize_progressive_state(
+        step=250,
+        observations=_progressive31_observations(),
+    )
+    for step in range(251, 291):
+        report = controller.observe_initial_groups(
+            step=step,
+            groups=[
+                _progressive31_group(1, 0.250)
+                for _ in range(8)
+            ],
+        )
+        assert controller.frontier_slots == 2
+        assert report["frontier_slots"] == 2
+    _, metadata = controller.sample_batch(step=291)
+    assert metadata["roles"].count("uniform") == 5
+    assert not any(
+        role.startswith("progressive_frontier_hard_extra")
+        for role in metadata["roles"]
+    )
+
+
+def _completion_info(*, success=False, replayed=False):
+    return {
+        "task_success": success,
+        "sample_state_type": "normal",
+        "split": "train",
+        "episode_id": 17,
+        "data_source": "r2r",
+        "instruction": "enter the room and stop",
+        "replay_history_actions": ["forward"] if replayed else [],
+        "rollout_start_distance": 8.0,
+        "distance_to_goal": 5.0,
+        "step_budget": 20,
+        "turn_budget": 10,
+        "replay_trace": [
+            {"state_key": "s0", "model_observation_sha256": "h0"}
+        ],
+        "gen_traj": [
+            {
+                "extracted_actions": ["forward"],
+                "done": False,
+                "distance_to_goal": 4.0,
+                "response": "a",
+                "physical_state_signature": {
+                    "state_key": "s1",
+                    "model_observation_sha256": "h1",
+                },
+            },
+            {
+                "extracted_actions": ["forward", "left"],
+                "done": False,
+                "distance_to_goal": 2.8,
+                "response": "b",
+                "physical_state_signature": {
+                    "state_key": "s2",
+                    "model_observation_sha256": "h2",
+                },
+            },
+            {
+                "extracted_actions": ["forward"],
+                "done": False,
+                "distance_to_goal": 1.0,
+                "response": "c",
+                "physical_state_signature": {
+                    "state_key": "s3",
+                    "model_observation_sha256": "h3",
+                },
+            },
+        ],
+    }
+
+
+def test_goal_completion_uses_first_entry_and_never_recursive_replay():
+    candidate = goal_completion_candidate_from_info(
+        _completion_info(),
+        source_step=251,
+        source_rollout_index=0,
+    )
+    assert candidate is not None
+    assert candidate["state_type"] == "goal_completion"
+    assert candidate["best_distance"] == 2.8
+    assert candidate["best_action_count"] == 3
+    assert candidate["best_turn"] == 2
+    assert candidate["expected_replay_trace"][-1]["state_key"] == "s2"
+    assert candidate["remaining_action_budget"] == 17
+    assert (
+        goal_completion_candidate_from_info(
+            _completion_info(replayed=True),
+            source_step=251,
+            source_rollout_index=0,
+        )
+        is None
+    )
+
+
+def test_goal_completion_selects_at_most_one_candidate_per_group():
+    infos = [_completion_info() for _ in range(4)]
+    infos[1]["episode_id"] = 18
+    infos[1]["gen_traj"][1]["physical_state_signature"]["state_key"] = "other"
+    selected = select_goal_completion_group_candidates(
+        infos,
+        [False, False, True, True],
+        rollout_n=4,
+        source_step=251,
+    )
+    assert list(selected) == [0]
+    assert selected[0]["source_rollout_index"] == 0
+
+
+def _amr_bundle(candidate_id="candidate"):
+    return {
+        "candidate": {
+            "candidate_id": candidate_id,
+            "source_training_step": 1,
+        },
+        "prompt_batch": {"input_ids": "placeholder"},
+    }
+
+
+def test_amr_delays_recycles_once_and_restores_state():
+    buffer = AdaptiveMaturationReplayBuffer(capacity=8, seed=11)
+    assert buffer.add_fresh(_amr_bundle(), current_step=1)
+    assert buffer.pop_mature(current_step=2) is None
+    first = buffer.pop_mature(current_step=3)
+    assert first is not None
+    assert first["candidate"]["scheduled_pool"] == "fresh"
+    buffer.record_result(first, current_step=3, success_count=0)
+    assert buffer.pop_mature(current_step=5) is None
+
+    state = buffer.state_dict()
+    restored = AdaptiveMaturationReplayBuffer(capacity=8, seed=11)
+    restored.load_state_dict(state)
+    second = restored.pop_mature(current_step=6)
+    assert second is not None
+    assert second["candidate"]["scheduled_pool"] == "recycled"
+    restored.record_result(second, current_step=6, success_count=2)
+    assert len(restored) == 0
+    assert restored.stats()["consumed"] == 1

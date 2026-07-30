@@ -73,6 +73,7 @@ from vlnce_server.client import BatchEnvClient
 from vlnce_server.env_config import VLNCEEnvConfig
 from vlnce_server.replay import resolve_replay_turns
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
+from tools.rbs.length_frontier import LengthFrontierController
 
 WorkerType = Type[Worker]
 
@@ -99,6 +100,191 @@ def _one_dimensional_object_array(values):
     for index, value in enumerate(values):
         output[index] = value
     return output
+
+
+def _length_frontier_group_observations(
+    batch: DataProto,
+    *,
+    expected_episode_ids,
+    rollout_n: int,
+):
+    """Build initial-group observations after real GRPO advantages exist.
+
+    Episode-start K/bin metadata is frozen by the rollout worker before any
+    retry. For an initial 0/4 group, the eventual retry/AMR tensors must not
+    contaminate the outer frontier's advantage diagnostics, so its G values
+    remain zero while its full sampling cost is still recorded.
+    """
+
+    rollout_n = int(rollout_n)
+    info_rows = batch.non_tensor_batch.get("info")
+    if info_rows is None:
+        raise RuntimeError(
+            "length frontier requires rollout info after advantage computation"
+        )
+    if len(info_rows) != len(expected_episode_ids) * rollout_n:
+        raise RuntimeError(
+            "length frontier rollout size changed after batch balancing: "
+            f"{len(info_rows)} != {len(expected_episode_ids) * rollout_n}"
+        )
+    response_mask = batch.batch["response_mask"].float()
+    advantages = batch.batch["advantages"].float()
+    token_rewards = batch.batch["token_level_rewards"].float()
+    if response_mask.shape != advantages.shape:
+        raise RuntimeError(
+            "length frontier advantage/actor-mask shape mismatch"
+        )
+
+    grouped = defaultdict(list)
+    for row_index, info in enumerate(info_rows):
+        grouped[int(info["initial_normal_episode_id"])].append(
+            (row_index, info)
+        )
+    expected_episode_ids = [int(value) for value in expected_episode_ids]
+    if set(grouped) != set(expected_episode_ids):
+        raise RuntimeError(
+            "length frontier episode identities changed after balancing: "
+            f"observed={sorted(grouped)}, expected={sorted(expected_episode_ids)}"
+        )
+
+    observations = []
+    for episode_id in expected_episode_ids:
+        rows = grouped[episode_id]
+        if len(rows) != rollout_n:
+            raise RuntimeError(
+                f"episode {episode_id} has {len(rows)} branches, "
+                f"expected {rollout_n}"
+            )
+        indices = [row_index for row_index, _ in rows]
+        infos = [info for _, info in rows]
+        success_counts = {
+            int(info["initial_normal_group_success_count"])
+            for info in infos
+        }
+        length_bins = {
+            int(info["initial_normal_length_bin"]) for info in infos
+        }
+        roles = {
+            str(info["initial_normal_frontier_role"]) for info in infos
+        }
+        if (
+            len(success_counts) != 1
+            or len(length_bins) != 1
+            or len(roles) != 1
+        ):
+            raise RuntimeError(
+                "initial metadata differs across balanced branches for "
+                f"episode={episode_id}"
+            )
+        success_count = success_counts.pop()
+        length_bin = length_bins.pop()
+        frontier_role = roles.pop()
+
+        group_mask = response_mask[indices]
+        actor_tokens = float(group_mask.sum().item())
+        if success_count > 0:
+            if actor_tokens <= 0:
+                raise RuntimeError(
+                    "accepted initial group unexpectedly has no actor tokens: "
+                    f"episode={episode_id}, K={success_count}"
+                )
+            if "dynamic_resample_rounds" in batch.batch:
+                retry_rounds = int(
+                    batch.batch["dynamic_resample_rounds"][indices]
+                    .sum()
+                    .item()
+                )
+                if retry_rounds != 0:
+                    raise RuntimeError(
+                        "nonzero initial group was unexpectedly replaced: "
+                        f"episode={episode_id}, K={success_count}, "
+                        f"retry_rounds={retry_rounds}"
+                    )
+            g_all = float(
+                (
+                    advantages[indices].square() * group_mask
+                ).sum().item()
+                / actor_tokens
+            )
+        else:
+            # The tensors now belong to official retry or AMR branches.
+            g_all = 0.0
+            actor_tokens = 0.0
+        g_acq = g_all if 0 < success_count < rollout_n else 0.0
+        e_expand_numerator = 0.0
+        e_expand = 0.0
+        if 0 < success_count < rollout_n:
+            branch_successes = [
+                bool(info.get("task_success", False)) for info in infos
+            ]
+            if sum(branch_successes) != success_count:
+                raise RuntimeError(
+                    "retained initial success labels changed after balancing: "
+                    f"episode={episode_id}, metadata_K={success_count}, "
+                    f"tensor_K={sum(branch_successes)}"
+                )
+            success_mask = torch.tensor(
+                branch_successes,
+                dtype=group_mask.dtype,
+                device=group_mask.device,
+            ).unsqueeze(-1)
+            e_expand_numerator = float(
+                (
+                    advantages[indices].clamp_min(0.0).square()
+                    * group_mask
+                    * success_mask
+                )
+                .sum()
+                .item()
+            )
+            e_expand = e_expand_numerator / actor_tokens
+        reward_std = 0.0
+        if success_count > 0:
+            branch_rewards = token_rewards[indices].sum(dim=-1)
+            reward_std = float(
+                torch.std(branch_rewards, unbiased=True).item()
+                if len(indices) > 1
+                else 0.0
+            )
+        if not math.isfinite(reward_std):
+            reward_std = 0.0
+
+        sampled_tokens = actor_tokens
+        if "total_sampled_policy_tokens" in batch.batch:
+            sampled_tokens = float(
+                batch.batch["total_sampled_policy_tokens"][indices]
+                .sum()
+                .item()
+            )
+        discarded_actions = 0.0
+        if "discarded_simulator_actions" in batch.batch:
+            discarded_actions = float(
+                batch.batch["discarded_simulator_actions"][indices]
+                .sum()
+                .item()
+            )
+        final_actions = sum(
+            int(info.get("env_local_step", 0))
+            + len(info.get("replay_history_actions", []))
+            for info in infos
+        )
+        observations.append(
+            {
+                "episode_id": episode_id,
+                "frontier_role": frontier_role,
+                "length_bin": length_bin,
+                "success_count": success_count,
+                "g_all": g_all,
+                "g_acq": g_acq,
+                "e_expand": e_expand,
+                "e_expand_numerator": e_expand_numerator,
+                "actor_tokens": actor_tokens,
+                "sampled_tokens": sampled_tokens,
+                "simulator_actions": discarded_actions + final_actions,
+                "reward_std": max(0.0, reward_std),
+            }
+        )
+    return observations
 
 
 class Role(Enum):
@@ -613,6 +799,7 @@ class RayPPOTrainer:
             from verl.utils.dataset.rl_dataset import collate_fn as default_collate_fn
 
             collate_fn = default_collate_fn
+        self._train_collate_fn = collate_fn
 
         self.train_dataloader = StatefulDataLoader(
             dataset=self.train_dataset,
@@ -651,6 +838,176 @@ class RayPPOTrainer:
 
         self.total_training_steps = total_training_steps
         print(f"Total training steps: {self.total_training_steps}")
+
+        self.length_frontier_controller = None
+        length_frontier_cfg = self.config.data.get("length_frontier", {})
+        if bool(length_frontier_cfg.get("enable", False)):
+            expected_counts = length_frontier_cfg.get(
+                "expected_bin_counts", [813, 822, 799, 809, 757]
+            )
+            self.length_frontier_controller = LengthFrontierController(
+                dataset=self.train_dataset,
+                raw_gt_path=str(length_frontier_cfg.raw_gt_path),
+                train_episodes_path=str(
+                    length_frontier_cfg.train_episodes_path
+                ),
+                seed=int(length_frontier_cfg.get("seed", self.config.data.seed)),
+                batch_size=int(self.config.data.train_batch_size),
+                warmup_steps=int(length_frontier_cfg.get("warmup_steps", 20)),
+                controller_period=int(
+                    length_frontier_cfg.get("controller_period", 20)
+                ),
+                posterior_decay=float(
+                    length_frontier_cfg.get("posterior_decay", 0.85)
+                ),
+                min_frontier_slots=int(
+                    length_frontier_cfg.get("min_frontier_slots", 2)
+                ),
+                max_frontier_slots=int(
+                    length_frontier_cfg.get("max_frontier_slots", 5)
+                ),
+                exploration_slots=int(
+                    length_frontier_cfg.get("exploration_slots", 1)
+                ),
+                max_per_length_bin=int(
+                    length_frontier_cfg.get("max_per_length_bin", 3)
+                ),
+                max_per_scene=int(
+                    length_frontier_cfg.get("max_per_scene", 2)
+                ),
+                health_r_low=float(
+                    length_frontier_cfg.get("health_r_low", 0.47)
+                ),
+                health_r_high=float(
+                    length_frontier_cfg.get("health_r_high", 0.53)
+                ),
+                health_d_max=float(
+                    length_frontier_cfg.get("health_d_max", 0.10)
+                ),
+                b_tie_tolerance=float(
+                    length_frontier_cfg.get("b_tie_tolerance", 0.01)
+                ),
+                kl_tie_tolerance=float(
+                    length_frontier_cfg.get("kl_tie_tolerance", 1.0e-8)
+                ),
+                a_drop_trigger=float(
+                    length_frontier_cfg.get("a_drop_trigger", 0.08)
+                ),
+                posterior_direction_trigger=float(
+                    length_frontier_cfg.get(
+                        "posterior_direction_trigger", 0.80
+                    )
+                ),
+                direction_mc_samples=int(
+                    length_frontier_cfg.get("direction_mc_samples", 512)
+                ),
+                sampling_mode=str(
+                    length_frontier_cfg.get("sampling_mode", "global_v1")
+                ),
+                progressive_history_steps=int(
+                    length_frontier_cfg.get(
+                        "progressive_history_steps", 50
+                    )
+                ),
+                progressive_min_groups=int(
+                    length_frontier_cfg.get("progressive_min_groups", 20)
+                ),
+                progressive_min_mixed_groups=int(
+                    length_frontier_cfg.get(
+                        "progressive_min_mixed_groups", 5
+                    )
+                ),
+                progressive_bootstrap_samples=int(
+                    length_frontier_cfg.get(
+                        "progressive_bootstrap_samples", 1000
+                    )
+                ),
+                progressive_ci_lower=float(
+                    length_frontier_cfg.get(
+                        "progressive_ci_lower", 0.10
+                    )
+                ),
+                progressive_ci_upper=float(
+                    length_frontier_cfg.get(
+                        "progressive_ci_upper", 0.90
+                    )
+                ),
+                progressive_promotion_windows=int(
+                    length_frontier_cfg.get(
+                        "progressive_promotion_windows", 2
+                    )
+                ),
+                progressive_rollback_windows=int(
+                    length_frontier_cfg.get(
+                        "progressive_rollback_windows", 3
+                    )
+                ),
+                progressive_cooldown_steps=int(
+                    length_frontier_cfg.get(
+                        "progressive_cooldown_steps", 20
+                    )
+                ),
+                progressive_hard_slot_r_high=float(
+                    length_frontier_cfg.get(
+                        "progressive_hard_slot_r_high", 0.50
+                    )
+                ),
+                progressive_hard_slot_r_low=float(
+                    length_frontier_cfg.get(
+                        "progressive_hard_slot_r_low", 0.45
+                    )
+                ),
+                progressive_hard_slot_tail_margin=float(
+                    length_frontier_cfg.get(
+                        "progressive_hard_slot_tail_margin", 0.03
+                    )
+                ),
+                progressive_hard_slot_windows=int(
+                    length_frontier_cfg.get(
+                        "progressive_hard_slot_windows", 2
+                    )
+                ),
+                progressive_probe_ratio=float(
+                    length_frontier_cfg.get(
+                        "progressive_probe_ratio", 0.80
+                    )
+                ),
+                progressive_probe_probability=float(
+                    length_frontier_cfg.get(
+                        "progressive_probe_probability", 0.80
+                    )
+                ),
+                progressive_probe_score_threshold=float(
+                    length_frontier_cfg.get(
+                        "progressive_probe_score_threshold", 0.75
+                    )
+                ),
+                progressive_transition_lcb_ratio=float(
+                    length_frontier_cfg.get(
+                        "progressive_transition_lcb_ratio", 0.70
+                    )
+                ),
+                progressive_rollback_ratio=float(
+                    length_frontier_cfg.get(
+                        "progressive_rollback_ratio", 0.70
+                    )
+                ),
+                progressive_rollback_probability=float(
+                    length_frontier_cfg.get(
+                        "progressive_rollback_probability", 0.20
+                    )
+                ),
+                expected_bin_counts=(
+                    None
+                    if expected_counts is None
+                    else [int(value) for value in expected_counts]
+                ),
+            )
+            print(
+                "[Length Frontier] enabled: mode="
+                f"{self.length_frontier_controller.sampling_mode}, raw GT bins="
+                f"{[len(v) for v in self.length_frontier_controller.indices_by_bin]}"
+            )
 
         try:
             OmegaConf.set_struct(self.config, True)
@@ -1102,6 +1459,19 @@ class RayPPOTrainer:
             dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
 
+        if self.length_frontier_controller is not None:
+            frontier_path = os.path.join(
+                local_global_step_folder, "length_frontier.pt"
+            )
+            temporary_frontier_path = f"{frontier_path}.tmp"
+            torch.save(
+                self.length_frontier_controller.state_dict(),
+                temporary_frontier_path,
+            )
+            with open(temporary_frontier_path, "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary_frontier_path, frontier_path)
+
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(
             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
@@ -1217,6 +1587,22 @@ class RayPPOTrainer:
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
+        if self.length_frontier_controller is not None:
+            frontier_path = os.path.join(
+                global_step_folder, "length_frontier.pt"
+            )
+            if not os.path.isfile(frontier_path):
+                raise RuntimeError(
+                    "length-frontier resume checkpoint lacks algorithm state: "
+                    f"{frontier_path}"
+                )
+            self.length_frontier_controller.load_state_dict(
+                torch.load(frontier_path, weights_only=False)
+            )
+            print(
+                "[Length Frontier] restored algorithm state from "
+                f"{frontier_path}"
+            )
 
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen"):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
@@ -1259,10 +1645,27 @@ class RayPPOTrainer:
         # load checkpoint before doing anything
         self._load_checkpoint()
         self.best_checkpoint_state = self._load_best_checkpoint_state()
+        run_until_step = int(
+            self.config.trainer.get(
+                "run_until_step", self.total_training_steps
+            )
+        )
+        if not 0 < run_until_step <= self.total_training_steps:
+            raise ValueError(
+                "trainer.run_until_step must be in "
+                f"[1, {self.total_training_steps}], got {run_until_step}"
+            )
         if self.global_steps >= self.total_training_steps:
             print(
                 "Checkpoint already reached the requested training steps: "
                 f"{self.global_steps}/{self.total_training_steps}"
+            )
+            return
+        if self.global_steps >= run_until_step:
+            print(
+                "Checkpoint already reached this staged run boundary: "
+                f"{self.global_steps}/{run_until_step} "
+                f"(full schedule={self.total_training_steps})"
             )
             return
 
@@ -1323,6 +1726,25 @@ class RayPPOTrainer:
 
                 metrics = {}
                 timing_raw = {}
+                if self.length_frontier_controller is not None:
+                    frontier_indices, frontier_sample = (
+                        self.length_frontier_controller.sample_batch(
+                            step=self.global_steps
+                        )
+                    )
+                    batch_dict = self._train_collate_fn(
+                        [
+                            self.train_dataset[index]
+                            for index in frontier_indices
+                        ]
+                    )
+                    self.length_frontier_controller.annotate_extra_infos(
+                        batch_dict["extra_info"]
+                    )
+                    print(
+                        "[Length Frontier] sample="
+                        + json.dumps(frontier_sample, sort_keys=True)
+                    )
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
 
                 # pop those keys for generation
@@ -1356,21 +1778,45 @@ class RayPPOTrainer:
                 rbs_state_type_list = []
                 episode_ids = []
                 splits = []
+                raw_gt_length_list = []
+                length_bin_list = []
+                scene_id_list = []
+                frontier_role_list = []
                 full_gt_action_seqs = []
                 rbs_cfg = self.config.actor_rollout_ref.rollout.agent.get(
                     "rbs", {}
                 )
                 rbs_pair_enabled = bool(rbs_cfg.get("enable", False))
+                online_rbs_cfg = rbs_cfg.get("online", {})
+                counterfactual_rbs_enabled = bool(
+                    rbs_pair_enabled
+                    and online_rbs_cfg.get("enable", False)
+                    and online_rbs_cfg.get("counterfactual", {}).get(
+                        "enable", False
+                    )
+                )
                 
                 for extra_info in extra_infos:
                     assert all(k in extra_info.keys() for k in ('episode_id', 'gt_actions', 'split'))
                     episode_ids.append(extra_info['episode_id'])
                     splits.append(_require_vlnce_split(extra_info))
+                    raw_gt_length_list.append(
+                        int(extra_info.get("raw_gt_length", -1))
+                    )
+                    length_bin_list.append(
+                        int(extra_info.get("length_bin", -1))
+                    )
+                    scene_id_list.append(
+                        str(extra_info.get("scene_id", ""))
+                    )
+                    frontier_role_list.append(
+                        str(extra_info.get("frontier_role", "uniform"))
+                    )
                     gt_act_seq = [str(action) for action in extra_info['gt_actions']]
                     
                     num_actions = len(gt_act_seq)
 
-                    if rbs_pair_enabled:
+                    if rbs_pair_enabled and not counterfactual_rbs_enabled:
                         state_type = str(
                             extra_info.get("rbs_state_type", "normal")
                         ).lower()
@@ -1541,6 +1987,14 @@ class RayPPOTrainer:
                     episode_ids, dtype=int)
                 gen_batch.non_tensor_batch['split'] = np.array(
                     splits, dtype=object)
+                gen_batch.non_tensor_batch['raw_gt_length'] = np.array(
+                    raw_gt_length_list, dtype=int)
+                gen_batch.non_tensor_batch['length_bin'] = np.array(
+                    length_bin_list, dtype=int)
+                gen_batch.non_tensor_batch['scene_id'] = np.array(
+                    scene_id_list, dtype=object)
+                gen_batch.non_tensor_batch['frontier_role'] = np.array(
+                    frontier_role_list, dtype=object)
                 gen_batch.non_tensor_batch['history_actions'] = (
                     _one_dimensional_object_array(gt_actions_seqs)
                 )
@@ -1577,6 +2031,8 @@ class RayPPOTrainer:
                         gen_batch.non_tensor_batch["multi_modal_inputs"] = batch.non_tensor_batch.pop("multi_modal_inputs")
 
                 is_last_step = self.global_steps >= self.total_training_steps
+                is_stage_last_step = self.global_steps >= run_until_step
+                should_exit_after_step = is_last_step or is_stage_last_step
 
                 with marked_timer("step", timing_raw):
                     # generate a batch
@@ -1587,6 +2043,24 @@ class RayPPOTrainer:
                             gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch)
                         timing_raw.update(gen_batch_output.meta_info["timing"])
                         gen_batch_output.meta_info.pop("timing", None)
+                        if self.length_frontier_controller is not None:
+                            rollout_infos = gen_batch_output.non_tensor_batch.get(
+                                "info"
+                            )
+                            if rollout_infos is None:
+                                raise RuntimeError(
+                                    "length frontier requires rollout info metadata"
+                                )
+                            rollout_n = int(
+                                self.config.actor_rollout_ref.rollout.n
+                            )
+                            if len(rollout_infos) != (
+                                self.config.data.train_batch_size * rollout_n
+                            ):
+                                raise RuntimeError(
+                                    "unexpected rollout info size for length "
+                                    f"frontier: {len(rollout_infos)}"
+                                )
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with marked_timer("gen_max", timing_raw, color="purple"):
@@ -1766,6 +2240,162 @@ class RayPPOTrainer:
                             multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                             config=self.config.algorithm,
                         )
+                        if self.length_frontier_controller is not None:
+                            frontier_observations = (
+                                _length_frontier_group_observations(
+                                    batch,
+                                    expected_episode_ids=frontier_sample[
+                                        "episode_ids"
+                                    ],
+                                    rollout_n=int(
+                                        self.config.actor_rollout_ref.rollout.n
+                                    ),
+                                )
+                            )
+                            frontier_report = (
+                                self.length_frontier_controller.observe_initial_groups(
+                                    step=self.global_steps,
+                                    groups=frontier_observations,
+                                )
+                            )
+                            metrics.update(
+                                {
+                                    "length_frontier/window_B": frontier_report[
+                                        "aggregate"
+                                    ]["B"],
+                                    "length_frontier/window_R": frontier_report[
+                                        "aggregate"
+                                    ]["R"],
+                                    "length_frontier/window_D": frontier_report[
+                                        "aggregate"
+                                    ]["D"],
+                                    "length_frontier/window_A": frontier_report[
+                                        "aggregate"
+                                    ]["A"],
+                                    "length_frontier/frontier_slots": (
+                                        frontier_report["frontier_slots"]
+                                    ),
+                                    "length_frontier/e_expand_step_mean": (
+                                        sum(
+                                            float(row["e_expand"])
+                                            for row in frontier_observations
+                                        )
+                                        / len(frontier_observations)
+                                    ),
+                                    "length_frontier/e_expand_per_sampled_token": (
+                                        sum(
+                                            float(
+                                                row[
+                                                    "e_expand_numerator"
+                                                ]
+                                            )
+                                            for row in frontier_observations
+                                        )
+                                        / max(
+                                            1.0,
+                                            sum(
+                                                float(
+                                                    row["sampled_tokens"]
+                                                )
+                                                for row in frontier_observations
+                                            ),
+                                        )
+                                    ),
+                                }
+                            )
+                            progressive_report = frontier_report.get(
+                                "progressive"
+                            )
+                            if progressive_report:
+                                progressive_bins = progressive_report["bins"]
+                                progressive_count = sum(
+                                    int(row["recent_group_count"])
+                                    for row in progressive_bins
+                                )
+                                progressive_mean = (
+                                    sum(
+                                        float(row["mean_progress_score"])
+                                        * int(row["recent_group_count"])
+                                        for row in progressive_bins
+                                    )
+                                    / max(1, progressive_count)
+                                )
+                                metrics.update(
+                                    {
+                                        "length_frontier/frontier_level": int(
+                                            progressive_report[
+                                                "frontier_level"
+                                            ]
+                                        ),
+                                        "length_frontier/probe_bin": int(
+                                            progressive_report["probe_bin"]
+                                        ),
+                                        "length_frontier/progress_score": (
+                                            progressive_mean
+                                        ),
+                                    }
+                                )
+                                if "probe_score" in progressive_report:
+                                    role_efficiency = progressive_report[
+                                        "role_efficiency"
+                                    ]
+                                    metrics.update(
+                                        {
+                                            "length_frontier/e_expand_mean": (
+                                                sum(
+                                                    float(
+                                                        row[
+                                                            "mean_e_expand"
+                                                        ]
+                                                    )
+                                                    * int(
+                                                        row[
+                                                            "recent_group_count"
+                                                        ]
+                                                    )
+                                                    for row in progressive_bins
+                                                )
+                                                / max(1, progressive_count)
+                                            ),
+                                            "length_frontier/probe_score": float(
+                                                progressive_report[
+                                                    "probe_score"
+                                                ]
+                                            ),
+                                            "length_frontier/probe_readiness": float(
+                                                progressive_report[
+                                                    "probe_readiness_probability"
+                                                ]
+                                            ),
+                                            "length_frontier/frontier_uniform_efficiency_ratio": float(
+                                                role_efficiency[
+                                                    "frontier_to_uniform_ratio"
+                                                ]
+                                            ),
+                                        }
+                                    )
+                            frontier_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "length_frontier.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            with open(frontier_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": self.global_steps,
+                                            "sample": frontier_sample,
+                                            "outcome": frontier_report,
+                                        },
+                                        sort_keys=True,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
 
                     # update critic
                     if self.use_critic:
@@ -1879,7 +2509,7 @@ class RayPPOTrainer:
                                     f"skipping save at step {self.global_steps}."
                                 )
                     elif self.config.trainer.save_freq > 0 and (
-                        is_last_step
+                        should_exit_after_step
                         or self.global_steps % self.config.trainer.save_freq == 0
                         or esi_close_to_expiration
                     ):
@@ -1964,8 +2594,16 @@ class RayPPOTrainer:
                     if self.use_rm:
                         self.rm_wg.stop_profile()
 
-                if is_last_step:
-                    pprint(f"Final validation metrics: {last_val_metrics}")
+                if should_exit_after_step:
+                    if is_last_step:
+                        pprint(f"Final validation metrics: {last_val_metrics}")
+                    else:
+                        print(
+                            "Reached staged run boundary "
+                            f"{run_until_step}/{self.total_training_steps}; "
+                            "optimizer schedule remains configured for the full "
+                            "training horizon."
+                        )
                     progress_bar.close()
                     return
 

@@ -29,6 +29,8 @@ EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_online_${MODE}_sft_seed${SEED}_step
 RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 TMPDIR=${TMPDIR:-/userdata/chenkq/t/o350}
 RAY_TMPDIR=${RAY_TMPDIR:-/userdata/chenkq/ray/o350}
+RESUME_FROM_PATH=${RESUME_FROM_PATH:-}
+RESUME_LOG_FILE=${RESUME_LOG_FILE:-}
 
 # These values are deliberately shared and fixed across the paired runs.
 TRAIN_BATCH_SIZE=8
@@ -63,8 +65,38 @@ for path in "${MODEL_PATH}/config.json" "${TRAIN_PARQUET}" "${VAL_PARQUET}"; do
     exit 1
   fi
 done
-if [[ -e "${RUN_DIR}" ]]; then
-  echo "Refusing to overwrite an existing run: ${RUN_DIR}"
+RESUME_OVERRIDES=("trainer.resume_mode=disable")
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  RESUME_FROM_PATH=$(readlink -f "${RESUME_FROM_PATH}")
+  for checkpoint_file in \
+    "${RESUME_FROM_PATH}/actor/model_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/model_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/actor/optim_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/optim_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/actor/extra_state_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/extra_state_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/data.pt"; do
+    if [[ ! -f "${checkpoint_file}" ]]; then
+      echo "Incomplete resume checkpoint: ${checkpoint_file}"
+      exit 1
+    fi
+  done
+  RESUME_STEP=${RESUME_FROM_PATH##*global_step_}
+  if [[ ! "${RESUME_STEP}" =~ ^[0-9]+$ ]] || (( RESUME_STEP >= TRAIN_STEPS )); then
+    echo "Resume step must be an integer smaller than TRAIN_STEPS=${TRAIN_STEPS}: ${RESUME_FROM_PATH}"
+    exit 1
+  fi
+  EXPECTED_CHECKPOINT_ROOT=$(readlink -f "${RUN_DIR}/checkpoints")
+  if [[ "$(dirname "${RESUME_FROM_PATH}")" != "${EXPECTED_CHECKPOINT_ROOT}" ]]; then
+    echo "Resume checkpoint must belong to this run: ${EXPECTED_CHECKPOINT_ROOT}"
+    exit 1
+  fi
+  RESUME_OVERRIDES=(
+    "trainer.resume_mode=resume_path"
+    "trainer.resume_from_path=${RESUME_FROM_PATH}"
+  )
+elif [[ -e "${RUN_DIR}" ]]; then
+  echo "Refusing to overwrite an existing fresh run: ${RUN_DIR}"
   exit 1
 fi
 
@@ -117,7 +149,15 @@ df -h /userdata
 df -h /dev/shm
 ulimit -n
 
-LOG_FILE=${RUN_DIR}/train.log
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  LOG_FILE=${RESUME_LOG_FILE:-${RUN_DIR}/train_resume_step${RESUME_STEP}_to${TRAIN_STEPS}.log}
+  if [[ -e "${LOG_FILE}" ]]; then
+    echo "Refusing to overwrite an existing resume log: ${LOG_FILE}"
+    exit 1
+  fi
+else
+  LOG_FILE=${RUN_DIR}/train.log
+fi
 echo "mode=${MODE} online_rbs=${ONLINE_RBS}"
 echo "initial_model=${MODEL_PATH} (post-SFT; no SFT loss in this run)"
 echo "paired_budget=batch${TRAIN_BATCH_SIZE},n${ROLLOUT_N},retry${DYNAMIC_SAMPLING_ATTEMPTS},steps${FIXED_STEP_BUDGET},turns${FIXED_TURN_BUDGET}"
@@ -129,6 +169,7 @@ echo "train_parquet=${TRAIN_PARQUET}"
 echo "val_parquet=${VAL_PARQUET}"
 echo "run_dir=${RUN_DIR}"
 echo "log_file=${LOG_FILE}"
+echo "resume_from_path=${RESUME_FROM_PATH:-disabled}"
 
 "${PYTHON}" -m verl.trainer.main_ppo \
   --config-path "${PROJECT_ROOT}/examples/vlnce" \
@@ -189,6 +230,6 @@ echo "log_file=${LOG_FILE}"
   "trainer.project_name=activevln_online_rbs_pair" \
   "trainer.experiment_name=${EXPERIMENT_NAME}" \
   "trainer.default_local_dir=${RUN_DIR}/checkpoints" \
-  "trainer.resume_mode=disable" \
+  "${RESUME_OVERRIDES[@]}" \
   "ray_init.num_cpus=8" \
   "+ray_init._temp_dir=${RAY_TMPDIR}" 2>&1 | tee "${LOG_FILE}"
