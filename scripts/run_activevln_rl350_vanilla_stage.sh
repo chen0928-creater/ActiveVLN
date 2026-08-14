@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${CUDA_VISIBLE_DEVICES:?Set CUDA_VISIBLE_DEVICES=2,3; Habitat uses 0,1}"
+if [[ "${CUDA_VISIBLE_DEVICES}" != "2,3" ]]; then
+  echo "C-RBS training requires trainer GPUs 2,3; got ${CUDA_VISIBLE_DEVICES}" >&2
+  exit 2
+fi
+
+PROJECT_ROOT=/userdata/chenkq/rae_vln/code/VLN/ActiveVLN
+PYTHON=${PYTHON:-/userdata/chenkq/rae_vln/envs/activevln_vllm/bin/python}
+MODEL_PATH=${MODEL_PATH:-/userdata/chenkq/rae_vln/hf_cache/activevln/Qwen2.5-VL-3B_sft_r2r_envdrop_multiturn}
+TRAIN_PARQUET=${TRAIN_PARQUET:-/userdata/chenkq/rae_vln/data/activevln_training/r2r_4000_train.parquet}
+VAL_PARQUET=${VAL_PARQUET:-/userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_seed2026_500.parquet}
+SERVER_URL=${SERVER_URL:-http://127.0.0.1:5001}
+SEED=${SEED:-2026}
+FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
+RUN_UNTIL_STEP=${RUN_UNTIL_STEP:-${FULL_TRAINING_STEPS}}
+SAVE_FREQ=${SAVE_FREQ:-50}
+RUN_TAG=${RUN_TAG:-20260728_c_v1}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_counterfactual_rbs_sft_seed${SEED}_step${FULL_TRAINING_STEPS}_official500_${RUN_TAG}}
+LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_counterfactual_rbs_grpo350}
+RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
+# Keep both paths short: Hugging Face datasets/multiprocess and Ray create
+# AF_UNIX sockets below these roots (Linux limits the full path to 108 bytes).
+TMPDIR=${TMPDIR:-/userdata/chenkq/t/c}
+RAY_TMPDIR=${RAY_TMPDIR:-/userdata/chenkq/ray/t}
+RESUME_FROM_PATH=${RESUME_FROM_PATH:-}
+DUAL_FRONTIER_ENABLE=${DUAL_FRONTIER_ENABLE:-0}
+LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE:-global_v1}
+DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
+CONTROL_VARIANT=${CONTROL_VARIANT:-vanilla}
+RAW_TRAIN_GT=${RAW_TRAIN_GT:-/userdata/chenkq/rae_vln/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz}
+RAW_TRAIN_EPISODES=${RAW_TRAIN_EPISODES:-/userdata/chenkq/rae_vln/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz}
+METHOD_STATE_DIR=${METHOD_STATE_DIR:-${RUN_DIR}/method_state}
+AMR_FRESH_AGE_MIN=${AMR_FRESH_AGE_MIN:-2}
+COMPLETION_FRESH_AGE_MIN=${COMPLETION_FRESH_AGE_MIN:-1}
+COMPLETION_FRESH_AGE_MAX=${COMPLETION_FRESH_AGE_MAX:-3}
+COMPLETION_MIN_RETRY_COOLDOWN=${COMPLETION_MIN_RETRY_COOLDOWN:-3}
+COMPLETION_RECYCLED_TTL=${COMPLETION_RECYCLED_TTL:-12}
+
+RBS_MIN_PROGRESS_M=${RBS_MIN_PROGRESS_M:-1.0}
+RBS_SUCCESS_DISTANCE=${RBS_SUCCESS_DISTANCE:-3.0}
+RBS_NEAR_BEST_TOLERANCE_M=${RBS_NEAR_BEST_TOLERANCE_M:-0.5}
+RBS_DISTANCE_TIE_TOLERANCE_M=${RBS_DISTANCE_TIE_TOLERANCE_M:-0.5}
+RBS_MIN_REMAINING_ACTIONS=${RBS_MIN_REMAINING_ACTIONS:-20}
+RBS_MIN_REMAINING_TURNS=${RBS_MIN_REMAINING_TURNS:-8}
+ROLLOUT_GPU_MEMORY_UTILIZATION=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.42}
+
+if [[ "${CONTROL_VARIANT}" != "vanilla" ]]; then
+  echo "This frozen stage only supports CONTROL_VARIANT=vanilla." >&2
+  exit 2
+fi
+if [[ "${DUAL_FRONTIER_ENABLE}" != "0" ]] \
+  || [[ "${DUAL_STATE_COMPLETION_ENABLE}" != "0" ]]; then
+  echo "Vanilla control must disable Frontier and AMR/Completion." >&2
+  exit 2
+fi
+
+if [[ "${FULL_TRAINING_STEPS}" != "50" \
+   && "${FULL_TRAINING_STEPS}" != "100" \
+   && "${FULL_TRAINING_STEPS}" != "350" ]]; then
+  echo "Formal runs support a 50/100-step post-RL intervention or the original 350-step SFT schedule." >&2
+  exit 2
+fi
+if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
+   && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
+   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
+   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
+  echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
+  exit 2
+fi
+if ! [[ "${RUN_UNTIL_STEP}" =~ ^[0-9]+$ ]] \
+  || (( RUN_UNTIL_STEP < 1 || RUN_UNTIL_STEP > FULL_TRAINING_STEPS )); then
+  echo "RUN_UNTIL_STEP must be in [1, ${FULL_TRAINING_STEPS}]." >&2
+  exit 2
+fi
+if [[ ! -x "${PYTHON}" ]]; then
+  echo "Training interpreter is not executable: ${PYTHON}" >&2
+  exit 1
+fi
+for path in \
+  "${MODEL_PATH}/config.json" \
+  "${TRAIN_PARQUET}" \
+  "${VAL_PARQUET}"; do
+  if [[ ! -e "${path}" ]]; then
+    echo "Required input is missing: ${path}" >&2
+    exit 1
+  fi
+done
+if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+  for path in "${RAW_TRAIN_GT}" "${RAW_TRAIN_EPISODES}"; do
+    if [[ ! -f "${path}" ]]; then
+      echo "Required length-frontier metadata is missing: ${path}" >&2
+      exit 1
+    fi
+  done
+fi
+
+source /userdata/chenkq/rae_vln/rae_env.sh
+cd "${PROJECT_ROOT}"
+mkdir -p "${TMPDIR}" "${RAY_TMPDIR}" "${RUN_DIR}"
+export TMPDIR RAY_TMPDIR
+export PYTHONUNBUFFERED=1
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost"
+unset RAY_ADDRESS || true
+
+"${PYTHON}" -c \
+  'import sys,urllib.request; urllib.request.urlopen(sys.argv[1] + "/health", timeout=5).read()' \
+  "${SERVER_URL%/}"
+"${PYTHON}" tools/rbs/check_vlnce_server_coverage.py \
+  --server-url "${SERVER_URL}" \
+  --parquet "${TRAIN_PARQUET}" \
+  --parquet "${VAL_PARQUET}"
+"${PYTHON}" - "${SERVER_URL%/}" <<'PY'
+import json
+import sys
+import urllib.request
+
+with urllib.request.urlopen(sys.argv[1] + "/capacity", timeout=10) as response:
+    payload = json.load(response)
+capacity = payload["capacity"]
+r2r = capacity["r2r"]
+if (
+    int(capacity["active_envs"]) != 0
+    or int(r2r["in_use"]) != 0
+    or int(r2r["free"]) != int(r2r["total"])
+    or int(r2r["total"]) < 32
+):
+    raise RuntimeError(
+        "Habitat server is not fully idle or lacks 32 slots: "
+        + json.dumps(capacity, sort_keys=True)
+    )
+print("Habitat capacity gate: ok", json.dumps(capacity, sort_keys=True))
+PY
+
+ROOT_OWNED=$(find /userdata/chenkq/rae_vln -user root -print -quit)
+if [[ -n "${ROOT_OWNED}" ]]; then
+  echo "Root-owned file detected; inspect before training: ${ROOT_OWNED}" >&2
+  exit 1
+fi
+
+RESUME_OVERRIDES=("trainer.resume_mode=disable")
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  RESUME_FROM_PATH=$(readlink -f "${RESUME_FROM_PATH}")
+  for checkpoint_file in \
+    "${RESUME_FROM_PATH}/actor/model_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/model_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/actor/optim_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/optim_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/actor/extra_state_world_size_2_rank_0.pt" \
+    "${RESUME_FROM_PATH}/actor/extra_state_world_size_2_rank_1.pt" \
+    "${RESUME_FROM_PATH}/data.pt"; do
+    if [[ ! -f "${checkpoint_file}" ]]; then
+      echo "Incomplete resume checkpoint: ${checkpoint_file}" >&2
+      exit 1
+    fi
+  done
+  if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+    for method_file in \
+      "${RESUME_FROM_PATH}/length_frontier.pt" \
+      "${RESUME_FROM_PATH}/method_state/amr_rank0.pt" \
+      "${RESUME_FROM_PATH}/method_state/amr_rank1.pt"; do
+      if [[ ! -f "${method_file}" ]]; then
+        echo "Incomplete dual-frontier resume state: ${method_file}" >&2
+        exit 1
+      fi
+    done
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       && ! -f "${RESUME_FROM_PATH}/pac_anchor.pt" ]]; then
+      echo "Incomplete PAC resume state: ${RESUME_FROM_PATH}/pac_anchor.pt" >&2
+      exit 1
+    fi
+    mkdir -p "${METHOD_STATE_DIR}"
+    "${PYTHON}" - \
+      "${RESUME_FROM_PATH}/method_state" \
+      "${METHOD_STATE_DIR}" \
+      "${DUAL_STATE_COMPLETION_ENABLE}" \
+      "${RESUME_STEP:-${RESUME_FROM_PATH##*global_step_}}" <<'PY'
+import os
+import pathlib
+import shutil
+import sys
+
+source = pathlib.Path(sys.argv[1]).resolve()
+target = pathlib.Path(sys.argv[2]).resolve()
+completion_enabled = sys.argv[3] == "1"
+resume_step = int(sys.argv[4])
+allowed = pathlib.Path("/userdata/chenkq").resolve()
+if allowed not in source.parents or allowed not in target.parents:
+    raise RuntimeError(f"unsafe AMR state path: source={source}, target={target}")
+target.mkdir(parents=True, exist_ok=True)
+names = ["amr_rank0.pt", "amr_rank1.pt"]
+completion_names = ["completion_amr_rank0.pt", "completion_amr_rank1.pt"]
+if completion_enabled:
+    existing = [(source / name).is_file() for name in completion_names]
+    if any(existing) != all(existing):
+        raise RuntimeError(
+            f"partial completion AMR resume state under {source}: {existing}"
+        )
+    if all(existing):
+        names.extend(completion_names)
+    elif resume_step != 250:
+        raise RuntimeError(
+            "completion AMR may start empty only at the protected step250 fork"
+        )
+for name in names:
+    temporary = target / f".{name}.restore.tmp"
+    shutil.copy2(source / name, temporary)
+    os.replace(temporary, target / name)
+print(
+    f"restored AMR rank states: {source} -> {target}; "
+    f"completion_initialized_empty={completion_enabled and len(names) == 2}"
+)
+PY
+  fi
+  RESUME_STEP=${RESUME_FROM_PATH##*global_step_}
+  if ! [[ "${RESUME_STEP}" =~ ^[0-9]+$ ]] \
+    || (( RESUME_STEP >= RUN_UNTIL_STEP )); then
+    echo "Resume step must be smaller than RUN_UNTIL_STEP: ${RESUME_STEP}" >&2
+    exit 1
+  fi
+  EXPECTED_ROOT=$(readlink -f "${RUN_DIR}/checkpoints")
+  if [[ "$(dirname "${RESUME_FROM_PATH}")" != "${EXPECTED_ROOT}" ]]; then
+    echo "Resume checkpoint must belong to ${EXPECTED_ROOT}" >&2
+    exit 1
+  fi
+  RESUME_OVERRIDES=(
+    "trainer.resume_mode=resume_path"
+    "trainer.resume_from_path=${RESUME_FROM_PATH}"
+  )
+  LOG_FILE=${RUN_DIR}/train_resume_step${RESUME_STEP}_to${RUN_UNTIL_STEP}.log
+else
+  if find "${RUN_DIR}/checkpoints" -maxdepth 1 -type d -name 'global_step_*' \
+    -print -quit 2>/dev/null | grep -q .; then
+    echo "Fresh stage refuses an existing checkpoint tree: ${RUN_DIR}" >&2
+    exit 1
+  fi
+  LOG_FILE=${RUN_DIR}/train_step0_to${RUN_UNTIL_STEP}.log
+  if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]] \
+    && find "${METHOD_STATE_DIR}" -maxdepth 1 -type f -name 'amr_rank*.pt' \
+      -print -quit 2>/dev/null | grep -q .; then
+    echo "Fresh dual-frontier stage refuses existing AMR state: ${METHOD_STATE_DIR}" >&2
+    exit 1
+  fi
+fi
+if [[ -e "${LOG_FILE}" ]]; then
+  echo "Refusing to overwrite log: ${LOG_FILE}" >&2
+  exit 1
+fi
+
+nvidia-smi
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+df -h /userdata
+df -h /dev/shm
+ulimit -n
+
+if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+  echo "method=Length-Calibrated Dual-Frontier GRPO"
+  echo "outer=raw-GT five-bin Direction-Aware Length Frontier"
+  echo "inner=Adaptive Maturation 4-new suffix; max one first-retry replacement"
+  echo "length_frontier_mode=${LENGTH_FRONTIER_MODE}"
+  echo "dual_state_completion=${DUAL_STATE_COMPLETION_ENABLE}"
+else
+  echo "method=official-style vanilla GRPO continuation control"
+fi
+echo "initial_model=${MODEL_PATH} (checkpoint weights; no SFT/expert loss)"
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  echo "optimizer_initialization=restored_from_full_training_checkpoint"
+else
+  echo "optimizer_initialization=fresh_for_this_training_schedule"
+fi
+echo "official_normal_budget=min(2*GT,120),turns=40,retries=2"
+if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+  echo "AMR_group=4 current-policy new suffixes; no historical anchor"
+  echo "AMR_replaces=max one first-retry slot globally; AMR_0of4 returns current initial episode to official second retry"
+else
+  echo "recovery_branching=disabled; only official current-episode retries remain"
+fi
+echo "replay_prefix_policy_loss=not_applicable_no_replay"
+echo "full_schedule=${FULL_TRAINING_STEPS}; run_until=${RUN_UNTIL_STEP}"
+echo "trainer_gpus=${CUDA_VISIBLE_DEVICES}; Habitat server GPUs=0,1"
+echo "train_parquet=${TRAIN_PARQUET}"
+echo "validation_parquet=${VAL_PARQUET} (external official evaluator)"
+echo "run_dir=${RUN_DIR}"
+echo "log_file=${LOG_FILE}"
+echo "resume_from_path=${RESUME_FROM_PATH:-disabled}"
+
+DUAL_FRONTIER_OVERRIDES=()
+if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+  LENGTH_FRONTIER_MAX_SLOTS=2
+  if [[ "${LENGTH_FRONTIER_MODE}" == "progressive_v3" ]]; then
+    LENGTH_FRONTIER_MAX_SLOTS=3
+  fi
+  DUAL_FRONTIER_OVERRIDES=(
+    "data.length_frontier.enable=true"
+    "data.length_frontier.raw_gt_path=${RAW_TRAIN_GT}"
+    "data.length_frontier.train_episodes_path=${RAW_TRAIN_EPISODES}"
+    "data.length_frontier.seed=${SEED}"
+    "data.length_frontier.sampling_mode=${LENGTH_FRONTIER_MODE}"
+    "data.length_frontier.min_frontier_slots=2"
+    "data.length_frontier.max_frontier_slots=${LENGTH_FRONTIER_MAX_SLOTS}"
+    "data.length_frontier.exploration_slots=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 1)"
+    "data.length_frontier.warmup_steps=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 20)"
+    "data.length_frontier.progressive_history_steps=50"
+    "data.length_frontier.progressive_min_groups=20"
+    "data.length_frontier.progressive_min_mixed_groups=5"
+    "data.length_frontier.progressive_bootstrap_samples=1000"
+    "data.length_frontier.progressive_ci_lower=0.10"
+    "data.length_frontier.progressive_ci_upper=0.90"
+    "data.length_frontier.progressive_promotion_windows=2"
+    "data.length_frontier.progressive_rollback_windows=3"
+    "data.length_frontier.progressive_cooldown_steps=20"
+    "data.length_frontier.progressive_hard_slot_r_high=0.50"
+    "data.length_frontier.progressive_hard_slot_r_low=0.45"
+    "data.length_frontier.progressive_hard_slot_tail_margin=0.03"
+    "data.length_frontier.progressive_hard_slot_windows=2"
+    "data.length_frontier.progressive_probe_ratio=0.80"
+    "data.length_frontier.progressive_probe_probability=0.80"
+    "data.length_frontier.progressive_probe_score_threshold=0.75"
+    "data.length_frontier.progressive_transition_lcb_ratio=0.70"
+    "data.length_frontier.progressive_rollback_ratio=0.70"
+    "data.length_frontier.progressive_rollback_probability=0.20"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.fresh_age_min=${AMR_FRESH_AGE_MIN}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.enable=$([[ ${DUAL_STATE_COMPLETION_ENABLE} == 1 ]] && echo true || echo false)"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.state_dir=${METHOD_STATE_DIR}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.seed=$((SEED + 100000))"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.fresh_age_min=${COMPLETION_FRESH_AGE_MIN}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.fresh_age_max=${COMPLETION_FRESH_AGE_MAX}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_retry_cooldown=${COMPLETION_MIN_RETRY_COOLDOWN}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.recycled_absolute_ttl=${COMPLETION_RECYCLED_TTL}"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.max_attempts=2"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.goal_distance=3.0"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_actions=4"
+    "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_turns=2"
+  )
+  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+    DUAL_FRONTIER_OVERRIDES+=(
+      "algorithm.pac_anchor.enable=true"
+      "algorithm.pac_anchor.seed=${SEED}"
+      "algorithm.pac_anchor.capacity=${PAC_ANCHOR_CAPACITY:-16}"
+      "algorithm.pac_anchor.margin_nats=${PAC_ANCHOR_MARGIN_NATS:-0.02}"
+      "algorithm.pac_anchor.dual_init=${PAC_ANCHOR_DUAL_INIT:-0.05}"
+      "algorithm.pac_anchor.dual_lr=${PAC_ANCHOR_DUAL_LR:-0.02}"
+      "algorithm.pac_anchor.dual_max=${PAC_ANCHOR_DUAL_MAX:-0.50}"
+      "algorithm.pac_anchor.target_violation=${PAC_ANCHOR_TARGET_VIOLATION:-0.005}"
+      "algorithm.pac_anchor.warmup_steps=${PAC_ANCHOR_WARMUP_STEPS:-2}"
+      "actor_rollout_ref.actor.pac_anchor_loss.enable=true"
+    )
+  fi
+fi
+
+"${PYTHON}" -m verl.trainer.main_ppo \
+  --config-path "${PROJECT_ROOT}/examples/vlnce" \
+  --config-name train_vlnce_official_2gpu_h800.yaml \
+  "data.train_files=[${TRAIN_PARQUET}]" \
+  "data.val_files=[${VAL_PARQUET}]" \
+  "data.train_batch_size=8" \
+  "data.seed=${SEED}" \
+  "data.shuffle=false" \
+  "actor_rollout_ref.model.path=${MODEL_PATH}" \
+  "actor_rollout_ref.rollout.seed=${SEED}" \
+  "actor_rollout_ref.rollout.n=4" \
+  "actor_rollout_ref.rollout.agent.base_url=${SERVER_URL}" \
+  "actor_rollout_ref.rollout.agent.enable_dynamic_sampling=true" \
+  "actor_rollout_ref.rollout.agent.max_sample_attempts=2" \
+  "actor_rollout_ref.rollout.agent.enable_fallback=false" \
+  "actor_rollout_ref.rollout.agent.unmask_gt_actions=false" \
+  "actor_rollout_ref.rollout.agent.recovery_sampling.enable=false" \
+  "actor_rollout_ref.rollout.agent.rbs.enable=false" \
+  "actor_rollout_ref.rollout.agent.rbs.collect_trace=false" \
+  "actor_rollout_ref.rollout.agent.rbs.strict_replay_validation=true" \
+  "actor_rollout_ref.rollout.agent.rbs.require_success_group=true" \
+  "actor_rollout_ref.rollout.agent.rbs.mask_zero_success_groups=false" \
+  "actor_rollout_ref.rollout.agent.rbs.mining.enable=false" \
+  "actor_rollout_ref.rollout.agent.rbs.online.enable=false" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.enable=false" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_progress_m=${RBS_MIN_PROGRESS_M}" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.success_distance=${RBS_SUCCESS_DISTANCE}" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.near_best_tolerance_m=${RBS_NEAR_BEST_TOLERANCE_M}" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.distance_tie_tolerance_m=${RBS_DISTANCE_TIE_TOLERANCE_M}" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_actions=${RBS_MIN_REMAINING_ACTIONS}" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_turns=${RBS_MIN_REMAINING_TURNS}" \
+  "${DUAL_FRONTIER_OVERRIDES[@]}" \
+  "actor_rollout_ref.rollout.agent.state_action_imitation.enable=false" \
+  "actor_rollout_ref.rollout.agent.sgca.use_clause_state=false" \
+  "actor_rollout_ref.rollout.agent.reward.reward_type=weighted_success_ndtw" \
+  "actor_rollout_ref.rollout.agent.reward.success_reward_base=15" \
+  "actor_rollout_ref.rollout.agent.reward.ndtw_reward_base=0" \
+  "actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEMORY_UTILIZATION}" \
+  "trainer.n_gpus_per_node=2" \
+  "trainer.total_training_steps=${FULL_TRAINING_STEPS}" \
+  "trainer.run_until_step=${RUN_UNTIL_STEP}" \
+  "trainer.total_epochs=1" \
+  "trainer.save_freq=${SAVE_FREQ}" \
+  "trainer.test_freq=-1" \
+  "trainer.save_best_only=false" \
+  "trainer.max_actor_ckpt_to_keep=8" \
+  "trainer.max_critic_ckpt_to_keep=8" \
+  "trainer.logger=['console']" \
+  "trainer.project_name=activevln_rl350_vanilla_control" \
+  "trainer.experiment_name=${EXPERIMENT_NAME}" \
+  "trainer.default_local_dir=${RUN_DIR}/checkpoints" \
+  "${RESUME_OVERRIDES[@]}" \
+  "ray_init.num_cpus=8" \
+  "+ray_init._temp_dir=${RAY_TMPDIR}" 2>&1 | tee "${LOG_FILE}"
+
+CHECKPOINT=${RUN_DIR}/checkpoints/global_step_${RUN_UNTIL_STEP}
+if [[ ! -f "${CHECKPOINT}/data.pt" ]] \
+  || [[ ! -f "${CHECKPOINT}/actor/huggingface/config.json" ]]; then
+  echo "Stage ended without a complete step-${RUN_UNTIL_STEP} checkpoint." >&2
+  exit 1
+fi
+if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+  if [[ ! -f "${CHECKPOINT}/length_frontier.pt" ]]; then
+    echo "Dual-frontier checkpoint lacks length controller state." >&2
+    exit 1
+  fi
+  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+     && ! -f "${CHECKPOINT}/pac_anchor.pt" ]]; then
+    echo "PAC checkpoint lacks anchor-memory state." >&2
+    exit 1
+  fi
+  "${PYTHON}" - \
+    "${METHOD_STATE_DIR}" \
+    "${CHECKPOINT}/method_state" \
+    "${RUN_UNTIL_STEP}" \
+    "${DUAL_STATE_COMPLETION_ENABLE}" <<'PY'
+import os
+import pathlib
+import shutil
+import sys
+import torch
+
+source = pathlib.Path(sys.argv[1]).resolve()
+target = pathlib.Path(sys.argv[2]).resolve()
+expected_step = int(sys.argv[3])
+completion_enabled = sys.argv[4] == "1"
+allowed = pathlib.Path("/userdata/chenkq").resolve()
+if allowed not in source.parents or allowed not in target.parents:
+    raise RuntimeError(f"unsafe AMR checkpoint path: source={source}, target={target}")
+target.mkdir(parents=True, exist_ok=True)
+names = ["amr_rank0.pt", "amr_rank1.pt"]
+if completion_enabled:
+    names += ["completion_amr_rank0.pt", "completion_amr_rank1.pt"]
+for name in names:
+    source_file = source / name
+    if not source_file.is_file():
+        raise RuntimeError(f"missing AMR rank state: {source_file}")
+    state = torch.load(source_file, map_location="cpu", weights_only=False)
+    if int(state.get("persisted_optimizer_step", -1)) != expected_step:
+        raise RuntimeError(
+            f"AMR state/checkpoint step mismatch for {name}: "
+            f"{state.get('persisted_optimizer_step')} != {expected_step}"
+        )
+    temporary = target / f".{name}.checkpoint.tmp"
+    shutil.copy2(source_file, temporary)
+    os.replace(temporary, target / name)
+print(f"checkpointed AMR rank states at step {expected_step}: {target}")
+PY
+fi
+echo "stage_checkpoint=${CHECKPOINT}"

@@ -124,13 +124,22 @@ normal_user_prompt = ("Instruction: {}"
 
 
 def evaluate_agent(result_queue, action_space, api_key, base_url, config, dataset, result_path, num_generations,
-                    max_pixels, max_turns) -> None:
+                    max_pixels, max_turns, generation_seed) -> None:
  
     for i in range(num_generations):
 
         env = Env(config.TASK_CONFIG, dataset)
 
-        agent = ActiveVlnAgent(action_space, api_key, base_url, result_path, max_pixels, max_turns, num_generations=num_generations)
+        agent = ActiveVlnAgent(
+            action_space,
+            api_key,
+            base_url,
+            result_path,
+            max_pixels,
+            max_turns,
+            num_generations=num_generations,
+            generation_seed=generation_seed,
+        )
 
         num_episodes = len(env.episodes)
         
@@ -231,7 +240,8 @@ def evaluate_agent(result_queue, action_space, api_key, base_url, config, datase
 
 class ActiveVlnAgent:
     def __init__(self, action_space, api_key, base_url, result_path, 
-                    max_pixels, max_turns, num_generations = 1, require_map=False):
+                    max_pixels, max_turns, num_generations = 1,
+                    require_map=False, generation_seed=None):
             
         self.result_path = result_path
         self.require_map = require_map
@@ -242,6 +252,7 @@ class ActiveVlnAgent:
         self.forward_distance = 25
         self.turn_angle = 15 if self.action_space == "r2r" else 30
         self.max_turns = max_turns
+        self.generation_seed = generation_seed
         
         os.makedirs(self.result_path, exist_ok=True)
         os.makedirs(os.path.join(self.result_path, "log"), exist_ok=True)
@@ -275,13 +286,25 @@ class ActiveVlnAgent:
         self.reset()
 
     def predict_inference(self):     
-        outputs = self.client.chat.completions.create(
+        request_seed = None
+        if self.generation_seed is not None:
+            payload = (
+                f"{int(self.generation_seed)}:{self.episode_id}:"
+                f"{self.count_turn}"
+            ).encode("utf-8")
+            request_seed = int.from_bytes(
+                hashlib.sha256(payload).digest()[:4], "big"
+            )
+        request_kwargs = dict(
             messages=self.conversations,
             model=self.model,
             max_completion_tokens=self.sampling_params["max_tokens"],
             temperature=self.sampling_params["temperature"],
             top_p=self.sampling_params["top_p"],
         )
+        if request_seed is not None:
+            request_kwargs["seed"] = request_seed
+        outputs = self.client.chat.completions.create(**request_kwargs)
         output_text = outputs.choices[0].message.content
         output_text = output_text.strip()
         
@@ -476,7 +499,17 @@ class ActiveVlnAgent:
             
             if action_index is None or len(self.pending_action_list)==0:
                 print('select a random action')
-                action_index = random.randint(1, 3)
+                if self.generation_seed is None:
+                    action_index = random.randint(1, 3)
+                else:
+                    payload = (
+                        f"fallback:{int(self.generation_seed)}:"
+                        f"{episode_id}:{self.count_turn}"
+                    ).encode("utf-8")
+                    action_index = 1 + (
+                        int.from_bytes(hashlib.sha256(payload).digest()[:2], "big")
+                        % 3
+                    )
                 navigation = self.action_id_to_str(action_index)
                 self.pending_action_list.append(action_index)
 
@@ -504,6 +537,16 @@ def main():
         type=int,
         default=2026,
         help="Seed used to deterministically rank episodes for subset evaluation.",
+    )
+    parser.add_argument(
+        "--generation-seed",
+        type=int,
+        default=None,
+        help=(
+            "Derive a deterministic OpenAI/vLLM request seed from the base "
+            "seed, episode ID, and policy turn. This makes stochastic "
+            "temperature-0.2 evaluation independent of chunk scheduling."
+        ),
     )
     parser.add_argument(
         "--episode-ids-file",
@@ -589,7 +632,7 @@ def main():
             worker_config.freeze()
         worker_args = (result_queue, args.action_space, api_key, base_url, worker_config, dataset_splits[i], args.result_path,
                 args.num_generations,
-                args.max_pixels, args.max_turns)
+                args.max_pixels, args.max_turns, args.generation_seed)
         p = mp.Process(target=evaluate_agent, args=worker_args, daemon=True)
         p.start()
         processes.append(p)

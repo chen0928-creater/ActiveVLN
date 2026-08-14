@@ -305,11 +305,18 @@ def compute_agent_metrics(batch: DataProto, **kwargs):
     # 5. group success rate & number of groups with zero success rate
     if 'task_success' in batch.batch.keys():
         task_success = batch.batch.pop('task_success').detach().cpu()
+        ract_valid = batch.batch.get("ract_valid")
+        if ract_valid is not None:
+            ract_valid = ract_valid.detach().cpu().reshape(-1).bool()
         uids = batch.non_tensor_batch.get('uid')
         
         success_grouped_by_uid = defaultdict(list)
-        for uid, success in zip(uids, task_success):
+        for row, (uid, success) in enumerate(zip(uids, task_success)):
+            if ract_valid is not None and not bool(ract_valid[row].item()):
+                continue
             success_grouped_by_uid[uid].append(int(success))
+        if any(not successes for successes in success_grouped_by_uid.values()):
+            raise RuntimeError("an agent group has no valid rollout outcomes")
         sr_by_uid = {uid: np.mean(successes) for uid, successes in success_grouped_by_uid.items()}
 
         n_zero_sr_groups = sum(1 for sr in sr_by_uid.values() if sr == 0.0)

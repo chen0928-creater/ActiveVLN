@@ -1,8 +1,10 @@
 from collections import defaultdict
+import hashlib
 import math
 import os
 import re
 import io
+import time
 import uuid
 import torch
 import numpy as np
@@ -15,7 +17,10 @@ from verl.utils.dataset.vision_utils import process_image
 from verl.utils.torch_functional import pad_2d_list_to_length
 from vlnce_server.client import BatchEnvClient
 from vlnce_server.env_config import VLNCEEnvConfig
-from vlnce_server.replay import validate_replay_model_context
+from vlnce_server.replay import (
+    assert_physical_signatures_match,
+    validate_replay_model_context,
+)
 from vlnce_server.utils.parse_utils import extract_action_content, parse_action
 from tools.rbs.common import (
     AdaptiveMaturationReplayBuffer,
@@ -46,6 +51,38 @@ from verl.workers.agent.recovery_sampling import (
     VALID_STOP_READINESS,
 )
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
+from verl.trainer.ppo.causal_ract import make_branch_plan, make_rollout_seed
+
+
+def _ract_model_context_sha256(
+    vllm_input, running_state, model_mm_input=None
+) -> str:
+    """Hash the exact token/image context used for a branch-state check."""
+
+    digest = hashlib.sha256()
+    state = running_state.detach().to("cpu").contiguous().numpy()
+    digest.update(str(state.dtype).encode("utf-8"))
+    digest.update(str(tuple(state.shape)).encode("utf-8"))
+    digest.update(state.tobytes())
+    prompt_ids = np.asarray(vllm_input.get("prompt_token_ids", []), dtype=np.int64)
+    digest.update(prompt_ids.tobytes())
+    images = vllm_input.get("multi_modal_data", {}).get("image", [])
+    digest.update(str(len(images)).encode("utf-8"))
+    for image in images:
+        array = np.ascontiguousarray(np.asarray(image))
+        digest.update(str(array.dtype).encode("utf-8"))
+        digest.update(str(tuple(array.shape)).encode("utf-8"))
+        digest.update(array.tobytes())
+    for key, value in sorted(dict(model_mm_input or {}).items()):
+        digest.update(str(key).encode("utf-8"))
+        if isinstance(value, torch.Tensor):
+            array = value.detach().to("cpu").contiguous().numpy()
+        else:
+            array = np.ascontiguousarray(np.asarray(value))
+        digest.update(str(array.dtype).encode("utf-8"))
+        digest.update(str(tuple(array.shape)).encode("utf-8"))
+        digest.update(array.tobytes())
+    return digest.hexdigest()
 
 
 _ONLINE_RBS_BUFFERS = {}
@@ -510,6 +547,8 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     tokenizer = hf_tokenizer(config.agent.vl_model_path)
     processor = hf_processor(config.agent.vl_model_path)
     is_validate = prompts.meta_info.get("validate", False)
+    ract_cfg = config.agent.get("causal_ract", {})
+    ract_enabled = bool(ract_cfg.get("enable", False)) and not is_validate
     recovery_cfg = config.agent.get("recovery_sampling", {})
     rbs_cfg = config.agent.get("rbs", {})
     rbs_pair_enabled = bool(rbs_cfg.get("enable", False)) and not is_validate
@@ -551,6 +590,32 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 "RBS require_success_group=true requires dynamic sampling"
             )
     recovery_enabled = bool(recovery_cfg.get("enable", False)) and not is_validate
+    if ract_enabled:
+        incompatible = {
+            "recovery_sampling": bool(recovery_cfg.get("enable", False)),
+            "rbs": bool(rbs_cfg.get("enable", False)),
+            "dynamic_sampling": bool(
+                config.agent.get("enable_dynamic_sampling", False)
+            ),
+            "fallback": bool(config.agent.get("enable_fallback", False)),
+            "gt_action_loss": bool(config.agent.get("unmask_gt_actions", False)),
+        }
+        enabled_incompatible = [
+            name for name, enabled in incompatible.items() if enabled
+        ]
+        if enabled_incompatible:
+            raise ValueError(
+                "Causal-RACT must be isolated from existing interventions: "
+                + ", ".join(enabled_incompatible)
+            )
+        if int(sampling_params.n) != 4:
+            raise ValueError("Causal-RACT v1 requires rollout.n=4")
+        if int(ract_cfg.get("num_roots", 2)) != 2 or int(
+            ract_cfg.get("children_per_root", 2)
+        ) != 2:
+            raise ValueError("Causal-RACT v1 fixes a 2-root x 2-child tree")
+        if int(config.agent.max_turn_budget) < 3:
+            raise ValueError("Causal-RACT requires max_turn_budget >= 3")
     if online_rbs_enabled:
         if recovery_enabled:
             raise ValueError(
@@ -672,6 +737,16 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     state_action_free_eval_max_items = max(
         0, int(state_action_free_eval_cfg.get("max_items_per_turn", 2))
     )
+    if ract_enabled and (
+        state_action_il_enabled
+        or predicted_state_prompt_enabled
+        or state_aux_enabled
+        or state_consistency_enabled
+    ):
+        raise ValueError(
+            "Causal-RACT v1 forbids state-action IL and auxiliary/state-prompt "
+            "rewards so its continuous return remains the official ActiveVLN reward"
+        )
     if state_action_il_enabled:
         # Phase-1 is supervised warmup.  Recovery/CCA stays a Phase-2 mechanism
         # so the source of learning signal is clean and easy to ablate.
@@ -777,13 +852,31 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     discarded_sampling_policy_tokens_list = []
     discarded_simulator_actions_list = []
     policy_turn_boundary_ends_list = []
+    ract_tree_id_list = []
+    ract_child_id_list = []
+    ract_branch_stratum_list = []
+    ract_branch_target_turn_list = []
+    ract_branch_propensity_list = []
+    ract_branch_reached_list = []
+    ract_branch_token_start_list = []
+    ract_decode_seed_list = []
+    ract_decode_seed_trace_list = []
+    ract_physical_state_key_list = []
+    ract_policy_context_hash_list = []
+    ract_decoded_tokens_list = []
+    ract_context_tokens_list = []
+    ract_simulator_actions_list = []
+    ract_decode_seconds_list = []
+    ract_env_seconds_list = []
 
     env = ParallelVlnceEnv(config.agent, tokenizer, processor)
     observations, rewards, dones, infos = env.reset(prompts, vllm_inputs, n=sampling_params.n)
 
     # interleaving inputs if sampling_params.n > 1
+    ract_global_step = int(prompts.meta_info.get("global_step", -1))
+    ract_base_seed = int(ract_cfg.get("seed", 2026))
     for i in range(batch_size):
-        for _ in range(sampling_params.n):
+        for local_rollout_idx in range(sampling_params.n):
             vllm_input_list.append(deepcopy(vllm_inputs[i]))
             prompt_ids = prompts.batch['input_ids'][i, :].clone()
             running_states.append(prompt_ids)
@@ -889,6 +982,36 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             discarded_sampling_policy_tokens_list.append(0)
             discarded_simulator_actions_list.append(0)
             policy_turn_boundary_ends_list.append([])
+            tree_id = int(local_rollout_idx // 2)
+            child_id = int(local_rollout_idx % 2)
+            ract_tree_id_list.append(tree_id if ract_enabled else -1)
+            ract_child_id_list.append(child_id if ract_enabled else -1)
+            if ract_enabled:
+                plan = make_branch_plan(
+                    base_seed=ract_base_seed,
+                    global_step=ract_global_step,
+                    prompt_index=i,
+                    tree_id=tree_id,
+                    max_turns=int(config.agent.max_turn_budget),
+                )
+                ract_branch_stratum_list.append(plan.stratum)
+                ract_branch_target_turn_list.append(plan.target_turn)
+                ract_branch_propensity_list.append(plan.propensity)
+            else:
+                ract_branch_stratum_list.append(-1)
+                ract_branch_target_turn_list.append(-1)
+                ract_branch_propensity_list.append(0.0)
+            ract_branch_reached_list.append(False)
+            ract_branch_token_start_list.append(-1)
+            ract_decode_seed_list.append(-1)
+            ract_decode_seed_trace_list.append([])
+            ract_physical_state_key_list.append("")
+            ract_policy_context_hash_list.append("")
+            ract_decoded_tokens_list.append(0)
+            ract_context_tokens_list.append(0)
+            ract_simulator_actions_list.append(0)
+            ract_decode_seconds_list.append(0.0)
+            ract_env_seconds_list.append(0.0)
 
     def _record_label_distribution(idx, oracle_state):
         oracle_state = dict(oracle_state or {})
@@ -1420,22 +1543,162 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 f"State-action IL did not finish within max_turn_budget; unfinished={unfinished[:8]}"
             )
 
+    ract_current_physical_signatures = []
+    for info in infos:
+        trace = info.get("replay_trace", [])
+        ract_current_physical_signatures.append(
+            deepcopy(trace[-1]) if trace else {}
+        )
+    if ract_enabled:
+        for prompt_index in range(batch_size):
+            group_start = prompt_index * 4
+            for owner, shadow in (
+                (group_start, group_start + 1),
+                (group_start + 2, group_start + 3),
+            ):
+                assert_physical_signatures_match(
+                    ract_current_physical_signatures[owner],
+                    ract_current_physical_signatures[shadow],
+                    label="Causal-RACT initial sibling state",
+                )
+                owner_hash = _ract_model_context_sha256(
+                    vllm_input_list[owner],
+                    running_states[owner],
+                    mm_input_list[owner],
+                )
+                shadow_hash = _ract_model_context_sha256(
+                    vllm_input_list[shadow],
+                    running_states[shadow],
+                    mm_input_list[shadow],
+                )
+                if owner_hash != shadow_hash:
+                    raise RuntimeError(
+                        "Causal-RACT siblings have different initial policy contexts"
+                    )
+
     for step in range(config.agent.max_turn_budget + 1):
         print(f' [Trajectory Rollout] turn={step}, bz={batch_size}, n={sampling_params.n}, num_active={sum(active_mask)}')
         if sum(active_mask) == 0:
             break
 
         active_indices = [idx for idx, is_active in enumerate(active_mask) if is_active]
-        active_vllm_inputs = [vinput for vinput, is_active in zip(vllm_input_list, active_mask) if is_active]
+        if ract_enabled:
+            for prompt_index in range(batch_size):
+                group_start = prompt_index * 4
+                for owner, shadow in (
+                    (group_start, group_start + 1),
+                    (group_start + 2, group_start + 3),
+                ):
+                    if (
+                        not ract_branch_reached_list[owner]
+                        and active_mask[owner] != active_mask[shadow]
+                    ):
+                        raise RuntimeError(
+                            "Causal-RACT siblings diverged before their branch"
+                        )
+                    if (
+                        active_mask[owner]
+                        and not ract_branch_reached_list[owner]
+                        and step == ract_branch_target_turn_list[owner]
+                    ):
+                        assert_physical_signatures_match(
+                            ract_current_physical_signatures[owner],
+                            ract_current_physical_signatures[shadow],
+                            label="Causal-RACT pre-action branch state",
+                        )
+                        owner_hash = _ract_model_context_sha256(
+                            vllm_input_list[owner],
+                            running_states[owner],
+                            mm_input_list[owner],
+                        )
+                        shadow_hash = _ract_model_context_sha256(
+                            vllm_input_list[shadow],
+                            running_states[shadow],
+                            mm_input_list[shadow],
+                        )
+                        if owner_hash != shadow_hash:
+                            raise RuntimeError(
+                                "Causal-RACT policy histories differ at branch time"
+                            )
+                        state_key = str(
+                            ract_current_physical_signatures[owner].get(
+                                "state_key", ""
+                            )
+                        )
+                        if not state_key:
+                            raise RuntimeError(
+                                "Causal-RACT branch state lacks a physical state key"
+                            )
+                        boundary = int(running_states[owner].shape[-1])
+                        if int(running_states[shadow].shape[-1]) != boundary:
+                            raise RuntimeError(
+                                "Causal-RACT sibling token lengths differ at branch"
+                            )
+                        for idx in (owner, shadow):
+                            ract_branch_reached_list[idx] = True
+                            ract_branch_token_start_list[idx] = boundary
+                            ract_physical_state_key_list[idx] = state_key
+                            ract_policy_context_hash_list[idx] = owner_hash
+
+        if ract_enabled:
+            generation_indices = [
+                idx
+                for idx in active_indices
+                if ract_child_id_list[idx] == 0
+                or ract_branch_reached_list[idx]
+            ]
+        else:
+            generation_indices = list(active_indices)
+        active_vllm_inputs = [vllm_input_list[idx] for idx in generation_indices]
         active_pre_navigation_states = {
             idx: deepcopy(current_navigation_state_list[idx])
             for idx in active_indices
         }
-        actions = vllm_engine.generate(
+        generation_sampling_params = agent_sampling_params
+        if ract_enabled:
+            generation_sampling_params = []
+            for idx in generation_indices:
+                prompt_index = idx // 4
+                seed = make_rollout_seed(
+                    base_seed=ract_base_seed,
+                    global_step=ract_global_step,
+                    prompt_index=prompt_index,
+                    tree_id=ract_tree_id_list[idx],
+                    child_id=ract_child_id_list[idx],
+                    turn=step,
+                )
+                params = deepcopy(agent_sampling_params)
+                params.seed = seed
+                generation_sampling_params.append(params)
+                ract_decode_seed_list[idx] = seed
+                ract_decode_seed_trace_list[idx].append(seed)
+                ract_context_tokens_list[idx] += len(
+                    vllm_input_list[idx].get("prompt_token_ids", [])
+                )
+        decode_start = time.perf_counter()
+        generated_actions = vllm_engine.generate(
             prompts=active_vllm_inputs,
-            sampling_params=agent_sampling_params,
+            sampling_params=generation_sampling_params,
             use_tqdm=False
         )
+        decode_seconds = time.perf_counter() - decode_start
+        action_by_idx = dict(zip(generation_indices, generated_actions))
+        if ract_enabled:
+            per_request_decode_seconds = decode_seconds / max(
+                1, len(generation_indices)
+            )
+            for idx, act in action_by_idx.items():
+                ract_decoded_tokens_list[idx] += len(act.outputs[0].token_ids)
+                ract_decode_seconds_list[idx] += per_request_decode_seconds
+            for idx in active_indices:
+                if idx not in action_by_idx:
+                    owner = idx - 1
+                    if ract_child_id_list[idx] != 1 or owner not in action_by_idx:
+                        raise RuntimeError(
+                            "Causal-RACT shared-prefix action has no owner"
+                        )
+                    action_by_idx[idx] = action_by_idx[owner]
+        actions = [action_by_idx[idx] for idx in active_indices]
         state_aux_reward_by_idx = {}
         predicted_state_by_idx = {}
         if predicted_state_prompt_enabled:
@@ -1461,18 +1724,33 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 state_aux_reward_list[idx] += score.aux_reward
                 if state_aux_enabled and not is_validate:
                     state_aux_reward_by_idx[idx] = score.aux_reward
+        env_start = time.perf_counter()
         if pg.is_first_rank:
             obs_results = env.step(active_indices, actions)
         else:
             obs_results = None
 
         obs_results = pg.broadcast_object(obs_results)
+        env_seconds = time.perf_counter() - env_start
+        if ract_enabled:
+            per_env_seconds = env_seconds / max(1, len(active_indices))
+            for idx in active_indices:
+                ract_env_seconds_list[idx] += per_env_seconds
         observations, rewards, dones, infos = obs_results
 
 
         for idx, obs, act, rew, done, info in zip(active_indices, observations, actions, rewards, dones, infos):
             # process response token ids
             response_token_ids = torch.tensor(act.outputs[0].token_ids, dtype=torch.int64, device=running_states[idx].device)
+            # Preserve the exact final current-policy chunk boundary.  PAC
+            # later masks only this chunk when it is a true successful STOP;
+            # observation and replay-prefix tokens remain causal context only.
+            info = {
+                **info,
+                "pac_last_policy_response_tokens": int(
+                    response_token_ids.numel()
+                ),
+            }
             running_states[idx] = torch.cat([running_states[idx], response_token_ids])
             vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
                 vllm_input_list[idx]['prompt_token_ids'], 
@@ -1527,9 +1805,28 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                         predicted_state_by_idx[idx].get("clause_idx", 0)
                     )
 
-            action_mask = torch.ones_like(response_token_ids, dtype=torch.int64, device=running_action_masks[idx].device)
+            is_current_policy_sample = (
+                not ract_enabled or idx in generation_indices
+            )
+            action_mask = torch.full_like(
+                response_token_ids,
+                fill_value=int(is_current_policy_sample),
+                dtype=torch.int64,
+                device=running_action_masks[idx].device,
+            )
             running_action_masks[idx] = torch.cat([running_action_masks[idx], action_mask])
-            running_attn_masks[idx] = torch.cat([running_attn_masks[idx], action_mask])
+            running_attn_masks[idx] = torch.cat(
+                [running_attn_masks[idx], torch.ones_like(action_mask)]
+            )
+
+            if ract_enabled:
+                ract_simulator_actions_list[idx] += len(info.get("actions", []))
+                signature = info.get("physical_state_signature")
+                if not signature:
+                    raise RuntimeError(
+                        "Causal-RACT requires a physical signature after every turn"
+                    )
+                ract_current_physical_signatures[idx] = deepcopy(signature)
 
             # Ensure the last token is not obs
             if running_states[idx].shape[-1] >= max_total_length or len(vllm_input_list[idx]['prompt_token_ids']) >= max_total_length:
@@ -1693,6 +1990,42 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             elif info.get("navigation_state"):
                 current_navigation_state_list[idx] = info["navigation_state"]
     
+    ract_valid_list = [True] * len(running_states)
+    if ract_enabled:
+        for idx in range(len(running_states)):
+            is_shadow = ract_child_id_list[idx] == 1
+            is_valid = not is_shadow or ract_branch_reached_list[idx]
+            ract_valid_list[idx] = bool(is_valid)
+            if not is_valid:
+                # The prompt part is initialized from the prompt attention
+                # mask and is intentionally 1. Only the response region can
+                # contain actor-loss tokens. An early-terminated shadow has
+                # physically replayed its owner's actions, so that response
+                # region must stay entirely masked.
+                response_actor_mask = running_action_masks[idx][
+                    int(config.prompt_length):
+                ]
+                if torch.any(response_actor_mask != 0):
+                    raise RuntimeError(
+                        "unbranched Causal-RACT shadow unexpectedly has actor tokens"
+                    )
+                running_action_masks[idx] = torch.zeros_like(
+                    running_action_masks[idx]
+                )
+                # The duplicate environment outcome is retained in info for
+                # audit, but it must not count as an additional training/eval
+                # success or return.
+                info_list[idx] = {
+                    **info_list[idx],
+                    "ract_invalid_shadow_task_success": bool(
+                        task_success_list[idx]
+                    ),
+                }
+                task_success_list[idx] = False
+                reward_tensor_list[idx] = torch.zeros_like(
+                    reward_tensor_list[idx]
+                )
+
     recovery_original_failed_list = [
         not bool(task_success) for task_success in task_success_list
     ]
@@ -2610,10 +2943,26 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     # Freeze episode-start outcomes before any retry replaces a group.  These
     # are the only outcomes allowed to update the outer length controller.
     initial_task_success_list = [bool(value) for value in task_success_list]
+    initial_oracle_success_list = [
+        bool(info.get("orcale_success", info.get("oracle_success", False)))
+        for info in info_list
+    ]
     initial_group_success_counts = [
         int(
             sum(
                 initial_task_success_list[
+                    group_idx
+                    * int(sampling_params.n):(group_idx + 1)
+                    * int(sampling_params.n)
+                ]
+            )
+        )
+        for group_idx in range(batch_size)
+    ]
+    initial_group_oracle_success_counts = [
+        int(
+            sum(
+                initial_oracle_success_list[
                     group_idx
                     * int(sampling_params.n):(group_idx + 1)
                     * int(sampling_params.n)
@@ -2636,6 +2985,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     ]
     initial_frontier_roles = [
         str(prompts[group_idx].non_tensor_batch.get("frontier_role", "uniform"))
+        for group_idx in range(batch_size)
+    ]
+    initial_scene_ids = [
+        str(prompts[group_idx].non_tensor_batch.get("scene_id", ""))
         for group_idx in range(batch_size)
     ]
 
@@ -3965,6 +4318,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         and not state_action_il_enabled
         and config.agent.get('enable_dynamic_sampling', False)
         and not counterfactual_rbs_enabled
+        and not ract_enabled
     ):
         max_sample_attempts = int(config.agent.get('max_sample_attempts'))
         assert max_sample_attempts > 0
@@ -4639,6 +4993,21 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         int(mask[int(config.prompt_length):].sum().item())
         for mask in running_action_masks
     ]
+
+    pac_anchor_candidate_mask_list = []
+    for state, success, info in zip(
+        running_states, task_success_list, info_list
+    ):
+        anchor_mask = torch.zeros_like(state, dtype=torch.int64)
+        actions = [str(action).strip().lower() for action in info.get("actions", [])]
+        token_count = int(info.get("pac_last_policy_response_tokens", 0))
+        if bool(success) and "stop" in actions and token_count > 0:
+            if token_count > int(state.shape[-1]) - int(config.prompt_length):
+                raise RuntimeError(
+                    "PAC final-action token count exceeds generated suffix"
+                )
+            anchor_mask[-token_count:] = 1
+        pac_anchor_candidate_mask_list.append(anchor_mask)
     
     for idx, info in enumerate(info_list):
         initial_group_idx = idx // int(sampling_params.n)
@@ -4650,6 +5019,15 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "initial_normal_group_success_count": (
                 initial_group_success_counts[initial_group_idx]
             ),
+            "initial_normal_branch_task_success": bool(
+                initial_task_success_list[idx]
+            ),
+            "initial_normal_branch_oracle_success": bool(
+                initial_oracle_success_list[idx]
+            ),
+            "initial_normal_group_oracle_success_count": (
+                initial_group_oracle_success_counts[initial_group_idx]
+            ),
             "initial_normal_length_bin": initial_length_bins[
                 initial_group_idx
             ],
@@ -4657,6 +5035,9 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 initial_group_idx
             ],
             "initial_normal_frontier_role": initial_frontier_roles[
+                initial_group_idx
+            ],
+            "initial_normal_scene_id": initial_scene_ids[
                 initial_group_idx
             ],
             "amr_attempt": deepcopy(
@@ -4724,6 +5105,23 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "discarded_sampling_policy_tokens": discarded_sampling_policy_tokens_list[idx],
             "dynamic_resample_rounds": dynamic_resample_rounds_list[idx],
             "discarded_simulator_actions": discarded_simulator_actions_list[idx],
+            "ract_enabled": bool(ract_enabled),
+            "ract_tree_id": ract_tree_id_list[idx],
+            "ract_child_id": ract_child_id_list[idx],
+            "ract_branch_stratum": ract_branch_stratum_list[idx],
+            "ract_branch_target_turn": ract_branch_target_turn_list[idx],
+            "ract_branch_propensity": ract_branch_propensity_list[idx],
+            "ract_branch_reached": ract_branch_reached_list[idx],
+            "ract_valid": ract_valid_list[idx],
+            "ract_branch_token_start": ract_branch_token_start_list[idx],
+            "ract_decode_seed_trace": list(ract_decode_seed_trace_list[idx]),
+            "ract_physical_state_key": ract_physical_state_key_list[idx],
+            "ract_policy_context_hash": ract_policy_context_hash_list[idx],
+            "ract_decoded_tokens": ract_decoded_tokens_list[idx],
+            "ract_context_tokens": ract_context_tokens_list[idx],
+            "ract_simulator_actions": ract_simulator_actions_list[idx],
+            "ract_decode_seconds": ract_decode_seconds_list[idx],
+            "ract_env_seconds": ract_env_seconds_list[idx],
         }
 
     env.close()
@@ -4733,6 +5131,43 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
 
     running_action_masks = [mask[: max_total_length] for mask in running_action_masks]
     action_mask_tensor = pad_2d_list_to_length(running_action_masks, 0, max_total_length).to(target_device)
+
+    ract_prefix_masks = []
+    ract_cf_masks = []
+    for idx, action_mask in enumerate(running_action_masks):
+        prefix_mask = torch.zeros_like(action_mask, dtype=torch.int64)
+        cf_mask = torch.zeros_like(action_mask, dtype=torch.int64)
+        if ract_enabled and ract_valid_list[idx]:
+            child_id = ract_child_id_list[idx]
+            reached = ract_branch_reached_list[idx]
+            if child_id == 0:
+                if reached:
+                    boundary = int(ract_branch_token_start_list[idx])
+                    if boundary < int(config.prompt_length):
+                        raise RuntimeError(
+                            "Causal-RACT branch boundary precedes the prompt"
+                        )
+                    prefix_mask[:boundary] = action_mask[:boundary]
+                    cf_mask[boundary:] = action_mask[boundary:]
+                else:
+                    prefix_mask.copy_(action_mask)
+            elif reached:
+                # The shadow's shared prefix was physically replayed and has
+                # action_mask=0.  Only independently decoded suffix actions
+                # can receive counterfactual credit.
+                cf_mask.copy_(action_mask)
+        if torch.any(prefix_mask.bool() & cf_mask.bool()):
+            raise RuntimeError("Causal-RACT credit masks overlap")
+        if torch.any((prefix_mask | cf_mask).bool() & ~action_mask.bool()):
+            raise RuntimeError("Causal-RACT credits a non-policy token")
+        ract_prefix_masks.append(prefix_mask)
+        ract_cf_masks.append(cf_mask)
+    ract_prefix_mask_tensor = pad_2d_list_to_length(
+        ract_prefix_masks, 0, max_total_length
+    ).to(target_device)[:, -config.response_length:]
+    ract_cf_mask_tensor = pad_2d_list_to_length(
+        ract_cf_masks, 0, max_total_length
+    ).to(target_device)[:, -config.response_length:]
 
     replay_prefix_masks = []
     for state, prefix_token_count in zip(
@@ -5003,6 +5438,54 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         dtype=torch.int32,
         device=target_device,
     ).unsqueeze(1)
+    ract_tree_id_tensor = torch.tensor(
+        ract_tree_id_list, dtype=torch.int16, device=target_device
+    ).unsqueeze(1)
+    ract_child_id_tensor = torch.tensor(
+        ract_child_id_list, dtype=torch.int16, device=target_device
+    ).unsqueeze(1)
+    ract_branch_stratum_tensor = torch.tensor(
+        ract_branch_stratum_list, dtype=torch.int16, device=target_device
+    ).unsqueeze(1)
+    ract_branch_target_turn_tensor = torch.tensor(
+        ract_branch_target_turn_list, dtype=torch.int16, device=target_device
+    ).unsqueeze(1)
+    ract_branch_propensity_tensor = torch.tensor(
+        ract_branch_propensity_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    ract_branch_reached_tensor = torch.tensor(
+        ract_branch_reached_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    ract_valid_tensor = torch.tensor(
+        ract_valid_list, dtype=torch.bool, device=target_device
+    ).unsqueeze(1)
+    ract_last_decode_seed_tensor = torch.tensor(
+        ract_decode_seed_list, dtype=torch.int64, device=target_device
+    ).unsqueeze(1)
+    ract_decoded_tokens_tensor = torch.tensor(
+        ract_decoded_tokens_list, dtype=torch.int32, device=target_device
+    ).unsqueeze(1)
+    ract_context_tokens_tensor = torch.tensor(
+        ract_context_tokens_list, dtype=torch.int64, device=target_device
+    ).unsqueeze(1)
+    ract_simulator_actions_tensor = torch.tensor(
+        ract_simulator_actions_list, dtype=torch.int32, device=target_device
+    ).unsqueeze(1)
+    ract_decode_seconds_tensor = torch.tensor(
+        ract_decode_seconds_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    ract_env_seconds_tensor = torch.tensor(
+        ract_env_seconds_list, dtype=torch.float32, device=target_device
+    ).unsqueeze(1)
+    peak_memory = 0
+    if torch.cuda.is_available() and target_device.type == "cuda":
+        peak_memory = int(torch.cuda.max_memory_allocated(target_device))
+    ract_peak_memory_bytes_tensor = torch.full(
+        (len(running_states), 1),
+        peak_memory,
+        dtype=torch.int64,
+        device=target_device,
+    )
 
     state_action_il_loss_mask_list = [
         mask[: max_total_length] for mask in state_action_il_loss_mask_list
@@ -5012,6 +5495,16 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         0,
         max_total_length,
     ).to(target_device)
+    pac_anchor_candidate_mask_tensor = pad_2d_list_to_length(
+        [mask[:max_total_length] for mask in pac_anchor_candidate_mask_list],
+        0,
+        max_total_length,
+    ).to(target_device)[:, -config.response_length:]
+    if torch.any(
+        pac_anchor_candidate_mask_tensor.to(torch.bool)
+        & replay_prefix_mask_tensor[:, -config.response_length:].to(torch.bool)
+    ):
+        raise RuntimeError("PAC candidate tokens overlap replay prefix")
     
     non_tensors_dict = {}
     if processor is not None:
@@ -5145,6 +5638,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "state_action_il_steps": state_action_il_steps_tensor,
             "state_action_il_tokens": state_action_il_tokens_tensor,
             "state_action_il_active": state_action_il_active_tensor,
+            "pac_anchor_candidate_mask": pac_anchor_candidate_mask_tensor,
             "replay_prefix_tokens": replay_prefix_tokens_tensor,
             "rbs_is_sample": rbs_is_sample_tensor,
             "rbs_group_accepted": rbs_group_accepted_tensor,
@@ -5153,6 +5647,22 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "total_sampled_policy_tokens": total_sampled_policy_tokens_tensor,
             "dynamic_resample_rounds": dynamic_resample_rounds_tensor,
             "discarded_simulator_actions": discarded_simulator_actions_tensor,
+            "ract_prefix_mask": ract_prefix_mask_tensor,
+            "ract_cf_mask": ract_cf_mask_tensor,
+            "ract_tree_id": ract_tree_id_tensor,
+            "ract_child_id": ract_child_id_tensor,
+            "ract_branch_stratum": ract_branch_stratum_tensor,
+            "ract_branch_target_turn": ract_branch_target_turn_tensor,
+            "ract_branch_propensity": ract_branch_propensity_tensor,
+            "ract_branch_reached": ract_branch_reached_tensor,
+            "ract_valid": ract_valid_tensor,
+            "ract_last_decode_seed": ract_last_decode_seed_tensor,
+            "ract_decoded_tokens": ract_decoded_tokens_tensor,
+            "ract_context_tokens": ract_context_tokens_tensor,
+            "ract_simulator_actions": ract_simulator_actions_tensor,
+            "ract_decode_seconds": ract_decode_seconds_tensor,
+            "ract_env_seconds": ract_env_seconds_tensor,
+            "ract_peak_memory_bytes": ract_peak_memory_bytes_tensor,
             **extra_metric_tensors,
         },
         # non_tensors={"multi_modal_inputs": mm_input_list} if processor is not None else None
@@ -5467,6 +5977,9 @@ class ParallelVlnceEnv:
                         rbs_cfg.get("collect_trace", False)
                         or rbs_cfg.get("mining", {}).get("enable", False)
                         or rbs_cfg.get("online", {}).get("enable", False)
+                        or self.config.get("causal_ract", {}).get(
+                            "enable", False
+                        )
                     ),
                     strict_budget_enforcement=bool(
                         rbs_cfg.get("enable", False)

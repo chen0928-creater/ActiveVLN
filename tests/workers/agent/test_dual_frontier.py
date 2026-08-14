@@ -68,10 +68,11 @@ def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
             else (
                 2
                 if sampling_mode
-                in {"local_v2", "progressive_v3_1"}
+                in {"local_v2", "progressive_v3_1", "pac_v1"}
                 else 5
             )
         ),
+        exploration_slots=0 if sampling_mode == "pac_v1" else 1,
         expected_bin_counts=None,
     )
 
@@ -484,6 +485,67 @@ def test_progressive31_never_enables_a_third_frontier_slot(tmp_path):
     assert not any(
         role.startswith("progressive_frontier_hard_extra")
         for role in metadata["roles"]
+    )
+
+
+def test_pac_progress_and_completion_use_independent_evidence(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=23, sampling_mode="pac_v1"
+    )
+    report = None
+    for step in range(1, 22):
+        groups = []
+        for offset in range(4):
+            groups.append(
+                {
+                    "episode_id": step * 100 + offset,
+                    "frontier_role": "uniform",
+                    "length_bin": 0,
+                    "success_count": 0,
+                    "e_expand": 0.0,
+                    "e_expand_numerator": 0.0,
+                    "actor_tokens": 0.0,
+                    "sampled_tokens": 800.0,
+                    "simulator_actions": 80.0,
+                    "oracle_success_count": 3.0,
+                    "completion_failure_count": 3.0,
+                }
+            )
+        for offset in range(4):
+            groups.append(
+                {
+                    "episode_id": step * 100 + 10 + offset,
+                    "frontier_role": "uniform",
+                    "length_bin": 2,
+                    "success_count": 2,
+                    "e_expand": 0.4,
+                    "e_expand_numerator": 40.0,
+                    "actor_tokens": 100.0,
+                    "sampled_tokens": 1000.0,
+                    "simulator_actions": 100.0,
+                    "oracle_success_count": 2.0,
+                    "completion_failure_count": 0.0,
+                }
+            )
+        report = controller.observe_initial_groups(step=step, groups=groups)
+
+    assert report["controlled"]
+    assert report["pac"]["progress_bin"] == 2
+    # B0 has no mixed groups and therefore no expansion signal, but its
+    # oracle-success/task-failure evidence must still control the regression
+    # slot instead of being filtered out by the progress criterion.
+    assert report["pac"]["regression_bin"] == 0
+    assert 0 not in report["pac"]["progress_evidence_bins"]
+    assert 0 in report["pac"]["regression_evidence_bins"]
+
+    _, metadata = controller.sample_batch(step=22)
+    assert metadata["roles"].count("uniform") == 6
+    assert metadata["roles"].count("pac_progress_frontier") == 1
+    assert (
+        metadata["roles"].count(
+            "pac_behavioral_regression_completion"
+        )
+        == 1
     )
 
 

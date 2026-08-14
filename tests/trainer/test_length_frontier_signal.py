@@ -23,10 +23,14 @@ def test_successful_positive_advantage_signal_and_k0_retry_isolation():
             final_success = (
                 True if success_count == 0 else branch < success_count
             )
+            initial_success = branch < success_count
             info_rows.append(
                 {
                     "initial_normal_episode_id": episode_id,
                     "initial_normal_group_success_count": success_count,
+                    "initial_normal_group_oracle_success_count": success_count,
+                    "initial_normal_branch_task_success": initial_success,
+                    "initial_normal_branch_oracle_success": initial_success,
                     "initial_normal_length_bin": episode_id % 5,
                     "initial_normal_frontier_role": "uniform",
                     "task_success": final_success,

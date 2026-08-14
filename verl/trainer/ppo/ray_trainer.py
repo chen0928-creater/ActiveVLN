@@ -73,7 +73,13 @@ from vlnce_server.client import BatchEnvClient
 from vlnce_server.env_config import VLNCEEnvConfig
 from vlnce_server.replay import resolve_replay_turns
 from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
+from verl.trainer.ppo.causal_ract import (
+    FrozenRewardScale,
+    causal_ract_evidence_rows,
+    compute_causal_ract_advantage,
+)
 from tools.rbs.length_frontier import LengthFrontierController
+from tools.rbs.pac_anchor import PACAnchorMemory
 
 WorkerType = Type[Worker]
 
@@ -167,10 +173,15 @@ def _length_frontier_group_observations(
         roles = {
             str(info["initial_normal_frontier_role"]) for info in infos
         }
+        oracle_success_counts = {
+            int(info.get("initial_normal_group_oracle_success_count", 0))
+            for info in infos
+        }
         if (
             len(success_counts) != 1
             or len(length_bins) != 1
             or len(roles) != 1
+            or len(oracle_success_counts) != 1
         ):
             raise RuntimeError(
                 "initial metadata differs across balanced branches for "
@@ -179,6 +190,18 @@ def _length_frontier_group_observations(
         success_count = success_counts.pop()
         length_bin = length_bins.pop()
         frontier_role = roles.pop()
+        oracle_success_count = oracle_success_counts.pop()
+        completion_failure_count = sum(
+            int(bool(info.get("initial_normal_branch_oracle_success", False)))
+            and not bool(info.get("initial_normal_branch_task_success", False))
+            for info in infos
+        )
+        if completion_failure_count != oracle_success_count - success_count:
+            raise RuntimeError(
+                "frozen initial completion-gap metadata is inconsistent: "
+                f"episode={episode_id}, oracle={oracle_success_count}, "
+                f"success={success_count}, gap={completion_failure_count}"
+            )
 
         group_mask = response_mask[indices]
         actor_tokens = float(group_mask.sum().item())
@@ -281,6 +304,12 @@ def _length_frontier_group_observations(
                 "actor_tokens": actor_tokens,
                 "sampled_tokens": sampled_tokens,
                 "simulator_actions": discarded_actions + final_actions,
+                "oracle_success_count": oracle_success_count,
+                "completion_failure_count": completion_failure_count,
+                "cost_aware_progress": (
+                    e_expand_numerator
+                    / max(1.0, discarded_actions + final_actions)
+                ),
                 "reward_std": max(0.0, reward_std),
             }
         )
@@ -583,6 +612,17 @@ class RayPPOTrainer:
         self.device_name = device_name
         self.validation_generations_logger = ValidationGenerationsLogger()
 
+        self.causal_ract_reward_scale = None
+        causal_ract_cfg = self.config.algorithm.get("causal_ract", {})
+        if bool(causal_ract_cfg.get("enable", False)):
+            self.causal_ract_reward_scale = FrozenRewardScale(
+                window_steps=int(causal_ract_cfg.get("scale_window_steps", 20)),
+                min_scale=float(causal_ract_cfg.get("min_reward_scale", 1.0)),
+                initial_scale=float(
+                    causal_ract_cfg.get("initial_reward_scale", 7.5)
+                ),
+            )
+
         # if ref_in_actor is True, the reference policy will be actor without lora applied
         self.ref_in_actor = config.actor_rollout_ref.model.get("lora_rank", 0) > 0
 
@@ -611,6 +651,69 @@ class RayPPOTrainer:
 
     def _validate_config(self):
         config = self.config
+        causal_ract_cfg = config.algorithm.get("causal_ract", {})
+        algorithm_ract = bool(causal_ract_cfg.get("enable", False))
+        agent_ract = bool(
+            config.actor_rollout_ref.rollout.agent.get(
+                "causal_ract", {}
+            ).get("enable", False)
+        )
+        if algorithm_ract != agent_ract:
+            raise ValueError(
+                "algorithm.causal_ract.enable and agent.causal_ract.enable "
+                "must be changed together"
+            )
+        if algorithm_ract:
+            agent_cfg = config.actor_rollout_ref.rollout.agent
+            incompatible = {
+                "data.length_frontier": bool(
+                    config.data.get("length_frontier", {}).get("enable", False)
+                ),
+                "algorithm.pac_anchor": bool(
+                    config.algorithm.get("pac_anchor", {}).get("enable", False)
+                ),
+                "actor.pac_anchor_loss": bool(
+                    config.actor_rollout_ref.actor.get(
+                        "pac_anchor_loss", {}
+                    ).get("enable", False)
+                ),
+                "agent.dynamic_sampling": bool(
+                    agent_cfg.get("enable_dynamic_sampling", False)
+                ),
+                "agent.recovery_sampling": bool(
+                    agent_cfg.get("recovery_sampling", {}).get("enable", False)
+                ),
+                "agent.rbs": bool(
+                    agent_cfg.get("rbs", {}).get("enable", False)
+                ),
+                "agent.state_action_imitation": bool(
+                    agent_cfg.get("state_action_imitation", {}).get(
+                        "enable", False
+                    )
+                ),
+            }
+            active = [name for name, enabled in incompatible.items() if enabled]
+            if active:
+                raise ValueError(
+                    "Causal-RACT must run without other interventions: "
+                    + ", ".join(active)
+                )
+            if int(config.actor_rollout_ref.rollout.n) != 4:
+                raise ValueError("Causal-RACT v1 requires rollout.n=4")
+            if config.algorithm.adv_estimator != AdvantageEstimator.GRPO:
+                raise ValueError("Causal-RACT v1 requires the GRPO trainer path")
+            if bool(config.algorithm.use_kl_in_reward):
+                raise ValueError(
+                    "Causal-RACT raw-return LOO forbids KL inside the reward"
+                )
+            if str(
+                config.actor_rollout_ref.actor.policy_loss.get(
+                    "loss_mode", "vanilla"
+                )
+            ) != "vanilla":
+                raise ValueError(
+                    "Causal-RACT v1 diagnostics require the vanilla clipped PPO loss"
+                )
         # number of GPUs total
         n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
         if config.actor_rollout_ref.actor.strategy == "megatron":
@@ -1007,6 +1110,72 @@ class RayPPOTrainer:
                 "[Length Frontier] enabled: mode="
                 f"{self.length_frontier_controller.sampling_mode}, raw GT bins="
                 f"{[len(v) for v in self.length_frontier_controller.indices_by_bin]}"
+            )
+
+        self.pac_anchor_memory = None
+        pac_anchor_cfg = self.config.algorithm.get("pac_anchor", {})
+        if bool(pac_anchor_cfg.get("enable", False)):
+            if self.length_frontier_controller is None:
+                raise RuntimeError(
+                    "PAC-GRPO requires the checkpointable episode sampler"
+                )
+            if not bool(
+                self.config.actor_rollout_ref.actor.get(
+                    "pac_anchor_loss", {}
+                ).get("enable", False)
+            ):
+                raise RuntimeError(
+                    "algorithm.pac_anchor and actor PAC loss must be enabled together"
+                )
+            if bool(
+                self.config.actor_rollout_ref.actor.get(
+                    "use_dynamic_bsz", False
+                )
+            ):
+                raise RuntimeError(
+                    "PAC-v1 requires fixed actor micro-batches so every FSDP "
+                    "rank enters the anchor forward at the same collective point"
+                )
+            if bool(
+                self.config.actor_rollout_ref.actor.get("shuffle", False)
+            ):
+                raise RuntimeError(
+                    "PAC-v1 requires deterministic PPO mini-batch order"
+                )
+            if int(
+                self.config.actor_rollout_ref.actor.get(
+                    "ulysses_sequence_parallel_size", 1
+                )
+            ) != 1:
+                raise RuntimeError(
+                    "PAC-v1 has only been validated with sequence parallel "
+                    "size 1; anchor row placement must not be guessed for "
+                    "sequence-parallel shards"
+                )
+            self.pac_anchor_memory = PACAnchorMemory(
+                seed=int(pac_anchor_cfg.get("seed", self.config.data.seed)),
+                capacity=int(pac_anchor_cfg.get("capacity", 16)),
+                margin_nats=float(pac_anchor_cfg.get("margin_nats", 0.02)),
+                dual_init=float(pac_anchor_cfg.get("dual_init", 0.05)),
+                dual_lr=float(pac_anchor_cfg.get("dual_lr", 0.02)),
+                dual_max=float(pac_anchor_cfg.get("dual_max", 0.50)),
+                target_violation=float(
+                    pac_anchor_cfg.get("target_violation", 0.005)
+                ),
+                warmup_steps=int(pac_anchor_cfg.get("warmup_steps", 2)),
+                max_per_scene=int(pac_anchor_cfg.get("max_per_scene", 2)),
+                prefer_length_bins=tuple(
+                    int(value)
+                    for value in pac_anchor_cfg.get(
+                        "prefer_length_bins", [0, 1, 2, 3, 4]
+                    )
+                ),
+            )
+            print(
+                "[PAC Anchor] enabled: capacity="
+                f"{self.pac_anchor_memory.capacity}, margin="
+                f"{self.pac_anchor_memory.margin_nats}, dual_init="
+                f"{self.pac_anchor_memory.dual_lambda}"
             )
 
         try:
@@ -1472,6 +1641,32 @@ class RayPPOTrainer:
                 os.fsync(handle.fileno())
             os.replace(temporary_frontier_path, frontier_path)
 
+        if self.pac_anchor_memory is not None:
+            pac_anchor_path = os.path.join(
+                local_global_step_folder, "pac_anchor.pt"
+            )
+            temporary_pac_anchor_path = f"{pac_anchor_path}.tmp"
+            torch.save(
+                self.pac_anchor_memory.state_dict(),
+                temporary_pac_anchor_path,
+            )
+            with open(temporary_pac_anchor_path, "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary_pac_anchor_path, pac_anchor_path)
+
+        if self.causal_ract_reward_scale is not None:
+            ract_state_path = os.path.join(
+                local_global_step_folder, "causal_ract.pt"
+            )
+            temporary_ract_state_path = f"{ract_state_path}.tmp"
+            torch.save(
+                self.causal_ract_reward_scale.state_dict(),
+                temporary_ract_state_path,
+            )
+            with open(temporary_ract_state_path, "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary_ract_state_path, ract_state_path)
+
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(
             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
@@ -1603,6 +1798,49 @@ class RayPPOTrainer:
                 "[Length Frontier] restored algorithm state from "
                 f"{frontier_path}"
             )
+        if self.pac_anchor_memory is not None:
+            pac_anchor_path = os.path.join(
+                global_step_folder, "pac_anchor.pt"
+            )
+            if not os.path.isfile(pac_anchor_path):
+                raise RuntimeError(
+                    "PAC resume checkpoint lacks anchor memory: "
+                    f"{pac_anchor_path}"
+                )
+            self.pac_anchor_memory.load_state_dict(
+                torch.load(pac_anchor_path, weights_only=False)
+            )
+            print(
+                "[PAC Anchor] restored algorithm state from "
+                f"{pac_anchor_path}"
+            )
+        if self.causal_ract_reward_scale is not None:
+            ract_state_path = os.path.join(
+                global_step_folder, "causal_ract.pt"
+            )
+            if os.path.isfile(ract_state_path):
+                self.causal_ract_reward_scale.load_state_dict(
+                    torch.load(ract_state_path, weights_only=False)
+                )
+                print(
+                    "[Causal-RACT] restored frozen reward-scale state from "
+                    f"{ract_state_path}"
+                )
+            elif not bool(
+                self.config.algorithm.get("causal_ract", {}).get(
+                    "allow_bootstrap_on_missing_state", False
+                )
+            ):
+                raise RuntimeError(
+                    "Causal-RACT resume checkpoint lacks algorithm state: "
+                    f"{ract_state_path}. Set allow_bootstrap_on_missing_state "
+                    "only for the first fork from a non-RACT checkpoint."
+                )
+            else:
+                print(
+                    "[Causal-RACT] bootstrapping reward scale for first fork "
+                    f"from non-RACT checkpoint {global_step_folder}"
+                )
 
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen"):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
@@ -2162,6 +2400,17 @@ class RayPPOTrainer:
                         entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
                         old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
                         metrics.update(old_log_prob_metrics)
+                        if self.causal_ract_reward_scale is not None:
+                            ract_response_mask = batch.batch[
+                                "response_mask"
+                            ].to(entropys.dtype)
+                            ract_token_count = ract_response_mask.sum(
+                                dim=-1
+                            ).clamp_min(1.0)
+                            batch.batch["ract_entropy_mean"] = (
+                                (entropys * ract_response_mask).sum(dim=-1)
+                                / ract_token_count
+                            ).unsqueeze(-1)
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
 
@@ -2230,16 +2479,106 @@ class RayPPOTrainer:
                             "norm_adv_by_std_in_grpo", True
                         )  # GRPO adv normalization factor
 
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            gamma=self.config.algorithm.gamma,
-                            lam=self.config.algorithm.lam,
-                            num_repeat=self.config.actor_rollout_ref.rollout.n,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
-                            config=self.config.algorithm,
-                        )
+                        if self.causal_ract_reward_scale is not None:
+                            frozen_scale = self.causal_ract_reward_scale.scale
+                            batch, ract_metrics, ract_returns = (
+                                compute_causal_ract_advantage(
+                                    batch,
+                                    reward_scale=frozen_scale,
+                                )
+                            )
+                            metrics.update(ract_metrics)
+                            scale_window_completed = (
+                                self.causal_ract_reward_scale.observe(
+                                    ract_returns,
+                                    step=self.global_steps,
+                                )
+                            )
+                            metrics.update(
+                                {
+                                    "ract/next_reward_scale": (
+                                        self.causal_ract_reward_scale.scale
+                                    ),
+                                    "ract/scale_window_completed": float(
+                                        scale_window_completed
+                                    ),
+                                    "ract/simulator_actions": float(
+                                        batch.batch[
+                                            "ract_simulator_actions"
+                                        ].sum().item()
+                                    ),
+                                    "ract/decoded_tokens": float(
+                                        batch.batch[
+                                            "ract_decoded_tokens"
+                                        ].sum().item()
+                                    ),
+                                    "ract/context_tokens": float(
+                                        batch.batch[
+                                            "ract_context_tokens"
+                                        ].sum().item()
+                                    ),
+                                    "ract/decode_seconds": float(
+                                        batch.batch[
+                                            "ract_decode_seconds"
+                                        ].sum().item()
+                                    ),
+                                    "ract/env_seconds": float(
+                                        batch.batch[
+                                            "ract_env_seconds"
+                                        ].sum().item()
+                                    ),
+                                    "ract/peak_memory_bytes": float(
+                                        batch.batch[
+                                            "ract_peak_memory_bytes"
+                                        ].max().item()
+                                    ),
+                                }
+                            )
+                            evidence_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "causal_ract_evidence.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            evidence_payload = {
+                                "step": int(self.global_steps),
+                                "frozen_reward_scale": float(frozen_scale),
+                                "next_reward_scale": float(
+                                    self.causal_ract_reward_scale.scale
+                                ),
+                                "metrics": {
+                                    key: float(value)
+                                    for key, value in ract_metrics.items()
+                                },
+                                "rows": causal_ract_evidence_rows(
+                                    batch, step=self.global_steps
+                                ),
+                            }
+                            with open(evidence_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        evidence_payload,
+                                        sort_keys=True,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                        else:
+                            batch = compute_advantage(
+                                batch,
+                                adv_estimator=self.config.algorithm.adv_estimator,
+                                gamma=self.config.algorithm.gamma,
+                                lam=self.config.algorithm.lam,
+                                num_repeat=self.config.actor_rollout_ref.rollout.n,
+                                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                                multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
+                                config=self.config.algorithm,
+                            )
+                        frontier_observations = []
                         if self.length_frontier_controller is not None:
                             frontier_observations = (
                                 _length_frontier_group_observations(
@@ -2397,6 +2736,43 @@ class RayPPOTrainer:
                                 handle.flush()
                                 os.fsync(handle.fileno())
 
+                        pac_added_anchors = []
+                        pac_attachment = None
+                        if self.pac_anchor_memory is not None:
+                            pac_added_anchors = (
+                                self.pac_anchor_memory.observe_successes(
+                                    batch, step=self.global_steps
+                                )
+                            )
+                            pac_attachment = self.pac_anchor_memory.attach(
+                                batch,
+                                step=self.global_steps,
+                                dp_world_size=self.actor_rollout_wg.world_size,
+                                local_mini_batch_size=int(
+                                    self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+                                )
+                                * int(self.config.actor_rollout_ref.rollout.n)
+                                // int(self.actor_rollout_wg.world_size),
+                            )
+                            metrics.update(
+                                {
+                                    "pac_anchor/memory_size": float(
+                                        pac_attachment["memory_size"]
+                                    ),
+                                    "pac_anchor/new_anchors": float(
+                                        len(pac_added_anchors)
+                                    ),
+                                    "pac_anchor/effective_lambda": float(
+                                        pac_attachment["effective_lambda"]
+                                    ),
+                                    "pac_anchor/forward_tokens": float(
+                                        pac_attachment[
+                                            "total_anchor_forward_tokens"
+                                        ]
+                                    ),
+                                }
+                            )
+
                     # update critic
                     if self.use_critic:
                         with marked_timer("update_critic", timing_raw, color="pink"):
@@ -2412,6 +2788,53 @@ class RayPPOTrainer:
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                        if self.pac_anchor_memory is not None:
+                            pac_report = (
+                                self.pac_anchor_memory.observe_actor_metrics(
+                                    step=self.global_steps,
+                                    actor_metrics=actor_output_metrics,
+                                )
+                            )
+                            metrics.update(
+                                {
+                                    "pac_anchor/drift": pac_report["drift"],
+                                    "pac_anchor/violation": pac_report[
+                                        "violation"
+                                    ],
+                                    "pac_anchor/drift_p80": pac_report[
+                                        "drift_p80"
+                                    ],
+                                    "pac_anchor/drift_max": pac_report[
+                                        "drift_max"
+                                    ],
+                                    "pac_anchor/dual_lambda": pac_report[
+                                        "dual_lambda_after"
+                                    ],
+                                }
+                            )
+                            pac_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "pac_mechanism.jsonl",
+                            )
+                            with open(pac_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": self.global_steps,
+                                            "attachment": pac_attachment,
+                                            "new_anchors": pac_added_anchors,
+                                            "anchor_report": pac_report,
+                                            "anchor_inventory": (
+                                                self.pac_anchor_memory.evidence_rows()
+                                            ),
+                                            "initial_groups": frontier_observations,
+                                        },
+                                        sort_keys=True,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
 
                     # Log rollout generations if enabled
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)

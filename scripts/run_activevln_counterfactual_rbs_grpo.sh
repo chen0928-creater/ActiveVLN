@@ -46,14 +46,16 @@ RBS_MIN_REMAINING_ACTIONS=${RBS_MIN_REMAINING_ACTIONS:-20}
 RBS_MIN_REMAINING_TURNS=${RBS_MIN_REMAINING_TURNS:-8}
 ROLLOUT_GPU_MEMORY_UTILIZATION=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.42}
 
-if [[ "${FULL_TRAINING_STEPS}" != "350" ]]; then
-  echo "The formal C-RBS contract fixes FULL_TRAINING_STEPS=350." >&2
+if [[ "${FULL_TRAINING_STEPS}" != "100" \
+   && "${FULL_TRAINING_STEPS}" != "350" ]]; then
+  echo "Formal runs support a 100-step post-RL intervention or the original 350-step SFT schedule." >&2
   exit 2
 fi
 if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
-   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -154,6 +156,11 @@ if [[ -n "${RESUME_FROM_PATH}" ]]; then
         exit 1
       fi
     done
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       && ! -f "${RESUME_FROM_PATH}/pac_anchor.pt" ]]; then
+      echo "Incomplete PAC resume state: ${RESUME_FROM_PATH}/pac_anchor.pt" >&2
+      exit 1
+    fi
     mkdir -p "${METHOD_STATE_DIR}"
     "${PYTHON}" - \
       "${RESUME_FROM_PATH}/method_state" \
@@ -247,7 +254,12 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
 else
   echo "method=Counterfactual Budget-Preserving RBS (C)"
 fi
-echo "initial_model=${MODEL_PATH} (SFT; no SFT/expert loss)"
+echo "initial_model=${MODEL_PATH} (checkpoint weights; no SFT/expert loss)"
+if [[ -n "${RESUME_FROM_PATH}" ]]; then
+  echo "optimizer_initialization=restored_from_full_training_checkpoint"
+else
+  echo "optimizer_initialization=fresh_for_this_training_schedule"
+fi
 echo "official_normal_budget=min(2*GT,120),turns=40,retries=2"
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "AMR_group=4 current-policy new suffixes; no historical anchor"
@@ -280,7 +292,8 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.sampling_mode=${LENGTH_FRONTIER_MODE}"
     "data.length_frontier.min_frontier_slots=2"
     "data.length_frontier.max_frontier_slots=${LENGTH_FRONTIER_MAX_SLOTS}"
-    "data.length_frontier.exploration_slots=1"
+    "data.length_frontier.exploration_slots=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 1)"
+    "data.length_frontier.warmup_steps=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 20)"
     "data.length_frontier.progressive_history_steps=50"
     "data.length_frontier.progressive_min_groups=20"
     "data.length_frontier.progressive_min_mixed_groups=5"
@@ -316,6 +329,20 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_actions=4"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_turns=2"
   )
+  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+    DUAL_FRONTIER_OVERRIDES+=(
+      "algorithm.pac_anchor.enable=true"
+      "algorithm.pac_anchor.seed=${SEED}"
+      "algorithm.pac_anchor.capacity=${PAC_ANCHOR_CAPACITY:-16}"
+      "algorithm.pac_anchor.margin_nats=${PAC_ANCHOR_MARGIN_NATS:-0.02}"
+      "algorithm.pac_anchor.dual_init=${PAC_ANCHOR_DUAL_INIT:-0.05}"
+      "algorithm.pac_anchor.dual_lr=${PAC_ANCHOR_DUAL_LR:-0.02}"
+      "algorithm.pac_anchor.dual_max=${PAC_ANCHOR_DUAL_MAX:-0.50}"
+      "algorithm.pac_anchor.target_violation=${PAC_ANCHOR_TARGET_VIOLATION:-0.005}"
+      "algorithm.pac_anchor.warmup_steps=${PAC_ANCHOR_WARMUP_STEPS:-2}"
+      "actor_rollout_ref.actor.pac_anchor_loss.enable=true"
+    )
+  fi
 fi
 
 "${PYTHON}" -m verl.trainer.main_ppo \
@@ -382,6 +409,11 @@ fi
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   if [[ ! -f "${CHECKPOINT}/length_frontier.pt" ]]; then
     echo "Dual-frontier checkpoint lacks length controller state." >&2
+    exit 1
+  fi
+  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+     && ! -f "${CHECKPOINT}/pac_anchor.pt" ]]; then
+    echo "PAC checkpoint lacks anchor-memory state." >&2
     exit 1
   fi
   "${PYTHON}" - \

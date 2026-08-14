@@ -103,6 +103,7 @@ class LengthFrontierController:
 
     schema_version = "activevln.length_frontier.v3"
     progressive31_schema_version = "activevln.length_frontier.v3.1"
+    pac_schema_version = "activevln.length_frontier.pac_v1"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -192,10 +193,11 @@ class LengthFrontierController:
             "local_v2",
             "progressive_v3",
             "progressive_v3_1",
+            "pac_v1",
         }:
             raise ValueError(
                 "length-frontier sampling_mode must be global_v1, local_v2, "
-                "progressive_v3, or progressive_v3_1"
+                "progressive_v3, progressive_v3_1, or pac_v1"
             )
         if self.sampling_mode == "local_v2" and (
             self.min_frontier_slots != 2
@@ -223,6 +225,15 @@ class LengthFrontierController:
             raise ValueError(
                 "progressive_v3_1 freezes the 8-group layout at "
                 "5 uniform + 1 main + 1 harder probe + 1 coverage"
+            )
+        if self.sampling_mode == "pac_v1" and (
+            self.min_frontier_slots != 2
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 0
+        ):
+            raise ValueError(
+                "pac_v1 freezes the 8-group layout at "
+                "6 uniform + 1 cost-aware progress + 1 regression/completion"
             )
         self.progressive_history_steps = int(progressive_history_steps)
         self.progressive_min_groups = int(progressive_min_groups)
@@ -458,6 +469,14 @@ class LengthFrontierController:
                     "fixed_frontier_slots": 2,
                 }
             )
+        elif self.sampling_mode == "pac_v1":
+            config.update(
+                {
+                    "signal": "positive_advantage_squared_per_simulator_action",
+                    "layout": "6_uniform+1_progress+1_regression_completion",
+                    "fixed_frontier_slots": 2,
+                }
+            )
         return config
 
     def _bootstrap_interval(
@@ -566,6 +585,7 @@ class LengthFrontierController:
             progress_values = []
             acquisition_values = []
             expand_values = []
+            cost_aware_progress_values = []
             for observation in observations:
                 success_count = int(observation["success_count"])
                 counts[success_count] += 1
@@ -578,6 +598,9 @@ class LengthFrontierController:
                 expand_values.append(
                     float(observation.get("e_expand", 0.0))
                 )
+                cost_aware_progress_values.append(
+                    float(observation.get("cost_aware_progress", 0.0))
+                )
             progress_lcb, progress_ucb = self._bootstrap_interval(
                 progress_values
             )
@@ -586,6 +609,9 @@ class LengthFrontierController:
             )
             expand_lcb, expand_ucb = self._bootstrap_interval(
                 expand_values
+            )
+            cost_progress_lcb, cost_progress_ucb = self._bootstrap_interval(
+                cost_aware_progress_values
             )
             metrics = outcome_metrics(counts)
             recent_count = len(observations)
@@ -630,6 +656,23 @@ class LengthFrontierController:
                     ),
                     "e_expand_lcb": expand_lcb,
                     "e_expand_ucb": expand_ucb,
+                    "mean_cost_aware_progress": (
+                        sum(cost_aware_progress_values)
+                        / len(cost_aware_progress_values)
+                        if cost_aware_progress_values
+                        else 0.0
+                    ),
+                    "cost_aware_progress_lcb": cost_progress_lcb,
+                    "cost_aware_progress_ucb": cost_progress_ucb,
+                    "mean_oracle_success_count": mean_field(
+                        "oracle_success_count"
+                    ),
+                    "mean_completion_failure_count": mean_field(
+                        "completion_failure_count"
+                    ),
+                    "completion_failure_rate": (
+                        mean_field("completion_failure_count") / 4.0
+                    ),
                     "sum_e_expand_numerator": sum(
                         float(
                             observation.get(
@@ -668,6 +711,84 @@ class LengthFrontierController:
                 }
             )
         return rows
+
+    def _update_pac_controller(self, *, step: int) -> dict[str, Any]:
+        """Select one acquisition bin and one behavioral-regression bin.
+
+        Main progress is conservative (bootstrap LCB) and cost-aware.  The
+        regression/completion slot is intentionally different: it targets the
+        observed oracle-success/task-failure gap, with B0/B1 as the deterministic
+        cold-start prior supported by the full-1839 error analysis.
+        """
+
+        stats = self._progressive_bin_statistics()
+        progress_evidence = [
+            row for row in stats if bool(row["evidence_ready"])
+        ]
+        regression_evidence = [
+            row
+            for row in stats
+            if int(row["recent_group_count"])
+            >= self.progressive_min_groups
+        ]
+        if progress_evidence:
+            progress_bin = int(
+                max(
+                    progress_evidence,
+                    key=lambda row: (
+                        float(row["cost_aware_progress_lcb"]),
+                        float(row["mean_cost_aware_progress"]),
+                        -int(row["length_bin"]),
+                    ),
+                )["length_bin"]
+            )
+        else:
+            progress_bin = 2
+
+        if regression_evidence:
+            regression_bin = int(
+                max(
+                    regression_evidence,
+                    key=lambda row: (
+                        float(row["completion_failure_rate"]),
+                        int(row["length_bin"] in {0, 1}),
+                        -int(row["length_bin"]),
+                    ),
+                )["length_bin"]
+            )
+        else:
+            regression_bin = 0
+
+        if progress_evidence and regression_evidence:
+            reason = "observed_cost_and_completion_evidence"
+        elif progress_evidence:
+            reason = "observed_cost_with_B0_completion_prior"
+        elif regression_evidence:
+            reason = "B2_progress_prior_with_observed_completion_evidence"
+        else:
+            reason = "cold_start_B2_progress_B0_completion_prior"
+        report = {
+            "step": int(step),
+            "frontier_level": progress_bin,
+            "frontier_name": LENGTH_BIN_NAMES[progress_bin],
+            "probe_bin": regression_bin,
+            "probe_name": LENGTH_BIN_NAMES[regression_bin],
+            "probe_reason": reason,
+            "progress_bin": progress_bin,
+            "regression_bin": regression_bin,
+            "progress_evidence_bins": [
+                int(row["length_bin"]) for row in progress_evidence
+            ],
+            "regression_evidence_bins": [
+                int(row["length_bin"]) for row in regression_evidence
+            ],
+            "frontier_slots": 2,
+            "role_efficiency": self._progressive_role_efficiency(),
+            "bins": stats,
+        }
+        self.frontier_level = progress_bin
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
 
     @staticmethod
     def _progressive_candidate_ready(
@@ -1165,7 +1286,7 @@ class LengthFrontierController:
                 observation.get("success_count", observation.get("K"))
             )
             if (
-                self.sampling_mode == "progressive_v3_1"
+                self.sampling_mode in {"progressive_v3_1", "pac_v1"}
                 and 0 < success_count < 4
                 and (
                     "e_expand" not in observation
@@ -1187,8 +1308,17 @@ class LengthFrontierController:
                     "sampled_tokens",
                     "simulator_actions",
                     "reward_std",
+                    "oracle_success_count",
+                    "completion_failure_count",
                 )
             }
+            values["cost_aware_progress"] = float(
+                observation.get(
+                    "cost_aware_progress",
+                    values["e_expand_numerator"]
+                    / max(1.0, values["simulator_actions"]),
+                )
+            )
             episode_id = int(observation.get("episode_id", -1))
             frontier_role = str(
                 observation.get("frontier_role", "unknown")
@@ -1209,6 +1339,9 @@ class LengthFrontierController:
                 "sampled_tokens": 0.0,
                 "simulator_actions": 0.0,
                 "reward_std": 0.0,
+                "oracle_success_count": 0.0,
+                "completion_failure_count": 0.0,
+                "cost_aware_progress": 0.0,
             }
             episode_id = -1
             frontier_role = "unknown"
@@ -1519,7 +1652,7 @@ class LengthFrontierController:
                 self.bin_visit_counts[metadata["length_bin"]] += 1
                 roles.append(role)
                 if role.startswith(
-                    ("local_frontier", "progressive_frontier")
+                    ("local_frontier", "progressive_frontier", "pac_")
                 ):
                     self.frontier_visit_counts[metadata["length_bin"]] += 1
                 return
@@ -1588,6 +1721,63 @@ class LengthFrontierController:
             )
             allocation = tuple(
                 chosen_frontier_bins.count(length_bin)
+                for length_bin in range(5)
+            )
+        elif self.sampling_mode == "pac_v1":
+            if self.progressive_last_report is None:
+                planned_progress = 2
+                planned_regression = 0
+                pac_reason = "cold_start_B2_progress_B0_completion_prior"
+            else:
+                planned_progress = int(
+                    self.progressive_last_report["progress_bin"]
+                )
+                planned_regression = int(
+                    self.progressive_last_report["regression_bin"]
+                )
+                pac_reason = str(
+                    self.progressive_last_report["probe_reason"]
+                )
+
+            def pac_fallbacks(length_bin: int) -> list[int]:
+                return sorted(
+                    range(5),
+                    key=lambda candidate: (
+                        abs(candidate - int(length_bin)),
+                        candidate,
+                    ),
+                )
+
+            choose_from_bins(
+                pac_fallbacks(planned_progress),
+                "pac_progress_frontier",
+            )
+            actual_progress = int(
+                self.index_metadata[selected[-1]]["length_bin"]
+            )
+            regression_order = [
+                value
+                for value in pac_fallbacks(planned_regression)
+                if value != actual_progress
+            ]
+            regression_order.extend(
+                value
+                for value in pac_fallbacks(planned_regression)
+                if value not in regression_order
+            )
+            choose_from_bins(
+                regression_order,
+                "pac_behavioral_regression_completion",
+            )
+            actual_regression = int(
+                self.index_metadata[selected[-1]]["length_bin"]
+            )
+            for _ in range(6):
+                choose_from_bins(
+                    self._choose_uniform_bin(bin_counts), "uniform"
+                )
+            allocation = tuple(
+                [actual_progress, actual_regression].count(length_bin)
                 for length_bin in range(5)
             )
         else:
@@ -1728,6 +1918,15 @@ class LengthFrontierController:
                 "rollback_counter": self.rollback_counter,
                 "cooldown_until": self.cooldown_until,
             }
+        elif self.sampling_mode == "pac_v1":
+            metadata["pac"] = {
+                "planned_progress_bin": planned_progress,
+                "planned_regression_bin": planned_regression,
+                "actual_progress_bin": actual_progress,
+                "actual_regression_bin": actual_regression,
+                "reason": pac_reason,
+                "uniform_slots": 6,
+            }
         self.last_sample = metadata
         return selected, metadata
 
@@ -1816,6 +2015,7 @@ class LengthFrontierController:
         if self.sampling_mode in {
             "progressive_v3",
             "progressive_v3_1",
+            "pac_v1",
         }:
             self.progressive_history.extend(progressive_observations)
 
@@ -1840,6 +2040,25 @@ class LengthFrontierController:
                 self.control_history.append(json.loads(json.dumps(report)))
             # Local v2 intentionally records R/D/A but never feeds them back
             # into the number of slots or the loss.
+            report["frontier_slots"] = 2
+            return report
+        if self.sampling_mode == "pac_v1":
+            should_control = bool(
+                self.progressive_last_report is None
+                or (
+                    step - self.last_control_step >= self.controller_period
+                    and len(self.window_steps) == self.controller_period
+                )
+            )
+            if should_control:
+                pac_report = self._update_pac_controller(step=step)
+                self.last_control_step = step
+                report["controlled"] = True
+                report["pac"] = pac_report
+                self.control_history.append(json.loads(json.dumps(report)))
+            else:
+                report["pac"] = self.progressive_last_report
+            self.frontier_slots = 2
             report["frontier_slots"] = 2
             return report
         if self.sampling_mode in {
@@ -1955,9 +2174,13 @@ class LengthFrontierController:
     def state_dict(self) -> dict[str, Any]:
         return {
             "schema_version": (
-                self.progressive31_schema_version
-                if self.sampling_mode == "progressive_v3_1"
-                else self.schema_version
+                self.pac_schema_version
+                if self.sampling_mode == "pac_v1"
+                else (
+                    self.progressive31_schema_version
+                    if self.sampling_mode == "progressive_v3_1"
+                    else self.schema_version
+                )
             ),
             "sampling_mode": self.sampling_mode,
             "dataset_fingerprint": self.dataset_fingerprint,
@@ -1998,6 +2221,7 @@ class LengthFrontierController:
         if state_schema not in {
             self.schema_version,
             self.progressive31_schema_version,
+            self.pac_schema_version,
             self.local_schema_version,
             self.legacy_schema_version,
         }:
@@ -2008,6 +2232,7 @@ class LengthFrontierController:
         if state_schema in {
             self.schema_version,
             self.progressive31_schema_version,
+            self.pac_schema_version,
             self.local_schema_version,
         } and saved_mode != self.sampling_mode:
             raise RuntimeError(
@@ -2025,7 +2250,7 @@ class LengthFrontierController:
         if (
             state_schema == self.local_schema_version
             and self.sampling_mode
-            in {"progressive_v3", "progressive_v3_1"}
+            in {"progressive_v3", "progressive_v3_1", "pac_v1"}
         ):
             raise RuntimeError(
                 "local_v2 state must be explicitly migrated before starting "
@@ -2039,11 +2264,11 @@ class LengthFrontierController:
         ]
         self.frontier_slots = int(state["frontier_slots"])
         if (
-            self.sampling_mode == "progressive_v3_1"
+            self.sampling_mode in {"progressive_v3_1", "pac_v1"}
             and self.frontier_slots != 2
         ):
             raise RuntimeError(
-                "progressive_v3_1 state must contain exactly two frontier slots"
+                f"{self.sampling_mode} state must contain exactly two frontier slots"
             )
         self.bin_visit_counts = [
             int(value) for value in state["bin_visit_counts"]
@@ -2071,6 +2296,7 @@ class LengthFrontierController:
         if self.sampling_mode in {
             "progressive_v3",
             "progressive_v3_1",
+            "pac_v1",
         }:
             saved_config = state.get("progressive_config")
             if saved_config != self._progressive_config():
@@ -2102,7 +2328,11 @@ class LengthFrontierController:
                     state.get("cooldown_until", -1)
                 )
                 self.progressive_last_report = None
-                if self.sampling_mode == "progressive_v3_1":
+                if self.sampling_mode == "pac_v1":
+                    self._update_pac_controller(
+                        step=self.last_control_step
+                    )
+                elif self.sampling_mode == "progressive_v3_1":
                     self._update_progressive31_controller(
                         step=self.last_control_step
                     )

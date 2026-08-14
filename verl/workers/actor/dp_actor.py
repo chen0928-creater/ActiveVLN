@@ -402,7 +402,45 @@ class DataParallelPPOActor(BasePPOActor):
             "action_mask",
             "replay_prefix_mask",
             "state_action_il_loss_mask",
+            "ract_prefix_mask",
+            "ract_cf_mask",
         ]
+        pac_anchor_cfg = self.config.get("pac_anchor_loss", {})
+        pac_anchor_enabled = bool(pac_anchor_cfg.get("enable", False))
+        pac_anchor_tensor_keys = [
+            "pac_anchor_input_ids",
+            "pac_anchor_attention_mask",
+            "pac_anchor_position_ids",
+            "pac_anchor_responses",
+            "pac_anchor_loss_mask",
+            "pac_anchor_ref_log_probs",
+            "pac_anchor_present",
+            "pac_anchor_lambda",
+            "pac_anchor_margin",
+            "pac_anchor_id",
+        ]
+        if pac_anchor_enabled:
+            missing = [key for key in pac_anchor_tensor_keys if key not in data.batch]
+            if missing:
+                raise RuntimeError(f"PAC actor batch is missing keys: {missing}")
+            present_count = int(data.batch["pac_anchor_present"].sum().item())
+            local_batch_size = int(data.batch.batch_size[0])
+            mini_batch_size = int(self.config.ppo_mini_batch_size)
+            if local_batch_size % mini_batch_size != 0:
+                raise RuntimeError(
+                    "PAC actor shard is not divisible by PPO mini-batch size: "
+                    f"local={local_batch_size}, mini={mini_batch_size}"
+                )
+            expected_present = local_batch_size // mini_batch_size
+            if present_count not in {0, expected_present}:
+                raise RuntimeError(
+                    "each PPO mini-batch must contain exactly one rank-synchronous "
+                    "PAC anchor (or all must be inactive): "
+                    f"observed={present_count}, expected={expected_present}"
+                )
+            if present_count and "pac_anchor_multi_modal_inputs" not in data.non_tensor_batch:
+                raise RuntimeError("PAC actor batch lacks anchor multimodal inputs")
+            select_keys.extend(pac_anchor_tensor_keys)
         if multi_turn:
             select_keys.append("loss_mask")
 
@@ -416,6 +454,10 @@ class DataParallelPPOActor(BasePPOActor):
         if has_multi_modal_inputs:
             num_mini_batches = data.batch.batch_size[0] // self.config.ppo_mini_batch_size
             non_tensor_select_keys = ["multi_modal_inputs"]
+            if pac_anchor_enabled:
+                non_tensor_select_keys.append(
+                    "pac_anchor_multi_modal_inputs"
+                )
             dataloader = data.select(select_keys, non_tensor_select_keys, strict=False).chunk(num_mini_batches)
         else:
             dataloader = batch.split(self.config.ppo_mini_batch_size)
@@ -484,6 +526,16 @@ class DataParallelPPOActor(BasePPOActor):
                     responses = data["responses"]
                     response_length = responses.size(1)
 
+                    if pac_anchor_enabled:
+                        micro_present = int(
+                            data["pac_anchor_present"].sum().item()
+                        )
+                        if micro_present not in {0, 1}:
+                            raise RuntimeError(
+                                "a PAC actor micro-batch may contain at most one "
+                                f"active anchor, observed={micro_present}"
+                            )
+
                     action_or_attn_mask = data['action_mask'] if 'action_mask' in data.keys() else data['attention_mask']
                     if multi_turn:
                         response_mask = data["loss_mask"][:, -response_length:]
@@ -541,6 +593,50 @@ class DataParallelPPOActor(BasePPOActor):
                             old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, self.config
                         )
 
+                    # Passive Causal-RACT diagnostics share the already-built
+                    # PPO graph and do not add a backward or alter the update.
+                    # They preserve the evidence needed to decide whether a
+                    # later, separately ablated gradient constraint is useful.
+                    if (
+                        "ract_prefix_mask" in data
+                        and "ract_cf_mask" in data
+                    ):
+                        for component, component_mask in (
+                            ("prefix", data["ract_prefix_mask"]),
+                            ("cf", data["ract_cf_mask"]),
+                        ):
+                            component_mask = component_mask[
+                                :, -response_length:
+                            ].to(response_mask.dtype)
+                            token_count = component_mask.sum()
+                            micro_batch_metrics[
+                                f"actor/ract_{component}_tokens"
+                            ] = token_count.detach().item()
+                            if int(token_count.detach().item()) > 0:
+                                (
+                                    component_loss,
+                                    component_clipfrac,
+                                    component_kl,
+                                    _,
+                                ) = compute_policy_loss(
+                                    old_log_prob=old_log_prob,
+                                    log_prob=log_prob,
+                                    advantages=advantages,
+                                    response_mask=component_mask,
+                                    cliprange=clip_ratio,
+                                    cliprange_low=clip_ratio_low,
+                                    cliprange_high=clip_ratio_high,
+                                    clip_ratio_c=clip_ratio_c,
+                                    loss_agg_mode=loss_agg_mode,
+                                )
+                                micro_batch_metrics.update(
+                                    {
+                                        f"actor/ract_{component}_pg_loss": component_loss.detach().item(),
+                                        f"actor/ract_{component}_clipfrac": component_clipfrac.detach().item(),
+                                        f"actor/ract_{component}_ppo_kl": component_kl.detach().item(),
+                                    }
+                                )
+
                     if entropy_coeff != 0:
                         entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
@@ -595,6 +691,104 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss = policy_loss / self.gradient_accumulation
                     loss.backward()
+
+                    if pac_anchor_enabled and micro_present == 1:
+                        active_anchor_row = int(
+                            torch.nonzero(
+                                data["pac_anchor_present"].reshape(-1),
+                                as_tuple=False,
+                            )[0].item()
+                        )
+                        # Run the constraint forward only after the ordinary
+                        # GRPO backward has released its activation graph.
+                        # Both DP ranks receive the same anchor in the same
+                        # local micro-batch position, so FSDP collectives stay
+                        # symmetric and peak activation memory remains bounded.
+                        anchor_mm = data["pac_anchor_multi_modal_inputs"][
+                            active_anchor_row
+                        ]
+                        if anchor_mm is None:
+                            raise RuntimeError(
+                                "active PAC anchor has no multimodal context"
+                            )
+                        anchor_mm = {
+                            key: (
+                                value.to(get_device_id())
+                                if isinstance(value, torch.Tensor)
+                                else value
+                            )
+                            for key, value in anchor_mm.items()
+                        }
+                        anchor_micro_batch = {
+                            "input_ids": data["pac_anchor_input_ids"][
+                                active_anchor_row : active_anchor_row + 1
+                            ],
+                            "attention_mask": data[
+                                "pac_anchor_attention_mask"
+                            ][active_anchor_row : active_anchor_row + 1],
+                            "position_ids": data["pac_anchor_position_ids"][
+                                active_anchor_row : active_anchor_row + 1
+                            ],
+                            "responses": data["pac_anchor_responses"][
+                                active_anchor_row : active_anchor_row + 1
+                            ],
+                            "multi_modal_inputs": [anchor_mm],
+                        }
+                        _, anchor_log_prob = self._forward_micro_batch(
+                            micro_batch=anchor_micro_batch,
+                            temperature=temperature,
+                            calculate_entropy=False,
+                        )
+                        anchor_mask = data["pac_anchor_loss_mask"][
+                            active_anchor_row : active_anchor_row + 1
+                        ].to(anchor_log_prob.dtype)
+                        anchor_tokens = anchor_mask.sum()
+                        if int(anchor_tokens.detach().item()) <= 0:
+                            raise RuntimeError(
+                                "active PAC anchor has an empty action mask"
+                            )
+                        ref_log_prob = data[
+                            "pac_anchor_ref_log_probs"
+                        ][active_anchor_row : active_anchor_row + 1].to(
+                            anchor_log_prob.dtype
+                        )
+                        ref_mean = (ref_log_prob * anchor_mask).sum() / anchor_tokens
+                        current_mean = (
+                            anchor_log_prob * anchor_mask
+                        ).sum() / anchor_tokens
+                        drift = ref_mean - current_mean
+                        margin = data["pac_anchor_margin"][
+                            active_anchor_row
+                        ].reshape(-1)[0].to(drift.dtype)
+                        dual_lambda = data[
+                            "pac_anchor_lambda"
+                        ][active_anchor_row].reshape(-1)[0].to(drift.dtype)
+                        violation = torch.relu(drift - margin)
+                        anchor_loss = dual_lambda * violation
+                        # The anchor term is a separate constraint mean, not
+                        # one ordinary rollout example.  It is evaluated once
+                        # per PPO mini-batch and must therefore retain its full
+                        # Lagrange multiplier. Dividing by rollout gradient
+                        # accumulation here would silently weaken PAC by 8x.
+                        anchor_loss.backward()
+                        micro_batch_metrics.update(
+                            {
+                                "actor/pac_anchor_id": float(
+                                    data["pac_anchor_id"][active_anchor_row]
+                                    .reshape(-1)[0]
+                                    .item()
+                                ),
+                                "actor/pac_anchor_tokens": float(
+                                    anchor_tokens.detach().item()
+                                ),
+                                "actor/pac_anchor_ref_logp": ref_mean.detach().item(),
+                                "actor/pac_anchor_current_logp": current_mean.detach().item(),
+                                "actor/pac_anchor_drift": drift.detach().item(),
+                                "actor/pac_anchor_violation": violation.detach().item(),
+                                "actor/pac_anchor_lambda": dual_lambda.detach().item(),
+                                "actor/pac_anchor_loss": anchor_loss.detach().item(),
+                            }
+                        )
 
                     micro_batch_metrics.update(
                         {

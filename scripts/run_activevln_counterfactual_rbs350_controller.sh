@@ -6,9 +6,9 @@ TRAIN_PYTHON=/userdata/chenkq/rae_vln/envs/activevln_vllm/bin/python
 SERVER_PYTHON=/userdata/chenkq/rae_vln/envs/activevln_server_017/bin/python
 SERVER_ENV=/userdata/chenkq/rae_vln/envs/activevln_server_017
 VLLM=/userdata/chenkq/rae_vln/envs/activevln_vllm/bin/vllm
-MODEL_PATH=/userdata/chenkq/rae_vln/hf_cache/activevln/Qwen2.5-VL-3B_sft_r2r_envdrop_multiturn
-TRAIN_PARQUET=/userdata/chenkq/rae_vln/data/activevln_training/r2r_4000_train.parquet
-VAL_PARQUET=/userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_seed2026_500.parquet
+MODEL_PATH=${MODEL_PATH:-/userdata/chenkq/rae_vln/hf_cache/activevln/Qwen2.5-VL-3B_sft_r2r_envdrop_multiturn}
+TRAIN_PARQUET=${TRAIN_PARQUET:-/userdata/chenkq/rae_vln/data/activevln_training/r2r_4000_train.parquet}
+VAL_PARQUET=${VAL_PARQUET:-/userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_seed2026_500.parquet}
 OFFICIAL_CONFIG="$ROOT/vlnce_server/VLN_CE/vlnce_baselines/config/r2r_baselines/activevln_r2r_test.yaml"
 
 SEED=${SEED:-2026}
@@ -19,7 +19,7 @@ LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_counterfactual_rbs_
 RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 CHECKPOINT_ROOT=${RUN_DIR}/checkpoints
 EVAL_RUN_ROOT=${C_RBS_EVAL_ROOT:-/userdata/chenkq/rae_vln/eval_results/${EXPERIMENT_NAME}}
-EPISODE_IDS=${EVAL_RUN_ROOT}/r2r_val_unseen_seed2026_500_episode_ids.json
+EPISODE_IDS=${EPISODE_IDS:-${EVAL_RUN_ROOT}/eval_episode_ids.json}
 CONTROLLER_LOG=${RUN_DIR}/controller.log
 
 TRAIN_SERVER_PORT=5001
@@ -34,17 +34,38 @@ EVAL_CHUNKS=${EVAL_CHUNKS:-16}
 EVAL_MAX_ATTEMPTS=${EVAL_MAX_ATTEMPTS:-3}
 CONTROLLER_RESUME_FROM_PATH=${CONTROLLER_RESUME_FROM_PATH:-}
 CONTROLLER_FINAL_STEP=${CONTROLLER_FINAL_STEP:-350}
+FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
+EVAL_EPISODES=${EVAL_EPISODES:-500}
 LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE:-global_v1}
 DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
+CONTINUOUS_STAGE_MODE=${CONTINUOUS_STAGE_MODE:-0}
 
-if [[ "${CONTROLLER_FINAL_STEP}" != "300" && "${CONTROLLER_FINAL_STEP}" != "350" ]]; then
-  echo "CONTROLLER_FINAL_STEP must be 300 or 350." >&2
+if [[ "${CONTINUOUS_STAGE_MODE}" != "0" \
+   && "${CONTINUOUS_STAGE_MODE}" != "1" ]]; then
+  echo "CONTINUOUS_STAGE_MODE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${CONTINUOUS_STAGE_MODE}" == "1" \
+   && "${CONTROLLER_FINAL_STEP}" != "100" ]]; then
+  echo "Continuous stage mode is restricted to the audited 100-step intervention." >&2
+  exit 2
+fi
+
+if [[ "${CONTROLLER_FINAL_STEP}" != "100" \
+   && "${CONTROLLER_FINAL_STEP}" != "300" \
+   && "${CONTROLLER_FINAL_STEP}" != "350" ]]; then
+  echo "CONTROLLER_FINAL_STEP must be 100, 300, or 350." >&2
+  exit 2
+fi
+if (( CONTROLLER_FINAL_STEP > FULL_TRAINING_STEPS )); then
+  echo "CONTROLLER_FINAL_STEP cannot exceed FULL_TRAINING_STEPS." >&2
   exit 2
 fi
 if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
-   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -241,6 +262,10 @@ run_official_eval500() {
   local step=$1
   local checkpoint="${CHECKPOINT_ROOT}/global_step_${step}"
   local model="${checkpoint}/actor/huggingface"
+  if [[ "${step}" == "0" ]]; then
+    checkpoint="initial_model:${MODEL_PATH}"
+    model="${MODEL_PATH}"
+  fi
   local tag=step${step}
   local out="${EVAL_RUN_ROOT}/${tag}"
   local attempt eval_status summary_status
@@ -263,7 +288,7 @@ run_official_eval500() {
     start_vllm "${model}" "${tag}_attempt${attempt}"
     eval_status=$?
     if (( eval_status == 0 )); then
-      echo "Official ActiveVLN evaluation: step=${step}, episodes=500, attempt=${attempt}, GPUs Habitat=${EVAL_HABITAT_GPUS}, vLLM=${EVAL_VLLM_GPUS}" | tee -a "${out}/eval.log"
+      echo "Official ActiveVLN evaluation: step=${step}, episodes=${EVAL_EPISODES}, attempt=${attempt}, GPUs Habitat=${EVAL_HABITAT_GPUS}, vLLM=${EVAL_VLLM_GPUS}" | tee -a "${out}/eval.log"
       CUDA_VISIBLE_DEVICES="${EVAL_HABITAT_GPUS}" \
       nice -n 5 "${SERVER_PYTHON}" eval/vlnce/eval_vlnce.py \
         --exp-config "${OFFICIAL_CONFIG}" \
@@ -271,8 +296,9 @@ run_official_eval500() {
         --result-path "${out}" \
         --action-space r2r \
         --max-turns 120 \
-        --max-episodes 500 \
+        --max-episodes "${EVAL_EPISODES}" \
         --subset-seed "${SEED}" \
+        --generation-seed "${SEED}" \
         --episode-ids-file "${EPISODE_IDS}" \
         --simulator-gpu-ids 0,1 \
         --disable-topdown-map \
@@ -285,7 +311,7 @@ run_official_eval500() {
     if (( eval_status == 0 )); then
       "${SERVER_PYTHON}" tools/rbs/summarize_official_eval.py \
         --result-path "${out}" \
-        --expected-episodes 500 \
+        --expected-episodes "${EVAL_EPISODES}" \
         --episode-ids-file "${EPISODE_IDS}" \
         --output "${out}/metrics.json" \
         2>&1 | tee -a "${out}/metrics.log"
@@ -309,7 +335,11 @@ run_official_eval500() {
 
 update_best_step() {
   local step=$1
-  "${SERVER_PYTHON}" - "${CHECKPOINT_ROOT}" "${EVAL_RUN_ROOT}" "$step" <<'PY'
+  "${SERVER_PYTHON}" - \
+    "${CHECKPOINT_ROOT}" \
+    "${EVAL_RUN_ROOT}" \
+    "$step" \
+    "${MODEL_PATH}" <<'PY'
 import json
 import os
 import pathlib
@@ -318,6 +348,7 @@ import sys
 checkpoint_root = pathlib.Path(sys.argv[1])
 eval_root = pathlib.Path(sys.argv[2])
 step = int(sys.argv[3])
+initial_model = pathlib.Path(sys.argv[4]).resolve()
 metric_path = eval_root / f"step{step}" / "metrics.json"
 metrics = json.loads(metric_path.read_text())
 state_path = checkpoint_root / "best_official500.json"
@@ -334,7 +365,12 @@ def rank(row):
 current = {
     "step": step,
     "protocol": "official ActiveVLN eval_vlnce.py",
-    "episode_ids": str(eval_root / "r2r_val_unseen_seed2026_500_episode_ids.json"),
+    "episode_ids": str(eval_root / "eval_episode_ids.json"),
+    "checkpoint": (
+        str(initial_model)
+        if step == 0
+        else str(checkpoint_root / f"global_step_{step}" / "actor" / "huggingface")
+    ),
     "metrics": metrics,
 }
 best = current if old is None or rank(current) > rank(old) else old
@@ -347,7 +383,10 @@ try:
     temporary_link.unlink()
 except FileNotFoundError:
     pass
-temporary_link.symlink_to(f"global_step_{best['step']}")
+if int(best["step"]) == 0:
+    temporary_link.symlink_to(initial_model)
+else:
+    temporary_link.symlink_to(f"global_step_{best['step']}")
 os.replace(temporary_link, link)
 print(json.dumps({"current": current, "best": best}, sort_keys=True))
 PY
@@ -423,7 +462,7 @@ run_train_stage() {
   TRAIN_PARQUET="${TRAIN_PARQUET}" \
   VAL_PARQUET="${VAL_PARQUET}" \
   SERVER_URL="${TRAIN_SERVER_URL}" \
-  FULL_TRAINING_STEPS=350 \
+  FULL_TRAINING_STEPS="${FULL_TRAINING_STEPS}" \
   RUN_UNTIL_STEP="${target}" \
   RESUME_FROM_PATH="${resume}" \
   DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
@@ -443,14 +482,37 @@ run_smoke() {
   local smoke_dir=${LOG_ROOT}/${smoke_name}
   local smoke_target=1
   local smoke_resume=
+  local smoke_log=
+  local reuse_complete_smoke=0
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     # Candidate maturity, alternating rank ownership, and the requirement that
     # the current rank also contain a 0/4 target make one exact trigger step
     # data-dependent. Six steps provide two mature-rank opportunities.
     smoke_target=6
+    smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
+    # A smoke may finish training and then be stopped by a post-run evidence
+    # gate.  Revalidate that complete immutable artifact instead of spending
+    # another GPU run merely to obtain a different stochastic AMR outcome.
+    if [[ -f "${smoke_log}" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/rollout.jsonl" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/data.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/model_world_size_2_rank_0.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/model_world_size_2_rank_1.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/optim_world_size_2_rank_0.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/optim_world_size_2_rank_1.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/extra_state_world_size_2_rank_0.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/extra_state_world_size_2_rank_1.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/huggingface/config.json" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]] \
+      && { [[ "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]] \
+        || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; }; then
+      reuse_complete_smoke=1
+      echo "Revalidating complete smoke artifact after a post-run gate failure: ${smoke_dir}"
     # A deliberately stopped four-step preflight is resumable. Reusing it also
     # verifies restoration of model/optimizer/dataloader/frontier/AMR state.
-    if [[ -f "${smoke_dir}/checkpoints/global_step_4/data.pt" ]] \
+    elif [[ -f "${smoke_dir}/checkpoints/global_step_4/data.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_4/length_frontier.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank0.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank1.pt" ]]; then
@@ -459,52 +521,94 @@ run_smoke() {
     fi
   fi
   write_phase smoke "${smoke_target}" starting
-  start_training_server smoke
-  CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
-  RUN_TAG="${RUN_TAG}_smoke" \
-  EXPERIMENT_NAME="${smoke_name}" \
-  LOG_ROOT="${LOG_ROOT}" \
-  RUN_DIR="${smoke_dir}" \
-  MODEL_PATH="${MODEL_PATH}" \
-  TRAIN_PARQUET="${TRAIN_PARQUET}" \
-  VAL_PARQUET="${VAL_PARQUET}" \
-  SERVER_URL="${TRAIN_SERVER_URL}" \
-  FULL_TRAINING_STEPS=350 \
-  RUN_UNTIL_STEP="${smoke_target}" \
-  SAVE_FREQ="${smoke_target}" \
-  RESUME_FROM_PATH="${smoke_resume}" \
-  DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
-  LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
-  DUAL_STATE_COMPLETION_ENABLE="${DUAL_STATE_COMPLETION_ENABLE}" \
-  RBS_MIN_PROGRESS_M=0.0 \
-  RBS_SUCCESS_DISTANCE=0.0 \
-  RBS_NEAR_BEST_TOLERANCE_M=1.0 \
-  RBS_DISTANCE_TIE_TOLERANCE_M=1.0 \
-  RBS_MIN_REMAINING_ACTIONS=1 \
-  RBS_MIN_REMAINING_TURNS=1 \
-  RAY_TMPDIR="${SMOKE_RAY_TMP}" \
-  bash scripts/run_activevln_counterfactual_rbs_grpo.sh
-  stop_training_server
-
-  local smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
-  if [[ -n "${smoke_resume}" ]]; then
-    smoke_log=${smoke_dir}/train_resume_step4_to${smoke_target}.log
+  if [[ "${reuse_complete_smoke}" != "1" ]]; then
+    start_training_server smoke
+    CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
+    RUN_TAG="${RUN_TAG}_smoke" \
+    EXPERIMENT_NAME="${smoke_name}" \
+    LOG_ROOT="${LOG_ROOT}" \
+    RUN_DIR="${smoke_dir}" \
+    MODEL_PATH="${MODEL_PATH}" \
+    TRAIN_PARQUET="${TRAIN_PARQUET}" \
+    VAL_PARQUET="${VAL_PARQUET}" \
+    SERVER_URL="${TRAIN_SERVER_URL}" \
+    FULL_TRAINING_STEPS="${FULL_TRAINING_STEPS}" \
+    RUN_UNTIL_STEP="${smoke_target}" \
+    SAVE_FREQ="${smoke_target}" \
+    RESUME_FROM_PATH="${smoke_resume}" \
+    DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
+    LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
+    DUAL_STATE_COMPLETION_ENABLE="${DUAL_STATE_COMPLETION_ENABLE}" \
+    RBS_MIN_PROGRESS_M=0.0 \
+    RBS_SUCCESS_DISTANCE=0.0 \
+    RBS_NEAR_BEST_TOLERANCE_M=1.0 \
+    RBS_DISTANCE_TIE_TOLERANCE_M=1.0 \
+    RBS_MIN_REMAINING_ACTIONS=1 \
+    RBS_MIN_REMAINING_TURNS=1 \
+    RAY_TMPDIR="${SMOKE_RAY_TMP}" \
+    bash scripts/run_activevln_counterfactual_rbs_grpo.sh
+    stop_training_server
+    smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
+    if [[ -n "${smoke_resume}" ]]; then
+      smoke_log=${smoke_dir}/train_resume_step4_to${smoke_target}.log
+    fi
   fi
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     if ! grep -aqE '(\[AMR\]|\[Dual-State AMR\]) result .*K=[0-4]/4' "${smoke_log}"; then
       echo "Smoke did not exercise a delayed four-new AMR group." >&2
       exit 1
     fi
-    if ! grep -aq '"strategy": "adaptive_maturation_4new"' \
-      "${smoke_dir}/checkpoints/rollout.jsonl"; then
-      echo "Smoke rollout lacks AMR metadata." >&2
-      exit 1
-    fi
+    "${TRAIN_PYTHON}" tools/rbs/validate_amr_smoke.py \
+      --rollout "${smoke_dir}/checkpoints/rollout.jsonl" \
+      --queue navigation \
+      --rollout-n 4
     if [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" ]] \
       || [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
       || [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]]; then
       echo "Smoke checkpoint lacks resumable dual-frontier state." >&2
       exit 1
+    fi
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]] \
+      && [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; then
+      echo "PAC smoke checkpoint lacks anchor-memory state." >&2
+      exit 1
+    fi
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+      "${TRAIN_PYTHON}" - \
+        "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" \
+        "${smoke_dir}/checkpoints/pac_mechanism.jsonl" <<'PY'
+import json
+import pathlib
+import sys
+
+import torch
+
+state_path = pathlib.Path(sys.argv[1])
+log_path = pathlib.Path(sys.argv[2])
+state = torch.load(state_path, map_location="cpu", weights_only=False)
+if state.get("schema_version") != "activevln.pac_anchor.v1":
+    raise RuntimeError(f"unexpected PAC schema: {state.get('schema_version')}")
+if not state.get("anchors"):
+    raise RuntimeError("PAC smoke never collected a stable 4/4 STOP anchor")
+if int(state.get("total_constraint_updates", 0)) <= 0:
+    raise RuntimeError("PAC smoke never entered the rank-synchronous constraint forward")
+if not log_path.is_file():
+    raise RuntimeError(f"PAC mechanism evidence log is missing: {log_path}")
+rows = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+if not rows or not any(row.get("attachment", {}).get("active") for row in rows):
+    raise RuntimeError("PAC mechanism log contains no active anchor attachment")
+print(
+    "PAC smoke guard exercised:",
+    json.dumps(
+        {
+            "anchors": len(state["anchors"]),
+            "constraint_updates": state["total_constraint_updates"],
+            "mechanism_rows": len(rows),
+        },
+        sort_keys=True,
+    ),
+)
+PY
     fi
   else
     if ! grep -aqE \
@@ -610,6 +714,11 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
         exit 1
       fi
     done
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       && ! -f "${resume}/pac_anchor.pt" ]]; then
+      echo "Controller PAC resume state is incomplete: ${resume}/pac_anchor.pt" >&2
+      exit 1
+    fi
   fi
   if [[ ! -f "${EVAL_RUN_ROOT}/step${resume_step}/metrics.json" ]] \
     || [[ ! -f "${CHECKPOINT_ROOT}/best_official500.json" ]]; then
@@ -629,7 +738,7 @@ else
   fi
 fi
 
-"${TRAIN_PYTHON}" - "${VAL_PARQUET}" "${EPISODE_IDS}" "${resume_step}" <<'PY'
+"${TRAIN_PYTHON}" - "${VAL_PARQUET}" "${EPISODE_IDS}" "${resume_step}" "${EVAL_EPISODES}" <<'PY'
 import json
 import pathlib
 import pyarrow.parquet as pq
@@ -637,8 +746,9 @@ import sys
 
 table = pq.read_table(sys.argv[1], columns=["extra_info"])
 ids = [int(row["episode_id"]) for row in table["extra_info"].to_pylist()]
-if len(ids) != 500 or len(set(ids)) != 500:
-    raise RuntimeError(f"expected 500 unique episode IDs, got {len(ids)}/{len(set(ids))}")
+expected = int(sys.argv[4])
+if len(ids) != expected or len(set(ids)) != expected:
+    raise RuntimeError(f"expected {expected} unique episode IDs, got {len(ids)}/{len(set(ids))}")
 path = pathlib.Path(sys.argv[2])
 resume_step = int(sys.argv[3])
 path.parent.mkdir(parents=True, exist_ok=True)
@@ -667,20 +777,29 @@ fi
   echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "controller_resume_from=${resume:-none}"
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
-    echo "method=Length-Calibrated Dual-Frontier GRPO"
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+      echo "method=PAC-GRPO-v1 post-checkpoint intervention"
+      echo "method_scope=mechanism study; tail-priority anchor surrogate, not final CVaR claim"
+      echo "optimizer_initialization=fresh_from_model-only_official_RL350_checkpoint"
+    else
+      echo "method=Length-Calibrated Dual-Frontier GRPO"
+    fi
   else
     echo "method=Counterfactual Budget-Preserving RBS (C)"
   fi
-  echo "full_training_steps=350"
+  echo "full_training_steps=${FULL_TRAINING_STEPS}"
   echo "controller_final_step=${CONTROLLER_FINAL_STEP}"
   echo "length_frontier_mode=${LENGTH_FRONTIER_MODE}"
   echo "dual_state_completion=${DUAL_STATE_COMPLETION_ENABLE}"
-  if [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
+  echo "continuous_stage_mode=${CONTINUOUS_STAGE_MODE}"
+  if [[ "${CONTROLLER_FINAL_STEP}" == "100" ]]; then
+    echo "official_eval_steps=50,100"
+  elif [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
     echo "official_eval_steps=50,100,150,200,250,300"
   else
     echo "official_eval_steps=50,100,150,200,250,300,350"
   fi
-  echo "official_eval_episodes=500"
+  echo "official_eval_episodes=${EVAL_EPISODES}"
   echo "official_eval_temperature=0.2"
   echo "official_eval_top_p=0.8"
   echo "official_eval_max_turns=120"
@@ -703,12 +822,16 @@ fi
     scripts/run_activevln_counterfactual_rbs350_controller.sh \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
+    tools/rbs/pac_anchor.py \
+    tools/rbs/build_stratified_eval_proxy.py \
     tools/rbs/migrate_progressive_frontier_v3.py \
     tools/rbs/summarize_official_eval.py \
     verl/workers/agent/parallel_env_vlnce.py \
     verl/trainer/ppo/ray_trainer.py \
     examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
     eval/vlnce/eval_vlnce.py \
+    scripts/run_activevln_pac_rl350_intervention100.sh \
+    /userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_stratified613_seed5552.manifest.json \
     "${OFFICIAL_CONFIG}"
 } > "${MANIFEST_PATH}"
 
@@ -719,10 +842,34 @@ df -h /dev/shm
 ulimit -n
 
 if [[ -z "${resume}" ]]; then
+  # Exercise the smallest meaningful end-to-end training path before spending
+  # several GPU-hours on the fixed development evaluation.
   run_smoke
   sleep 10
+  # A deterministic same-protocol pre-intervention measurement is required
+  # for causal attribution. Historical evaluations used different chunk/seed
+  # schedules and are diagnostics only.
+  run_official_eval500 0
+  # The untouched official RL350 checkpoint is a real candidate.  If neither
+  # intervention stage beats it, best selection must remain at step0 rather
+  # than falsely labeling a degraded PAC checkpoint as "best".
+  update_best_step 0
 else
   echo "Controller recovery: smoke already passed; skipping it and completed stages through step ${resume_step}."
+fi
+
+if [[ "${CONTINUOUS_STAGE_MODE}" == "1" && -z "${resume}" ]]; then
+  # Both global_step_50 and global_step_100 are written by save_freq=50 in one
+  # uninterrupted process. Evaluate them only after training releases GPUs.
+  run_train_stage "${CONTROLLER_FINAL_STEP}" ""
+  for step in 50 100; do
+    run_official_eval500 "${step}"
+    update_best_step "${step}"
+  done
+  prune_checkpoints "${CONTROLLER_FINAL_STEP}" true
+  echo "${CONTROLLER_FINAL_STEP}-step continuous controller completed. Best checkpoint including untouched step0:"
+  cat "${CHECKPOINT_ROOT}/best_official500.json"
+  exit 0
 fi
 
 for step in 50 100 150 200 250 300 350; do

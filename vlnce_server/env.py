@@ -832,6 +832,11 @@ class VLNCEEnv:
             "replay_responses": list(self.replay_responses),
             "replay_trace": deepcopy(self.replay_trace),
             "replay_state_key": self.replay_trace[-1]["state_key"],
+            # Current generated state (unlike replay_state_key, which refers
+            # only to the installed history prefix).  Causal-RACT uses this
+            # exact rendered/physical signature to fail closed before two
+            # siblings are allowed to branch.
+            "physical_state_signature": physical_state_signature,
 
             # step counters
             "env_local_step": self._current_local_step,

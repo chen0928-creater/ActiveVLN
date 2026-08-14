@@ -82,6 +82,29 @@ algorithm:
   adv_estimator: grpo
   kl_ctrl:
     kl_coef: 0.0
+  # PAC-GRPO is opt-in.  The formal baseline remains bit-for-bit unchanged
+  # unless both this block and actor.pac_anchor_loss are enabled.
+  pac_anchor:
+    enable: false
+    seed: ${data.seed}
+    capacity: 16
+    margin_nats: 0.02
+    dual_init: 0.05
+    dual_lr: 0.02
+    dual_max: 0.50
+    target_violation: 0.005
+    warmup_steps: 2
+    max_per_scene: 2
+    prefer_length_bins: [0, 1, 2, 3, 4]
+  # Causal-RACT is opt-in and mutually exclusive with PAC/RBS/frontier.
+  # A scale window is frozen while it is used; its raw returns only set the
+  # next window's common prefix/CF normalization scale.
+  causal_ract:
+    enable: false
+    scale_window_steps: 20
+    min_reward_scale: 1.0
+    initial_reward_scale: 7.5
+    allow_bootstrap_on_missing_state: false
 
 actor_rollout_ref:
   model:
@@ -103,6 +126,8 @@ actor_rollout_ref:
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
     entropy_coeff: 0.0
+    pac_anchor_loss:
+      enable: false
     ulysses_sequence_parallel_size: 1
     strategy: fsdp2
     checkpoint:
@@ -162,6 +187,11 @@ actor_rollout_ref:
       max_sample_attempts: 2
       random_drop: false
       experiment_name: ${trainer.experiment_name}
+      causal_ract:
+        enable: false
+        seed: ${data.seed}
+        num_roots: 2
+        children_per_root: 2
       # Keep every non-official intervention off in the baseline.
       recovery_sampling:
         enable: false
