@@ -104,6 +104,7 @@ class LengthFrontierController:
     schema_version = "activevln.length_frontier.v3"
     progressive31_schema_version = "activevln.length_frontier.v3.1"
     pac_schema_version = "activevln.length_frontier.pac_v1"
+    constrained_schema_version = "activevln.length_frontier.constrained_v4"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -151,6 +152,13 @@ class LengthFrontierController:
         progressive_transition_lcb_ratio: float = 0.70,
         progressive_rollback_ratio: float = 0.70,
         progressive_rollback_probability: float = 0.20,
+        constrained_min_groups: int = 8,
+        constrained_min_mixed_groups: int = 2,
+        constrained_max_sim_cost_ratio: float = 1.50,
+        constrained_max_token_cost_ratio: float = 1.50,
+        constrained_min_sim_lcb: float = 0.0,
+        constrained_min_token_lcb: float = 0.0,
+        constrained_reserved_amr_slots: int = 1,
         expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
     ) -> None:
         if int(batch_size) != 8:
@@ -167,7 +175,16 @@ class LengthFrontierController:
 
         self.dataset = dataset
         self.seed = int(seed)
-        self.rng = random.Random(self.seed)
+        # Queue order, reference coverage, acquisition probing, frontier
+        # bootstrap, and AMR scheduling must be reproducible independently.
+        # Legacy modes continue to use ``self.rng`` (the queue stream) so an
+        # old checkpoint is not silently reinterpreted.
+        self.queue_rng = random.Random(self.seed)
+        self.reference_rng = random.Random(self.seed + 1_000_033)
+        self.probe_rng = random.Random(self.seed + 2_000_033)
+        self.frontier_rng = random.Random(self.seed + 3_000_033)
+        self.amr_rng = random.Random(self.seed + 4_000_033)
+        self.rng = self.queue_rng
         self.batch_size = int(batch_size)
         self.warmup_steps = int(warmup_steps)
         self.controller_period = int(controller_period)
@@ -194,10 +211,11 @@ class LengthFrontierController:
             "progressive_v3",
             "progressive_v3_1",
             "pac_v1",
+            "constrained_v4",
         }:
             raise ValueError(
                 "length-frontier sampling_mode must be global_v1, local_v2, "
-                "progressive_v3, progressive_v3_1, or pac_v1"
+                "progressive_v3, progressive_v3_1, pac_v1, or constrained_v4"
             )
         if self.sampling_mode == "local_v2" and (
             self.min_frontier_slots != 2
@@ -234,6 +252,15 @@ class LengthFrontierController:
             raise ValueError(
                 "pac_v1 freezes the 8-group layout at "
                 "6 uniform + 1 cost-aware progress + 1 regression/completion"
+            )
+        if self.sampling_mode == "constrained_v4" and (
+            self.min_frontier_slots != 0
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 0
+        ):
+            raise ValueError(
+                "constrained_v4 requires a dynamic 0--2 intervention budget "
+                "and no legacy exploration slot"
             )
         self.progressive_history_steps = int(progressive_history_steps)
         self.progressive_min_groups = int(progressive_min_groups)
@@ -282,6 +309,21 @@ class LengthFrontierController:
         self.progressive_rollback_probability = float(
             progressive_rollback_probability
         )
+        self.constrained_min_groups = int(constrained_min_groups)
+        self.constrained_min_mixed_groups = int(
+            constrained_min_mixed_groups
+        )
+        self.constrained_max_sim_cost_ratio = float(
+            constrained_max_sim_cost_ratio
+        )
+        self.constrained_max_token_cost_ratio = float(
+            constrained_max_token_cost_ratio
+        )
+        self.constrained_min_sim_lcb = float(constrained_min_sim_lcb)
+        self.constrained_min_token_lcb = float(constrained_min_token_lcb)
+        self.constrained_reserved_amr_slots = int(
+            constrained_reserved_amr_slots
+        )
         if self.progressive_history_steps < self.controller_period:
             raise ValueError(
                 "progressive history must cover at least one controller period"
@@ -326,6 +368,18 @@ class LengthFrontierController:
             and 0.0 <= self.progressive_rollback_probability <= 1.0
         ):
             raise ValueError("invalid progressive-v3.1 thresholds")
+        if (
+            self.constrained_min_groups <= 0
+            or not 0
+            <= self.constrained_min_mixed_groups
+            <= self.constrained_min_groups
+            or self.constrained_max_sim_cost_ratio <= 0.0
+            or self.constrained_max_token_cost_ratio <= 0.0
+            or self.constrained_min_sim_lcb < 0.0
+            or self.constrained_min_token_lcb < 0.0
+            or not 0 <= self.constrained_reserved_amr_slots <= 2
+        ):
+            raise ValueError("invalid constrained-v4 evidence/cost thresholds")
 
         raw_gt = _read_json(raw_gt_path)
         episode_rows = _read_json(train_episodes_path)["episodes"]
@@ -421,7 +475,7 @@ class LengthFrontierController:
 
     def _refill_bin(self, length_bin: int) -> None:
         values = list(self.indices_by_bin[int(length_bin)])
-        self.rng.shuffle(values)
+        self.queue_rng.shuffle(values)
         self.bin_queues[int(length_bin)] = deque(values)
         self.bin_cycles[int(length_bin)] += 1
 
@@ -477,21 +531,49 @@ class LengthFrontierController:
                     "fixed_frontier_slots": 2,
                 }
             )
+        elif self.sampling_mode == "constrained_v4":
+            config.update(
+                {
+                    "signal": "positive_advantage_squared_per_full_cost",
+                    "layout": (
+                        "5_capability_reference+1_coverage_reference+"
+                        "0_to_2_cost_gated_interventions"
+                    ),
+                    "min_groups": self.constrained_min_groups,
+                    "min_mixed_groups": self.constrained_min_mixed_groups,
+                    "max_sim_cost_ratio": (
+                        self.constrained_max_sim_cost_ratio
+                    ),
+                    "max_token_cost_ratio": (
+                        self.constrained_max_token_cost_ratio
+                    ),
+                    "min_sim_lcb": self.constrained_min_sim_lcb,
+                    "min_token_lcb": self.constrained_min_token_lcb,
+                    "max_intervention_slots": 2,
+                    "reserved_amr_slots": (
+                        self.constrained_reserved_amr_slots
+                    ),
+                }
+            )
         return config
 
     def _bootstrap_interval(
-        self, values: Sequence[float]
+        self,
+        values: Sequence[float],
+        *,
+        rng: random.Random | None = None,
     ) -> tuple[float, float]:
         values = [float(value) for value in values]
         if not values:
             return 0.0, 0.0
         sample_count = len(values)
+        rng = self.progressive_rng if rng is None else rng
         bootstrap_means = []
         for _ in range(self.progressive_bootstrap_samples):
             total = 0.0
             for _ in range(sample_count):
                 total += values[
-                    self.progressive_rng.randrange(sample_count)
+                    rng.randrange(sample_count)
                 ]
             bootstrap_means.append(total / sample_count)
         return (
@@ -711,6 +793,145 @@ class LengthFrontierController:
                 }
             )
         return rows
+
+    def _constrained_bin_statistics(self) -> list[dict[str, Any]]:
+        """Estimate acquisition value per *executed* simulator/model cost.
+
+        These are deliberately training-signal diagnostics, not claims about
+        unseen generalization.  Zero-signal groups remain in the bootstrap so
+        an uncertain bucket cannot win merely because only its successes were
+        retained.
+        """
+
+        by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        for observation in self.progressive_history:
+            by_bin[int(observation["length_bin"])].append(observation)
+
+        rows: list[dict[str, Any]] = []
+        all_observations = list(self.progressive_history)
+        reference_sim_cost = (
+            sum(
+                max(1.0, float(row.get("simulator_actions", 0.0)))
+                for row in all_observations
+            )
+            / max(1, len(all_observations))
+        )
+        reference_token_cost = (
+            sum(
+                max(1.0, float(row.get("sampled_tokens", 0.0)))
+                for row in all_observations
+            )
+            / max(1, len(all_observations))
+        )
+        for length_bin, observations in enumerate(by_bin):
+            counts = [0] * 5
+            sim_values = []
+            token_values = []
+            sim_costs = []
+            token_costs = []
+            for observation in observations:
+                success_count = int(observation["success_count"])
+                counts[success_count] += 1
+                numerator = max(
+                    0.0,
+                    float(observation.get("e_expand_numerator", 0.0)),
+                )
+                sim_cost = max(
+                    1.0, float(observation.get("simulator_actions", 0.0))
+                )
+                token_cost = max(
+                    1.0, float(observation.get("sampled_tokens", 0.0))
+                )
+                sim_values.append(numerator / sim_cost)
+                token_values.append(numerator / token_cost)
+                sim_costs.append(sim_cost)
+                token_costs.append(token_cost)
+            sim_lcb, sim_ucb = self._bootstrap_interval(
+                sim_values, rng=self.frontier_rng
+            )
+            token_lcb, token_ucb = self._bootstrap_interval(
+                token_values, rng=self.frontier_rng
+            )
+            group_count = len(observations)
+            mixed_count = sum(counts[1:4])
+            mean_sim_cost = sum(sim_costs) / max(1, group_count)
+            mean_token_cost = sum(token_costs) / max(1, group_count)
+            evidence_ready = bool(
+                group_count >= self.constrained_min_groups
+                and mixed_count >= self.constrained_min_mixed_groups
+            )
+            cost_safe = bool(
+                mean_sim_cost
+                <= self.constrained_max_sim_cost_ratio * reference_sim_cost
+                and mean_token_cost
+                <= self.constrained_max_token_cost_ratio
+                * reference_token_cost
+            )
+            positive_lcb = bool(
+                sim_lcb > self.constrained_min_sim_lcb
+                and token_lcb > self.constrained_min_token_lcb
+            )
+            rows.append(
+                {
+                    "length_bin": length_bin,
+                    "name": LENGTH_BIN_NAMES[length_bin],
+                    "counts": counts,
+                    "recent_group_count": group_count,
+                    "mixed_group_count": mixed_count,
+                    "evidence_ready": evidence_ready,
+                    "cost_safe": cost_safe,
+                    "positive_lcb": positive_lcb,
+                    "eligible": evidence_ready and cost_safe and positive_lcb,
+                    "sim_efficiency_mean": (
+                        sum(sim_values) / max(1, group_count)
+                    ),
+                    "sim_efficiency_lcb": sim_lcb,
+                    "sim_efficiency_ucb": sim_ucb,
+                    "token_efficiency_mean": (
+                        sum(token_values) / max(1, group_count)
+                    ),
+                    "token_efficiency_lcb": token_lcb,
+                    "token_efficiency_ucb": token_ucb,
+                    "mean_simulator_actions": mean_sim_cost,
+                    "mean_sampled_tokens": mean_token_cost,
+                    "reference_mean_simulator_actions": reference_sim_cost,
+                    "reference_mean_sampled_tokens": reference_token_cost,
+                }
+            )
+        return rows
+
+    def _update_constrained_controller(self, *, step: int) -> dict[str, Any]:
+        stats = self._constrained_bin_statistics()
+        candidates = [row for row in stats if bool(row["eligible"])]
+        candidates.sort(
+            key=lambda row: (
+                float(row["sim_efficiency_lcb"]),
+                float(row["token_efficiency_lcb"]),
+                float(row["sim_efficiency_mean"]),
+                -int(row["length_bin"]),
+            ),
+            reverse=True,
+        )
+        direct_slot_budget = 2 - self.constrained_reserved_amr_slots
+        selected = candidates[:direct_slot_budget]
+        self.frontier_slots = len(selected)
+        report = {
+            "step": int(step),
+            "intervention_slots": self.frontier_slots,
+            "reserved_amr_slots": self.constrained_reserved_amr_slots,
+            "total_intervention_budget": 2,
+            "intervention_bins": [
+                int(row["length_bin"]) for row in selected
+            ],
+            "decision": (
+                "positive_cost_safe_lcb"
+                if selected
+                else "reference_only_no_positive_lcb"
+            ),
+            "bins": stats,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
 
     def _update_pac_controller(self, *, step: int) -> dict[str, Any]:
         """Select one acquisition bin and one behavioral-regression bin.
@@ -1286,7 +1507,8 @@ class LengthFrontierController:
                 observation.get("success_count", observation.get("K"))
             )
             if (
-                self.sampling_mode in {"progressive_v3_1", "pac_v1"}
+                self.sampling_mode
+                in {"progressive_v3_1", "pac_v1", "constrained_v4"}
                 and 0 < success_count < 4
                 and (
                     "e_expand" not in observation
@@ -1294,7 +1516,7 @@ class LengthFrontierController:
                 )
             ):
                 raise RuntimeError(
-                    "progressive_v3_1 mixed groups require exact "
+                    f"{self.sampling_mode} mixed groups require exact "
                     "e_expand and e_expand_numerator"
                 )
             values = {
@@ -1539,6 +1761,38 @@ class LengthFrontierController:
         rows.sort(reverse=True)
         return [row[-1] for row in rows]
 
+    def _choose_constrained_coverage_bins(
+        self, bin_counts: Counter
+    ) -> list[int]:
+        """Choose a reference probe from the least exposed capability bin."""
+
+        recent = list(self.progressive_history)
+        if recent:
+            latest_step = max(int(row["step"]) for row in recent)
+            first_step = latest_step - self.controller_period + 1
+            recent = [row for row in recent if int(row["step"]) >= first_step]
+        group_counts = [0] * 5
+        actor_tokens = [0.0] * 5
+        for row in recent:
+            length_bin = int(row["length_bin"])
+            group_counts[length_bin] += 1
+            actor_tokens[length_bin] += float(row.get("actor_tokens", 0.0))
+        rows = []
+        for length_bin in range(5):
+            if bin_counts[length_bin] >= self.max_per_length_bin:
+                continue
+            rows.append(
+                (
+                    actor_tokens[length_bin],
+                    group_counts[length_bin],
+                    self.bin_visit_counts[length_bin],
+                    self.reference_rng.random(),
+                    length_bin,
+                )
+            )
+        rows.sort()
+        return [row[-1] for row in rows]
+
     def _local_frontier_bin_order(
         self,
         candidates: Sequence[int],
@@ -1652,7 +1906,12 @@ class LengthFrontierController:
                 self.bin_visit_counts[metadata["length_bin"]] += 1
                 roles.append(role)
                 if role.startswith(
-                    ("local_frontier", "progressive_frontier", "pac_")
+                    (
+                        "local_frontier",
+                        "progressive_frontier",
+                        "pac_",
+                        "constrained_acquisition_frontier",
+                    )
                 ):
                     self.frontier_visit_counts[metadata["length_bin"]] += 1
                 return
@@ -1660,7 +1919,10 @@ class LengthFrontierController:
                 f"unable to satisfy length/scene coverage for role={role}"
             )
 
-        if step <= self.warmup_steps:
+        if (
+            step <= self.warmup_steps
+            and self.sampling_mode != "constrained_v4"
+        ):
             for _ in range(self.batch_size):
                 choose_from_bins(self._choose_uniform_bin(bin_counts), "uniform")
             allocation = (0, 0, 0, 0, 0)
@@ -1721,6 +1983,58 @@ class LengthFrontierController:
             )
             allocation = tuple(
                 chosen_frontier_bins.count(length_bin)
+                for length_bin in range(5)
+            )
+        elif self.sampling_mode == "constrained_v4":
+            # Five reference slots guarantee capability coverage.  The sixth
+            # reference slot repairs the largest recent group/token deficit.
+            # Only the final two slots are eligible for directed acquisition;
+            # without conservative positive evidence they revert to reference.
+            for length_bin in range(5):
+                choose_from_bins(
+                    [length_bin],
+                    f"capability_reference_{LENGTH_BIN_NAMES[length_bin]}",
+                )
+            choose_from_bins(
+                self._choose_constrained_coverage_bins(bin_counts),
+                "coverage_reference",
+            )
+            planned_interventions = (
+                []
+                if self.progressive_last_report is None
+                else [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "intervention_bins", []
+                    )
+                ]
+            )
+            actual_interventions = []
+            direct_slot_budget = 2 - self.constrained_reserved_amr_slots
+            for length_bin in planned_interventions[:direct_slot_budget]:
+                fallback_order = sorted(
+                    range(5),
+                    key=lambda candidate: (
+                        abs(candidate - int(length_bin)), candidate
+                    ),
+                )
+                choose_from_bins(
+                    fallback_order,
+                    "constrained_acquisition_frontier",
+                )
+                actual_interventions.append(
+                    int(self.index_metadata[selected[-1]]["length_bin"])
+                )
+            for fallback_index in range(
+                2 - len(actual_interventions)
+            ):
+                choose_from_bins(
+                    self._choose_uniform_bin(bin_counts),
+                    f"reference_fallback_{fallback_index + 1}",
+                )
+            self.frontier_slots = len(actual_interventions)
+            allocation = tuple(
+                actual_interventions.count(length_bin)
                 for length_bin in range(5)
             )
         elif self.sampling_mode == "pac_v1":
@@ -1927,6 +2241,18 @@ class LengthFrontierController:
                 "reason": pac_reason,
                 "uniform_slots": 6,
             }
+        elif self.sampling_mode == "constrained_v4":
+            metadata["constrained"] = {
+                "planned_intervention_bins": planned_interventions,
+                "actual_intervention_bins": actual_interventions,
+                "intervention_slots": len(actual_interventions),
+                "reference_slots": 8 - len(actual_interventions),
+                "decision": (
+                    "cold_start_reference_only"
+                    if self.progressive_last_report is None
+                    else self.progressive_last_report["decision"]
+                ),
+            }
         self.last_sample = metadata
         return selected, metadata
 
@@ -2016,6 +2342,7 @@ class LengthFrontierController:
             "progressive_v3",
             "progressive_v3_1",
             "pac_v1",
+            "constrained_v4",
         }:
             self.progressive_history.extend(progressive_observations)
 
@@ -2041,6 +2368,27 @@ class LengthFrontierController:
             # Local v2 intentionally records R/D/A but never feeds them back
             # into the number of slots or the loss.
             report["frontier_slots"] = 2
+            return report
+        if self.sampling_mode == "constrained_v4":
+            initializing = self.progressive_last_report is None
+            should_control = bool(
+                not initializing
+                and step - self.last_control_step >= self.controller_period
+                and len(self.window_steps) == self.controller_period
+            )
+            if initializing or should_control:
+                constrained_report = self._update_constrained_controller(
+                    step=step
+                )
+                if should_control:
+                    self.last_control_step = step
+                report["controlled"] = should_control
+                report["constrained"] = constrained_report
+                if should_control:
+                    self.control_history.append(json.loads(json.dumps(report)))
+            else:
+                report["constrained"] = self.progressive_last_report
+            report["frontier_slots"] = self.frontier_slots
             return report
         if self.sampling_mode == "pac_v1":
             should_control = bool(
@@ -2174,40 +2522,59 @@ class LengthFrontierController:
     def state_dict(self) -> dict[str, Any]:
         return {
             "schema_version": (
-                self.pac_schema_version
-                if self.sampling_mode == "pac_v1"
+                self.constrained_schema_version
+                if self.sampling_mode == "constrained_v4"
                 else (
-                    self.progressive31_schema_version
-                    if self.sampling_mode == "progressive_v3_1"
-                    else self.schema_version
+                    self.pac_schema_version
+                    if self.sampling_mode == "pac_v1"
+                    else (
+                        self.progressive31_schema_version
+                        if self.sampling_mode == "progressive_v3_1"
+                        else self.schema_version
+                    )
                 )
             ),
             "sampling_mode": self.sampling_mode,
             "dataset_fingerprint": self.dataset_fingerprint,
             "seed": self.seed,
             "rng_state": self.rng.getstate(),
-            "alpha": self.alpha,
+            "queue_rng_state": self.queue_rng.getstate(),
+            "reference_rng_state": self.reference_rng.getstate(),
+            "probe_rng_state": self.probe_rng.getstate(),
+            "frontier_rng_state": self.frontier_rng.getstate(),
+            "amr_rng_state": self.amr_rng.getstate(),
+            "alpha": [list(row) for row in self.alpha],
             "frontier_slots": self.frontier_slots,
-            "bin_visit_counts": self.bin_visit_counts,
-            "frontier_visit_counts": self.frontier_visit_counts,
-            "bin_cycles": self.bin_cycles,
+            "bin_visit_counts": list(self.bin_visit_counts),
+            "frontier_visit_counts": list(self.frontier_visit_counts),
+            "bin_cycles": list(self.bin_cycles),
             "bin_queues": [list(queue) for queue in self.bin_queues],
-            "window_steps": list(self.window_steps),
+            "window_steps": json.loads(json.dumps(list(self.window_steps))),
             "a_ref": self.a_ref,
             "drift_windows": self.drift_windows,
             "healthy_windows": self.healthy_windows,
             "last_control_step": self.last_control_step,
-            "last_sample": self.last_sample,
-            "control_history": self.control_history,
+            "last_sample": (
+                None
+                if self.last_sample is None
+                else json.loads(json.dumps(self.last_sample))
+            ),
+            "control_history": json.loads(json.dumps(self.control_history)),
             "progressive_config": self._progressive_config(),
             "progressive_rng_state": self.progressive_rng.getstate(),
-            "progressive_history": list(self.progressive_history),
+            "progressive_history": json.loads(
+                json.dumps(list(self.progressive_history))
+            ),
             "frontier_level": self.frontier_level,
             "promotion_counter": self.promotion_counter,
             "promotion_probe_bin": self.promotion_probe_bin,
             "rollback_counter": self.rollback_counter,
             "cooldown_until": self.cooldown_until,
-            "progressive_last_report": self.progressive_last_report,
+            "progressive_last_report": (
+                None
+                if self.progressive_last_report is None
+                else json.loads(json.dumps(self.progressive_last_report))
+            ),
             "hard_slot_promotion_counter": (
                 self.hard_slot_promotion_counter
             ),
@@ -2222,6 +2589,7 @@ class LengthFrontierController:
             self.schema_version,
             self.progressive31_schema_version,
             self.pac_schema_version,
+            self.constrained_schema_version,
             self.local_schema_version,
             self.legacy_schema_version,
         }:
@@ -2233,6 +2601,7 @@ class LengthFrontierController:
             self.schema_version,
             self.progressive31_schema_version,
             self.pac_schema_version,
+            self.constrained_schema_version,
             self.local_schema_version,
         } and saved_mode != self.sampling_mode:
             raise RuntimeError(
@@ -2250,7 +2619,12 @@ class LengthFrontierController:
         if (
             state_schema == self.local_schema_version
             and self.sampling_mode
-            in {"progressive_v3", "progressive_v3_1", "pac_v1"}
+            in {
+                "progressive_v3",
+                "progressive_v3_1",
+                "pac_v1",
+                "constrained_v4",
+            }
         ):
             raise RuntimeError(
                 "local_v2 state must be explicitly migrated before starting "
@@ -2258,7 +2632,14 @@ class LengthFrontierController:
             )
         if state.get("dataset_fingerprint") != self.dataset_fingerprint:
             raise RuntimeError("length-frontier dataset fingerprint mismatch")
-        self.rng.setstate(state["rng_state"])
+        self.queue_rng.setstate(
+            state.get("queue_rng_state", state["rng_state"])
+        )
+        if "reference_rng_state" in state:
+            self.reference_rng.setstate(state["reference_rng_state"])
+            self.probe_rng.setstate(state["probe_rng_state"])
+            self.frontier_rng.setstate(state["frontier_rng_state"])
+            self.amr_rng.setstate(state["amr_rng_state"])
         self.alpha = [
             [float(value) for value in row] for row in state["alpha"]
         ]
@@ -2297,6 +2678,7 @@ class LengthFrontierController:
             "progressive_v3",
             "progressive_v3_1",
             "pac_v1",
+            "constrained_v4",
         }:
             saved_config = state.get("progressive_config")
             if saved_config != self._progressive_config():
@@ -2312,6 +2694,14 @@ class LengthFrontierController:
                 ),
                 maxlen=self.progressive_history_steps * self.batch_size,
             )
+            if self.sampling_mode == "constrained_v4":
+                saved_report = state.get("progressive_last_report")
+                self.progressive_last_report = (
+                    None
+                    if saved_report is None
+                    else dict(saved_report)
+                )
+                return
             level = state.get("frontier_level")
             if level is None and self.progressive_history:
                 self.frontier_level = None
@@ -2328,7 +2718,11 @@ class LengthFrontierController:
                     state.get("cooldown_until", -1)
                 )
                 self.progressive_last_report = None
-                if self.sampling_mode == "pac_v1":
+                if self.sampling_mode == "constrained_v4":
+                    self._update_constrained_controller(
+                        step=self.last_control_step
+                    )
+                elif self.sampling_mode == "pac_v1":
                     self._update_pac_controller(
                         step=self.last_control_step
                     )

@@ -77,6 +77,18 @@ data:
     progressive_transition_lcb_ratio: 0.70
     progressive_rollback_ratio: 0.70
     progressive_rollback_probability: 0.20
+    # Constrained-v4 keeps one reference group per raw-length capability bin,
+    # then uses a conservative full-cost LCB to allocate at most two directed
+    # acquisition groups. Insufficient evidence always falls back to reference.
+    constrained_min_groups: 8
+    constrained_min_mixed_groups: 2
+    constrained_max_sim_cost_ratio: 1.50
+    constrained_max_token_cost_ratio: 1.50
+    constrained_min_sim_lcb: 0.0
+    constrained_min_token_lcb: 0.0
+    # Online AMR may replace at most one initial group, so reserve one of the
+    # two total intervention slots and allow at most one direct Frontier group.
+    constrained_reserved_amr_slots: 1
 
 algorithm:
   adv_estimator: grpo
@@ -150,13 +162,16 @@ actor_rollout_ref:
     frontier_gradient_guard:
       enable: false
       mode: diagnostic
+      objective_mode: official
       snapshot_device: cpu
       start_step: 21
       apply_after_step: 21
       epsilon: 1.0e-12
       min_reference_grad_norm: 1.0e-8
       min_intervention_grad_norm: 1.0e-8
-      max_correction_ratio: 1.0
+      # In constrained mode this is a trust ratio: larger required repairs
+      # discard intervention and use the capability-reference update only.
+      max_correction_ratio: 0.10
       per_block_every: 5
     ulysses_sequence_parallel_size: 1
     strategy: fsdp2

@@ -41,6 +41,7 @@ DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
 CONTINUOUS_STAGE_MODE=${CONTINUOUS_STAGE_MODE:-0}
 FRONTIER_GRADIENT_GUARD_ENABLE=${FRONTIER_GRADIENT_GUARD_ENABLE:-0}
 FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE:-project}
+FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
 FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
@@ -75,7 +76,8 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
-   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
+   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -838,7 +840,11 @@ fi
   echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "controller_resume_from=${resume:-none}"
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+    if [[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]]; then
+      echo "method=Capability-Constrained Dual-Frontier GRPO v4"
+      echo "method_scope=capability-balanced reference plus cost-gated acquisition and actual-harm guard"
+      echo "optimizer_initialization=official_SFT_schedule"
+    elif [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
       echo "method=PAC-GRPO-v1 post-checkpoint intervention"
       echo "method_scope=mechanism study; tail-priority anchor surrogate, not final CVaR claim"
       echo "optimizer_initialization=fresh_from_model-only_official_RL350_checkpoint"
@@ -855,6 +861,7 @@ fi
   echo "continuous_stage_mode=${CONTINUOUS_STAGE_MODE}"
   echo "frontier_gradient_guard_enable=${FRONTIER_GRADIENT_GUARD_ENABLE}"
   echo "frontier_gradient_guard_mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+  echo "frontier_gradient_guard_objective=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}"
   echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
   echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
   echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
@@ -888,8 +895,11 @@ fi
     scripts/run_activevln_counterfactual_rbs350_controller.sh \
     scripts/run_activevln_length_dual_frontier_gradient350_controller.sh \
     LENGTH_DUAL_FRONTIER_GRADIENT_GUARD_RUN_SPEC.md \
+    scripts/run_activevln_constrained_v4_350_controller.sh \
+    CAPABILITY_CONSTRAINED_V4_RUN_SPEC.md \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
+    tools/rbs/analyze_constrained_v4.py \
     tools/rbs/pac_anchor.py \
     tools/rbs/build_stratified_eval_proxy.py \
     tools/rbs/migrate_progressive_frontier_v3.py \
@@ -919,9 +929,9 @@ if [[ -z "${resume}" ]]; then
   # for causal attribution. Historical evaluations used different chunk/seed
   # schedules and are diagnostics only.
   run_official_eval500 0
-  # The untouched official RL350 checkpoint is a real candidate.  If neither
-  # intervention stage beats it, best selection must remain at step0 rather
-  # than falsely labeling a degraded PAC checkpoint as "best".
+  # The untouched input model is a real candidate (SFT for full schedules,
+  # official RL350 for continuation studies). Never label a degraded stage as
+  # best merely because it is newer.
   update_best_step 0
 else
   echo "Controller recovery: smoke already passed; skipping it and completed stages through step ${resume_step}."

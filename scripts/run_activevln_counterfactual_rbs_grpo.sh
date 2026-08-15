@@ -47,6 +47,7 @@ RBS_MIN_REMAINING_TURNS=${RBS_MIN_REMAINING_TURNS:-8}
 ROLLOUT_GPU_MEMORY_UTILIZATION=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.42}
 FRONTIER_GRADIENT_GUARD_ENABLE=${FRONTIER_GRADIENT_GUARD_ENABLE:-0}
 FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE:-project}
+FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
 FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
@@ -60,7 +61,8 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
-   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
+   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -72,6 +74,11 @@ fi
 if [[ "${FRONTIER_GRADIENT_GUARD_MODE}" != "diagnostic" \
    && "${FRONTIER_GRADIENT_GUARD_MODE}" != "project" ]]; then
   echo "Unsupported FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE}" >&2
+  exit 2
+fi
+if [[ "${FRONTIER_GRADIENT_GUARD_OBJECTIVE}" != "official" \
+   && "${FRONTIER_GRADIENT_GUARD_OBJECTIVE}" != "capability_balanced" ]]; then
+  echo "Unsupported FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}" >&2
   exit 2
 fi
 if ! [[ "${RUN_UNTIL_STEP}" =~ ^[0-9]+$ ]] \
@@ -294,6 +301,7 @@ echo "log_file=${LOG_FILE}"
 echo "resume_from_path=${RESUME_FROM_PATH:-disabled}"
 echo "frontier_gradient_guard_enable=${FRONTIER_GRADIENT_GUARD_ENABLE}"
 echo "frontier_gradient_guard_mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+echo "frontier_gradient_guard_objective=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}"
 echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
 echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
 echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
@@ -304,16 +312,25 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   if [[ "${LENGTH_FRONTIER_MODE}" == "progressive_v3" ]]; then
     LENGTH_FRONTIER_MAX_SLOTS=3
   fi
+  LENGTH_FRONTIER_MIN_SLOTS=2
+  LENGTH_FRONTIER_EXPLORATION_SLOTS=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 1)
+  LENGTH_FRONTIER_WARMUP_STEPS=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 20)
+  if [[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]]; then
+    LENGTH_FRONTIER_MIN_SLOTS=0
+    LENGTH_FRONTIER_MAX_SLOTS=2
+    LENGTH_FRONTIER_EXPLORATION_SLOTS=0
+    LENGTH_FRONTIER_WARMUP_STEPS=0
+  fi
   DUAL_FRONTIER_OVERRIDES=(
     "data.length_frontier.enable=true"
     "data.length_frontier.raw_gt_path=${RAW_TRAIN_GT}"
     "data.length_frontier.train_episodes_path=${RAW_TRAIN_EPISODES}"
     "data.length_frontier.seed=${SEED}"
     "data.length_frontier.sampling_mode=${LENGTH_FRONTIER_MODE}"
-    "data.length_frontier.min_frontier_slots=2"
+    "data.length_frontier.min_frontier_slots=${LENGTH_FRONTIER_MIN_SLOTS}"
     "data.length_frontier.max_frontier_slots=${LENGTH_FRONTIER_MAX_SLOTS}"
-    "data.length_frontier.exploration_slots=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 1)"
-    "data.length_frontier.warmup_steps=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 20)"
+    "data.length_frontier.exploration_slots=${LENGTH_FRONTIER_EXPLORATION_SLOTS}"
+    "data.length_frontier.warmup_steps=${LENGTH_FRONTIER_WARMUP_STEPS}"
     "data.length_frontier.progressive_history_steps=50"
     "data.length_frontier.progressive_min_groups=20"
     "data.length_frontier.progressive_min_mixed_groups=5"
@@ -333,6 +350,11 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.progressive_transition_lcb_ratio=0.70"
     "data.length_frontier.progressive_rollback_ratio=0.70"
     "data.length_frontier.progressive_rollback_probability=0.20"
+    "data.length_frontier.constrained_min_groups=${CONSTRAINED_MIN_GROUPS:-8}"
+    "data.length_frontier.constrained_min_mixed_groups=${CONSTRAINED_MIN_MIXED_GROUPS:-2}"
+    "data.length_frontier.constrained_max_sim_cost_ratio=${CONSTRAINED_MAX_SIM_COST_RATIO:-1.50}"
+    "data.length_frontier.constrained_max_token_cost_ratio=${CONSTRAINED_MAX_TOKEN_COST_RATIO:-1.50}"
+    "data.length_frontier.constrained_reserved_amr_slots=${CONSTRAINED_RESERVED_AMR_SLOTS:-1}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -371,6 +393,7 @@ if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
     "actor_rollout_ref.actor.ract_gradient_repair.enable=false"
     "actor_rollout_ref.actor.frontier_gradient_guard.enable=true"
     "actor_rollout_ref.actor.frontier_gradient_guard.mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+    "actor_rollout_ref.actor.frontier_gradient_guard.objective_mode=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}"
     "actor_rollout_ref.actor.frontier_gradient_guard.snapshot_device=cpu"
     "actor_rollout_ref.actor.frontier_gradient_guard.start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
     "actor_rollout_ref.actor.frontier_gradient_guard.apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"

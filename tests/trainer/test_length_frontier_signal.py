@@ -95,6 +95,7 @@ def test_frontier_gradient_masks_partition_roles_and_amr_without_prefix():
                     "episode_id": episode_id,
                     "initial_normal_episode_id": episode_id,
                     "initial_normal_frontier_role": role,
+                    "initial_normal_length_bin": episode_id // 10 - 1,
                     "sample_state_type": sample_type,
                     "recovery_sampling": (
                         None if strategy is None else {"strategy": strategy}
@@ -125,29 +126,132 @@ def test_frontier_gradient_masks_partition_roles_and_amr_without_prefix():
     assert metrics["frontier_guard/intervention_groups"] == 2.0
     assert metrics["frontier_guard/frontier_rows"] == 4.0
     assert metrics["frontier_guard/amr_rows"] == 4.0
+    assert metrics["frontier_guard/rho"] == pytest.approx(0.25)
+    assert batch.batch["frontier_guard_loss_coefficient"].sum().item() == pytest.approx(1.0)
 
 
-def test_frontier_guard_projects_only_intervention_against_reference():
+def test_capability_balanced_coefficients_equalize_bins_and_preserve_rho():
+    info_rows = []
+    row_lengths = []
+    episode_id = 100
+    for length_bin in range(5):
+        for branch in range(4):
+            info_rows.append(
+                {
+                    "episode_id": episode_id,
+                    "initial_normal_episode_id": episode_id,
+                    "initial_normal_frontier_role": (
+                        f"capability_reference_B{length_bin}"
+                    ),
+                    "initial_normal_length_bin": length_bin,
+                    "sample_state_type": "normal",
+                    "recovery_sampling": None,
+                }
+            )
+            row_lengths.append(length_bin + branch + 1)
+        episode_id += 1
+    for intervention in range(2):
+        for branch in range(4):
+            info_rows.append(
+                {
+                    "episode_id": episode_id,
+                    "initial_normal_episode_id": episode_id,
+                    "initial_normal_frontier_role": (
+                        "constrained_acquisition_frontier"
+                    ),
+                    "initial_normal_length_bin": intervention + 2,
+                    "sample_state_type": "normal",
+                    "recovery_sampling": None,
+                }
+            )
+            row_lengths.append(branch + 2)
+        episode_id += 1
+    max_length = max(row_lengths)
+    response_mask = torch.zeros(len(row_lengths), max_length)
+    for row_index, length in enumerate(row_lengths):
+        response_mask[row_index, :length] = 1
+    batch = DataProto.from_dict(
+        tensors={
+            "responses": torch.ones(
+                len(row_lengths), max_length, dtype=torch.int64
+            ),
+            "response_mask": response_mask,
+            "advantages": torch.ones_like(response_mask),
+            "replay_prefix_mask": torch.zeros_like(response_mask),
+        },
+        non_tensors={"info": np.array(info_rows, dtype=object)},
+    )
+    metrics = _attach_frontier_gradient_guard_masks(batch)
+    coefficients = batch.batch[
+        "frontier_guard_loss_coefficient"
+    ].reshape(-1)
+    assert metrics["frontier_guard/rho"] == pytest.approx(0.25)
+    for length_bin in range(5):
+        rows = torch.tensor(
+            [
+                info["initial_normal_length_bin"] == length_bin
+                and info["initial_normal_frontier_role"].startswith(
+                    "capability_reference_"
+                )
+                for info in info_rows
+            ]
+        )
+        assert coefficients[rows].sum().item() == pytest.approx(0.15)
+    intervention_rows = torch.tensor(
+        [
+            info["initial_normal_frontier_role"]
+            == "constrained_acquisition_frontier"
+            for info in info_rows
+        ]
+    )
+    assert coefficients[intervention_rows].sum().item() == pytest.approx(0.25)
+
+
+def test_frontier_guard_projects_only_when_total_harms_capability():
     actor = object.__new__(DataParallelPPOActor)
     actor.actor_module = torch.nn.Linear(2, 1, bias=False)
     parameter = actor.actor_module.weight
-    # g_reference=[1, 0], g_intervention=[-1, 0], g_total=[0, 0].
-    # The intervention projects to zero and the trusted reference is preserved.
-    parameter.grad = torch.tensor([[-1.0, 0.0]])
+    # g_cap=[1, 0], g_intervention=[-1.05, 0], g_total=[-0.05, 0].
+    # A 4.8% intervention correction is trusted and lands on the boundary.
+    parameter.grad = torch.tensor([[-1.05, 0.0]])
     metrics = actor._restore_or_project_frontier_gradients(
-        total_gradients={"weight": torch.zeros_like(parameter.grad)},
+        total_gradients={"weight": torch.tensor([[-0.05, 0.0]])},
         mode="project",
         global_step=21,
         apply_after_step=21,
         epsilon=1.0e-12,
         min_reference_norm=1.0e-8,
         min_intervention_norm=1.0e-8,
-        max_correction_ratio=1.0,
+        max_correction_ratio=0.1,
         log_per_block=True,
     )
     assert metrics["actor/frontier_guard_grad_cosine"] == pytest.approx(-1.0)
+    assert metrics["actor/frontier_guard_grad_actual_harm"] == 1.0
     assert metrics["actor/frontier_guard_grad_projection_applied"] == 1.0
     assert metrics[
-        "actor/frontier_guard_grad_projected_intervention_reference_dot"
-    ] == pytest.approx(0.0)
+        "actor/frontier_guard_grad_post_capability_margin"
+    ] == pytest.approx(0.0, abs=1.0e-6)
+    assert parameter.grad[0, 0].item() == pytest.approx(0.0, abs=1.0e-6)
+
+
+def test_frontier_guard_falls_back_when_required_repair_is_too_large():
+    actor = object.__new__(DataParallelPPOActor)
+    actor.actor_module = torch.nn.Linear(2, 1, bias=False)
+    parameter = actor.actor_module.weight
+    # g_cap=[1, 0], g_intervention=[-2, 0], g_total=[-1, 0].
+    parameter.grad = torch.tensor([[-2.0, 0.0]])
+    metrics = actor._restore_or_project_frontier_gradients(
+        total_gradients={"weight": torch.tensor([[-1.0, 0.0]])},
+        mode="project",
+        global_step=21,
+        apply_after_step=21,
+        epsilon=1.0e-12,
+        min_reference_norm=1.0e-8,
+        min_intervention_norm=1.0e-8,
+        max_correction_ratio=0.1,
+        log_per_block=False,
+    )
+    assert metrics["actor/frontier_guard_grad_actual_harm"] == 1.0
+    assert metrics["actor/frontier_guard_grad_projection_applied"] == 0.0
+    assert metrics["actor/frontier_guard_grad_reference_fallback"] == 1.0
     assert torch.equal(parameter.grad, torch.tensor([[1.0, 0.0]]))

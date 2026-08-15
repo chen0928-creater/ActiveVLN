@@ -149,8 +149,10 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
     intervention_rows = []
     frontier_rows = []
     amr_rows = []
+    length_bins = []
     reference_group_ids = set()
     intervention_group_ids = set()
+    constrained_sampler_seen = False
     for row_index, info in enumerate(info_rows):
         if not isinstance(info, dict):
             raise TypeError(
@@ -158,7 +160,36 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
                 f"row={row_index}, type={type(info)!r}"
             )
         role = str(info.get("initial_normal_frontier_role", "")).strip()
-        if role not in {"uniform", "frontier", "exploration"}:
+        valid_reference_role = bool(
+            role in {"uniform", "exploration"}
+            or role.startswith(
+                (
+                    "capability_reference_",
+                    "coverage_reference",
+                    "reference_fallback_",
+                )
+            )
+        )
+        valid_intervention_role = bool(
+            role == "frontier"
+            or role.startswith(
+                (
+                    "local_frontier",
+                    "progressive_frontier",
+                    "pac_",
+                    "constrained_acquisition_frontier",
+                )
+            )
+        )
+        constrained_sampler_seen = constrained_sampler_seen or role.startswith(
+            (
+                "capability_reference_",
+                "coverage_reference",
+                "reference_fallback_",
+                "constrained_acquisition_frontier",
+            )
+        )
+        if not (valid_reference_role or valid_intervention_role):
             raise RuntimeError(
                 "frontier gradient guard found an invalid/missing sampler role: "
                 f"row={row_index}, role={role!r}"
@@ -172,7 +203,14 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
                 "adaptive_completion_maturation_4new",
             }
         )
-        is_frontier = role == "frontier"
+        length_bin = int(info.get("initial_normal_length_bin", -1))
+        if not 0 <= length_bin < 5:
+            raise RuntimeError(
+                "frontier gradient guard requires a valid raw-length bin: "
+                f"row={row_index}, bin={length_bin}"
+            )
+        length_bins.append(length_bin)
+        is_frontier = valid_intervention_role
         is_intervention = is_frontier or is_amr
         intervention_rows.append(is_intervention)
         frontier_rows.append(is_frontier)
@@ -185,6 +223,13 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
             intervention_group_ids.add(group_id)
         else:
             reference_group_ids.add(group_id)
+
+    overlap_groups = reference_group_ids.intersection(intervention_group_ids)
+    if overlap_groups:
+        raise RuntimeError(
+            "a GRPO group was split across reference/intervention sources: "
+            f"{sorted(overlap_groups)}"
+        )
 
     row_selector = torch.tensor(
         intervention_rows,
@@ -207,6 +252,69 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
 
     batch.batch["frontier_guard_reference_mask"] = reference_mask
     batch.batch["frontier_guard_intervention_mask"] = intervention_mask
+
+    # Formal source weighting for the capability-balanced objective.  The
+    # coefficient is normalized over the full pre-dispatch batch.  The actor
+    # later restores its exact magnitude despite micro-batch size one.
+    row_tokens = response_mask.to(torch.float64).sum(dim=-1)
+    bin_tensor = torch.tensor(
+        length_bins, device=response_mask.device, dtype=torch.int64
+    )
+    reference_row_selector = ~torch.tensor(
+        intervention_rows, device=response_mask.device, dtype=torch.bool
+    )
+    intervention_row_selector = ~reference_row_selector
+    reference_tokens_by_bin = []
+    for length_bin in range(5):
+        reference_tokens_by_bin.append(
+            row_tokens[reference_row_selector & (bin_tensor == length_bin)].sum()
+        )
+    active_reference_bins = [
+        length_bin
+        for length_bin, token_count in enumerate(reference_tokens_by_bin)
+        if float(token_count.item()) > 0.0
+    ]
+    intervention_token_total = row_tokens[intervention_row_selector].sum()
+    intervention_group_count = len(intervention_group_ids)
+    if constrained_sampler_seen and intervention_group_count > 2:
+        raise RuntimeError(
+            "constrained intervention budget exceeded: "
+            f"groups={intervention_group_count}, maximum=2"
+        )
+    rho = max(0.0, intervention_group_count / 8.0)
+    if float(intervention_token_total.item()) <= 0.0:
+        rho = 0.0
+    if not active_reference_bins:
+        raise RuntimeError(
+            "frontier gradient guard has no capability-reference actor tokens"
+        )
+    coefficients = torch.zeros_like(row_tokens)
+    for row_index in range(len(row_tokens)):
+        token_count = row_tokens[row_index]
+        if float(token_count.item()) <= 0.0:
+            continue
+        if bool(intervention_row_selector[row_index].item()):
+            coefficients[row_index] = (
+                rho * token_count / intervention_token_total.clamp_min(1.0)
+            )
+        else:
+            length_bin = int(bin_tensor[row_index].item())
+            coefficients[row_index] = (
+                (1.0 - rho)
+                * token_count
+                / reference_tokens_by_bin[length_bin].clamp_min(1.0)
+                / len(active_reference_bins)
+            )
+    coefficient_sum = float(coefficients.sum().item())
+    if not math.isclose(coefficient_sum, 1.0, rel_tol=1.0e-6, abs_tol=1.0e-6):
+        raise RuntimeError(
+            "capability/intervention loss coefficients do not sum to one: "
+            f"sum={coefficient_sum}, rho={rho}"
+        )
+    batch.batch["frontier_guard_loss_coefficient"] = coefficients.to(
+        torch.float32
+    ).unsqueeze(-1)
+    batch.batch["frontier_guard_length_bin"] = bin_tensor.unsqueeze(-1)
 
     advantages = batch.batch["advantages"].to(torch.float32)
     reference_tokens = float(reference_mask.sum().item())
@@ -232,6 +340,11 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
         "frontier_guard/intervention_groups": float(
             len(intervention_group_ids)
         ),
+        "frontier_guard/rho": float(rho),
+        "frontier_guard/active_reference_bins": float(
+            len(active_reference_bins)
+        ),
+        "frontier_guard/loss_coefficient_sum": coefficient_sum,
         "frontier_guard/reference_tokens": reference_tokens,
         "frontier_guard/intervention_tokens": intervention_tokens,
         "frontier_guard/reference_advantage_energy": energy(reference_mask),
@@ -1228,6 +1341,39 @@ class RayPPOTrainer:
                 progressive_rollback_probability=float(
                     length_frontier_cfg.get(
                         "progressive_rollback_probability", 0.20
+                    )
+                ),
+                constrained_min_groups=int(
+                    length_frontier_cfg.get("constrained_min_groups", 8)
+                ),
+                constrained_min_mixed_groups=int(
+                    length_frontier_cfg.get(
+                        "constrained_min_mixed_groups", 2
+                    )
+                ),
+                constrained_max_sim_cost_ratio=float(
+                    length_frontier_cfg.get(
+                        "constrained_max_sim_cost_ratio", 1.50
+                    )
+                ),
+                constrained_max_token_cost_ratio=float(
+                    length_frontier_cfg.get(
+                        "constrained_max_token_cost_ratio", 1.50
+                    )
+                ),
+                constrained_min_sim_lcb=float(
+                    length_frontier_cfg.get(
+                        "constrained_min_sim_lcb", 0.0
+                    )
+                ),
+                constrained_min_token_lcb=float(
+                    length_frontier_cfg.get(
+                        "constrained_min_token_lcb", 0.0
+                    )
+                ),
+                constrained_reserved_amr_slots=int(
+                    length_frontier_cfg.get(
+                        "constrained_reserved_amr_slots", 1
                     )
                 ),
                 expected_bin_counts=(
@@ -2840,6 +2986,60 @@ class RayPPOTrainer:
                                                 role_efficiency[
                                                     "frontier_to_uniform_ratio"
                                                 ]
+                                            ),
+                                        }
+                                    )
+                            constrained_report = frontier_report.get(
+                                "constrained"
+                            )
+                            if constrained_report:
+                                selected_bins = set(
+                                    int(value)
+                                    for value in constrained_report.get(
+                                        "intervention_bins", []
+                                    )
+                                )
+                                metrics.update(
+                                    {
+                                        "length_frontier/constrained_intervention_slots": float(
+                                            constrained_report[
+                                                "intervention_slots"
+                                            ]
+                                        ),
+                                        "length_frontier/constrained_any_intervention": float(
+                                            bool(selected_bins)
+                                        ),
+                                    }
+                                )
+                                for row in constrained_report["bins"]:
+                                    length_bin = int(row["length_bin"])
+                                    prefix = (
+                                        f"length_frontier/B{length_bin}"
+                                    )
+                                    metrics.update(
+                                        {
+                                            f"{prefix}_groups": float(
+                                                row["recent_group_count"]
+                                            ),
+                                            f"{prefix}_mixed": float(
+                                                row["mixed_group_count"]
+                                            ),
+                                            f"{prefix}_sim_lcb": float(
+                                                row["sim_efficiency_lcb"]
+                                            ),
+                                            f"{prefix}_token_lcb": float(
+                                                row["token_efficiency_lcb"]
+                                            ),
+                                            f"{prefix}_sim_cost": float(
+                                                row[
+                                                    "mean_simulator_actions"
+                                                ]
+                                            ),
+                                            f"{prefix}_token_cost": float(
+                                                row["mean_sampled_tokens"]
+                                            ),
+                                            f"{prefix}_selected": float(
+                                                length_bin in selected_bins
                                             ),
                                         }
                                     )

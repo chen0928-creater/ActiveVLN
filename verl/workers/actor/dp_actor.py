@@ -710,11 +710,38 @@ class DataParallelPPOActor(BasePPOActor):
                     clip_ratio_c=clip_ratio_c,
                     loss_agg_mode="token-mean",
                 )
-                contribution = (
-                    intervention_loss
-                    * n_intervention
-                    / n_all.clamp_min(1.0)
-                )
+                objective_mode = str(
+                    self.config.get("frontier_gradient_guard", {}).get(
+                        "objective_mode", "official"
+                    )
+                ).lower()
+                if objective_mode == "capability_balanced":
+                    coefficients = micro[
+                        "frontier_guard_loss_coefficient"
+                    ].reshape(-1)
+                    if len(coefficients) != 1:
+                        raise RuntimeError(
+                            "capability-balanced intervention backward "
+                            "requires one row per micro-batch"
+                        )
+                    dp_world_size = (
+                        torch.distributed.get_world_size()
+                        if torch.distributed.is_available()
+                        and torch.distributed.is_initialized()
+                        else 1
+                    )
+                    contribution = (
+                        intervention_loss
+                        * coefficients[0].to(intervention_loss.dtype)
+                        * float(dp_world_size)
+                        * float(self.gradient_accumulation)
+                    )
+                else:
+                    contribution = (
+                        intervention_loss
+                        * n_intervention
+                        / n_all.clamp_min(1.0)
+                    )
                 intervention_loss_sum += float(contribution.detach().item())
             else:
                 # Preserve the FSDP backward/collective schedule when a local
@@ -745,12 +772,14 @@ class DataParallelPPOActor(BasePPOActor):
         max_correction_ratio: float,
         log_per_block: bool,
     ) -> dict[str, float]:
-        """Protect the reference source by projecting only intervention.
+        """Apply a trust-gated correction only for actual capability harm.
 
-        Let ``g_r`` be uniform/coverage gradient and ``g_i`` the directed
-        frontier/AMR gradient.  When they conflict, replace ``g_i`` by its
-        projection onto ``{g: <g, g_r> >= 0}``, while leaving ``g_r`` intact.
-        The bounded correction is applied globally across all FSDP shards.
+        A negative ``<g_cap, g_intervention>`` is merely source disagreement.
+        Intervention is harmful only when the *proposed total update* also has
+        ``<g_cap, g_total> < 0``.  Small corrections are projected to the
+        boundary; a correction larger than the trust ratio falls back to the
+        capability-reference gradient rather than applying a clipped, still
+        unsafe intervention.
         """
 
         first_total = next(iter(total_gradients.values()), None)
@@ -823,15 +852,17 @@ class DataParallelPPOActor(BasePPOActor):
             if reference_norm > 0.0 and intervention_norm > 0.0
             else 0.0
         )
-        raw_beta = max(0.0, -dot / max(reference_sq, float(epsilon)))
-        max_beta = (
-            float(max_correction_ratio)
-            * intervention_norm
-            / max(reference_norm, float(epsilon))
-            if reference_norm > 0.0
+        total_reference_dot = reference_sq + dot
+        raw_beta = max(
+            0.0,
+            -total_reference_dot / max(reference_sq, float(epsilon)),
+        )
+        correction_ratio = (
+            raw_beta * reference_norm
+            / max(intervention_norm, float(epsilon))
+            if intervention_norm > 0.0
             else 0.0
         )
-        beta = min(raw_beta, max_beta)
         finite = all(
             math.isfinite(value)
             for value in (
@@ -840,17 +871,30 @@ class DataParallelPPOActor(BasePPOActor):
                 intervention_sq,
                 total_sq,
                 cosine,
-                beta,
+                raw_beta,
+                correction_ratio,
             )
         )
+        actual_harm = bool(total_reference_dot < 0.0)
         should_project = bool(
             mode == "project"
             and int(global_step) >= int(apply_after_step)
-            and dot < 0.0
+            and actual_harm
             and reference_norm >= float(min_reference_norm)
             and intervention_norm >= float(min_intervention_norm)
             and finite
-            and beta > 0.0
+            and raw_beta > 0.0
+            and correction_ratio <= float(max_correction_ratio)
+        )
+        should_fallback = bool(
+            mode == "project"
+            and int(global_step) >= int(apply_after_step)
+            and actual_harm
+            and reference_norm >= float(min_reference_norm)
+            and intervention_norm >= float(min_intervention_norm)
+            and finite
+            and raw_beta > 0.0
+            and correction_ratio > float(max_correction_ratio)
         )
 
         for name, parameter in self.actor_module.named_parameters():
@@ -866,22 +910,28 @@ class DataParallelPPOActor(BasePPOActor):
             if should_project:
                 # g_final = g_total + beta * (g_total - g_intervention)
                 #         = g_reference + projected(g_intervention).
-                intervention.mul_(-beta).add_(
-                    total_local, alpha=(1.0 + beta)
+                intervention.mul_(-raw_beta).add_(
+                    total_local, alpha=(1.0 + raw_beta)
                 )
+            elif should_fallback:
+                intervention.mul_(-1.0).add_(total_local)
             else:
                 intervention.copy_(total_local)
 
         projected_intervention_dot = (
-            dot + beta * reference_sq if should_project else dot
+            dot + raw_beta * reference_sq if should_project else dot
         )
-        total_reference_dot = reference_sq + dot
         projected_sq = (
             total_sq
-            + 2.0 * beta * total_reference_dot
-            + beta * beta * reference_sq
+            + 2.0 * raw_beta * total_reference_dot
+            + raw_beta * raw_beta * reference_sq
             if should_project
-            else total_sq
+            else (reference_sq if should_fallback else total_sq)
+        )
+        post_capability_margin = (
+            total_reference_dot + raw_beta * reference_sq
+            if should_project
+            else (reference_sq if should_fallback else total_reference_dot)
         )
         metrics = {
             "actor/frontier_guard_grad_reference_norm": reference_norm,
@@ -890,10 +940,24 @@ class DataParallelPPOActor(BasePPOActor):
             "actor/frontier_guard_grad_dot": dot,
             "actor/frontier_guard_grad_cosine": cosine,
             "actor/frontier_guard_grad_conflict": float(dot < 0.0),
+            "actor/frontier_guard_grad_capability_margin": total_reference_dot,
+            "actor/frontier_guard_grad_actual_harm": float(actual_harm),
             "actor/frontier_guard_grad_raw_beta": raw_beta,
-            "actor/frontier_guard_grad_beta": beta if should_project else 0.0,
+            "actor/frontier_guard_grad_beta": (
+                raw_beta if should_project else 0.0
+            ),
+            "actor/frontier_guard_grad_correction_ratio": correction_ratio,
+            "actor/frontier_guard_grad_trust_ratio": float(
+                max_correction_ratio
+            ),
             "actor/frontier_guard_grad_projection_applied": float(
                 should_project
+            ),
+            "actor/frontier_guard_grad_reference_fallback": float(
+                should_fallback
+            ),
+            "actor/frontier_guard_grad_post_capability_margin": (
+                post_capability_margin
             ),
             "actor/frontier_guard_grad_projected_intervention_reference_dot": (
                 projected_intervention_dot
@@ -1033,6 +1097,9 @@ class DataParallelPPOActor(BasePPOActor):
         frontier_guard_mode = str(
             frontier_guard_cfg.get("mode", "diagnostic")
         ).lower()
+        frontier_objective_mode = str(
+            frontier_guard_cfg.get("objective_mode", "official")
+        ).lower()
         frontier_guard_start_step = int(
             frontier_guard_cfg.get("start_step", 21)
         )
@@ -1076,6 +1143,18 @@ class DataParallelPPOActor(BasePPOActor):
                 "frontier_guard_reference_mask",
                 "frontier_guard_intervention_mask",
             }
+            if frontier_objective_mode == "capability_balanced":
+                required_masks.update(
+                    {
+                        "frontier_guard_loss_coefficient",
+                        "frontier_guard_length_bin",
+                    }
+                )
+            elif frontier_objective_mode != "official":
+                raise ValueError(
+                    "frontier_gradient_guard.objective_mode must be official "
+                    "or capability_balanced"
+                )
             missing = sorted(required_masks.difference(data.batch.keys()))
             if missing:
                 raise RuntimeError(
@@ -1104,6 +1183,13 @@ class DataParallelPPOActor(BasePPOActor):
                 raise ValueError(
                     "frontier gradient guard requires ppo_epochs=1"
                 )
+            if (
+                frontier_objective_mode == "capability_balanced"
+                and int(self.config.ppo_micro_batch_size_per_gpu) != 1
+            ):
+                raise ValueError(
+                    "capability-balanced loss requires actor micro-batch size 1"
+                )
             if bool(self.config.get("pac_anchor_loss", {}).get("enable", False)):
                 raise ValueError(
                     "frontier gradient guard is incompatible with PAC"
@@ -1114,6 +1200,15 @@ class DataParallelPPOActor(BasePPOActor):
                 raise ValueError(
                     "frontier gradient guard is incompatible with IL"
                 )
+            frontier_guard_active = bool(
+                frontier_guard_active
+                and int(
+                    data.batch["frontier_guard_intervention_mask"]
+                    .sum()
+                    .item()
+                )
+                > 0
+            )
 
         select_keys = [
             "responses",
@@ -1129,6 +1224,8 @@ class DataParallelPPOActor(BasePPOActor):
             "ract_cf_mask",
             "frontier_guard_reference_mask",
             "frontier_guard_intervention_mask",
+            "frontier_guard_loss_coefficient",
+            "frontier_guard_length_bin",
         ]
         pac_anchor_cfg = self.config.get("pac_anchor_loss", {})
         pac_anchor_enabled = bool(pac_anchor_cfg.get("enable", False))
@@ -1369,6 +1466,54 @@ class DataParallelPPOActor(BasePPOActor):
                         policy_loss = pg_loss - entropy_loss * entropy_coeff
                     else:
                         policy_loss = pg_loss
+
+                    if (
+                        frontier_guard_enabled
+                        and frontier_objective_mode
+                        == "capability_balanced"
+                    ):
+                        coefficient_values = data[
+                            "frontier_guard_loss_coefficient"
+                        ].reshape(-1)
+                        if len(coefficient_values) != 1:
+                            raise RuntimeError(
+                                "capability-balanced objective requires one "
+                                "rollout row per micro-batch"
+                            )
+                        loss_coefficient = coefficient_values[0].to(
+                            policy_loss.dtype
+                        )
+                        dp_world_size = (
+                            torch.distributed.get_world_size()
+                            if torch.distributed.is_available()
+                            and torch.distributed.is_initialized()
+                            else 1
+                        )
+                        # The ordinary path averages eight local micro losses
+                        # and FSDP then averages DP ranks.  Coefficients were
+                        # normalized over the pre-dispatch global batch, so
+                        # undo both local averaging and DP averaging here.
+                        policy_loss = (
+                            policy_loss
+                            * loss_coefficient
+                            * float(dp_world_size)
+                            * float(self.gradient_accumulation)
+                        )
+                        micro_batch_metrics.update(
+                            {
+                                "actor/frontier_guard_loss_coefficient": (
+                                    loss_coefficient.detach().item()
+                                ),
+                                "actor/frontier_guard_capability_bin": float(
+                                    data["frontier_guard_length_bin"]
+                                    .reshape(-1)[0]
+                                    .item()
+                                ),
+                                "actor/frontier_guard_weighted_pg_loss": (
+                                    policy_loss.detach().item()
+                                ),
+                            }
+                        )
 
                     state_action_il_cfg = self.config.get("state_action_il_loss", {})
                     state_action_il_enabled = bool(

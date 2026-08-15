@@ -68,11 +68,19 @@ def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
             else (
                 2
                 if sampling_mode
-                in {"local_v2", "progressive_v3_1", "pac_v1"}
+                in {
+                    "local_v2",
+                    "progressive_v3_1",
+                    "pac_v1",
+                    "constrained_v4",
+                }
                 else 5
             )
         ),
-        exploration_slots=0 if sampling_mode == "pac_v1" else 1,
+        min_frontier_slots=0 if sampling_mode == "constrained_v4" else 2,
+        exploration_slots=(
+            0 if sampling_mode in {"pac_v1", "constrained_v4"} else 1
+        ),
         expected_bin_counts=None,
     )
 
@@ -155,6 +163,52 @@ def test_progressive_score_is_direction_calibrated():
         progressive_group_score(success_count)
         for success_count in range(5)
     ] == [0.0, 1.0, 1.0, 0.5, 0.0]
+
+
+def test_constrained_v4_guarantees_capability_reference_and_exact_resume(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="constrained_v4"
+    )
+    indices, metadata = controller.sample_batch(step=1)
+    assert len(indices) == 8
+    for length_bin in range(5):
+        assert metadata["roles"].count(
+            f"capability_reference_B{length_bin}"
+        ) == 1
+        assert metadata["batch_bin_counts"][length_bin] >= 1
+    assert metadata["roles"].count("coverage_reference") == 1
+    assert metadata["constrained"]["intervention_slots"] == 0
+
+    groups = []
+    for episode_id, length_bin, role in zip(
+        metadata["episode_ids"],
+        metadata["length_bins"],
+        metadata["roles"],
+    ):
+        groups.append(
+            {
+                "episode_id": episode_id,
+                "length_bin": length_bin,
+                "success_count": 2,
+                "frontier_role": role,
+                "e_expand": 1.0,
+                "e_expand_numerator": 100.0,
+                "sampled_tokens": 1000.0,
+                "simulator_actions": 100.0,
+            }
+        )
+    controller.observe_initial_groups(step=1, groups=groups)
+    state = controller.state_dict()
+    expected_indices, expected_metadata = controller.sample_batch(step=2)
+    restored = _make_controller(
+        tmp_path, seed=2026, sampling_mode="constrained_v4"
+    )
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=2)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
 
 
 def _step250_progressive_observations():
