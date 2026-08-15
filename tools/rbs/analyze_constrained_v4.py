@@ -46,6 +46,7 @@ def analyze(run_dir: Path, window_steps: int) -> dict[str, Any]:
             "metrics": [],
             "roles": Counter(),
             "selected_bins": Counter(),
+            "intervention_fallback_reasons": Counter(),
         }
     )
     for row in evidence:
@@ -60,6 +61,10 @@ def analyze(run_dir: Path, window_steps: int) -> dict[str, Any]:
         windows[key]["selected_bins"].update(
             int(value)
             for value in constrained.get("actual_intervention_bins", [])
+        )
+        windows[key]["intervention_fallback_reasons"].update(
+            str(attempt.get("fallback_reason", "missing"))
+            for attempt in constrained.get("intervention_attempts", [])
         )
 
     reports = []
@@ -118,6 +123,9 @@ def analyze(run_dir: Path, window_steps: int) -> dict[str, Any]:
                 f"B{key}": value
                 for key, value in sorted(payload["selected_bins"].items())
             },
+            "intervention_fallback_reasons": dict(
+                payload["intervention_fallback_reasons"]
+            ),
             "mean_rho": _mean(metric_values("frontier_guard/rho")),
             "mean_active_reference_bins": _mean(
                 metric_values("frontier_guard/active_reference_bins")
@@ -208,6 +216,11 @@ def _markdown(report: dict[str, Any]) -> str:
                 "Selected direct intervention bins: "
                 + json.dumps(
                     window["selected_intervention_bins"], sort_keys=True
+                ),
+                "",
+                "Intervention fallback reasons: "
+                + json.dumps(
+                    window["intervention_fallback_reasons"], sort_keys=True
                 ),
                 "",
             ]

@@ -33,7 +33,7 @@ export EVAL_EPISODES=${EVAL_EPISODES:-613}
 export EVAL_CHUNKS=${EVAL_CHUNKS:-16}
 export EVAL_MAX_ATTEMPTS=${EVAL_MAX_ATTEMPTS:-3}
 
-export RUN_TAG=${RUN_TAG:-20260815_capability_constrained_v4}
+export RUN_TAG=${RUN_TAG:-20260815_capability_constrained_v4_fallbackfix1}
 export EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_capability_constrained_v4_sft_seed${SEED}_step350_official613_${RUN_TAG}}
 export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_capability_constrained_v4}
 export RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}

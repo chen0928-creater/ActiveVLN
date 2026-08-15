@@ -211,6 +211,106 @@ def test_constrained_v4_guarantees_capability_reference_and_exact_resume(
     assert actual_metadata == expected_metadata
 
 
+def _block_bin_after_reference_coverage(controller, blocked_bin):
+    original_pop = controller._pop_from_bin
+
+    def guarded_pop(length_bin, *, selected, bin_counts, scene_counts):
+        if int(length_bin) == int(blocked_bin) and len(selected) >= 6:
+            return None
+        return original_pop(
+            length_bin,
+            selected=selected,
+            bin_counts=bin_counts,
+            scene_counts=scene_counts,
+        )
+
+    controller._pop_from_bin = guarded_pop
+
+
+def _set_constrained_plan(controller, *, planned, eligible):
+    controller.progressive_last_report = {
+        "step": 20,
+        "intervention_slots": len(planned),
+        "reserved_amr_slots": 1,
+        "total_intervention_budget": 2,
+        "intervention_bins": list(planned),
+        "eligible_intervention_bins": list(eligible),
+        "decision": "positive_cost_safe_lcb",
+        "bins": [
+            {
+                "length_bin": length_bin,
+                "eligible": length_bin in set(eligible),
+            }
+            for length_bin in range(5)
+        ],
+    }
+
+
+def test_constrained_v4_substitutes_only_another_eligible_bin(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=31, sampling_mode="constrained_v4"
+    )
+    _set_constrained_plan(controller, planned=[1], eligible=[1, 3])
+    _block_bin_after_reference_coverage(controller, blocked_bin=1)
+
+    _, metadata = controller.sample_batch(step=21)
+    constrained = metadata["constrained"]
+    assert constrained["planned_intervention_bins"] == [1]
+    assert constrained["eligible_intervention_bins"] == [1, 3]
+    assert constrained["actual_intervention_bins"] == [3]
+    assert metadata["roles"].count(
+        "constrained_acquisition_frontier"
+    ) == 1
+    intervention_index = metadata["roles"].index(
+        "constrained_acquisition_frontier"
+    )
+    assert metadata["length_bins"][intervention_index] == 3
+    assert constrained["intervention_attempts"] == [
+        {
+            "planned_bin": 1,
+            "actual_bin": 3,
+            "eligible_bins": [1, 3],
+            "fallback_reason": (
+                "planned_unavailable_other_eligible_selected"
+            ),
+        }
+    ]
+
+
+def test_constrained_v4_uses_reference_when_no_eligible_bin_is_available(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=37, sampling_mode="constrained_v4"
+    )
+    _set_constrained_plan(controller, planned=[1], eligible=[1])
+    _block_bin_after_reference_coverage(controller, blocked_bin=1)
+
+    _, metadata = controller.sample_batch(step=21)
+    constrained = metadata["constrained"]
+    assert constrained["planned_intervention_bins"] == [1]
+    assert constrained["eligible_intervention_bins"] == [1]
+    assert constrained["actual_intervention_bins"] == []
+    assert constrained["intervention_slots"] == 0
+    assert metadata["roles"].count(
+        "constrained_acquisition_frontier"
+    ) == 0
+    assert sum(
+        role.startswith("reference_fallback_")
+        for role in metadata["roles"]
+    ) == 2
+    assert constrained["intervention_attempts"] == [
+        {
+            "planned_bin": 1,
+            "actual_bin": None,
+            "eligible_bins": [1],
+            "fallback_reason": (
+                "no_eligible_bin_available_reference_fallback"
+            ),
+        }
+    ]
+
+
 def _step250_progressive_observations():
     counts = [
         [16, 22, 23, 34, 35],

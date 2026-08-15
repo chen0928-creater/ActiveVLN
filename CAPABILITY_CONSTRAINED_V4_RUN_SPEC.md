@@ -55,6 +55,8 @@ E+ = successful actor tokens 上的 positive advantage squared numerator
 
 没有候选通过时，槽位自动退回 reference，不强行干预。
 
+计划桶受 scene/bin 约束暂时不可用时，只能按同一排序尝试其他已经通过上述全部 gate 的桶；如果所有 eligible 桶都不可用，则该槽直接变成 `reference_fallback`。未通过 gate 的相邻桶绝不能继承 intervention 身份。日志逐次保存 `planned_bin`、`eligible_bins`、`actual_bin` 与 `fallback_reason`。
+
 这里的量只称为 training update-energy efficiency，不宣称等于 unseen learning progress。
 
 ### 3. 能力平衡策略目标
@@ -138,4 +140,3 @@ bash scripts/run_activevln_constrained_v4_350_controller.sh
 ```
 
 正式比较优先从同一 SFT 起点跑 50-step B/C 配对；只有 C 的实际 harm gate 被触发且相对 B 不降，才把投影称为有效算法组件。单条 C 曲线不能独立证明每个模块都有效。
-

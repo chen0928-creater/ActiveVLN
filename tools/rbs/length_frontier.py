@@ -920,6 +920,15 @@ class LengthFrontierController:
             "intervention_slots": self.frontier_slots,
             "reserved_amr_slots": self.constrained_reserved_amr_slots,
             "total_intervention_budget": 2,
+            # Keep the complete, score-ordered eligible set.  Sampling may
+            # discover that the highest-ranked bin is temporarily unavailable
+            # because of the per-bin/per-scene constraints.  In that case it
+            # may substitute only another bin that passed the same gate; an
+            # arbitrary neighbouring bin must never inherit intervention
+            # status from the planned bin.
+            "eligible_intervention_bins": [
+                int(row["length_bin"]) for row in candidates
+            ],
             "intervention_bins": [
                 int(row["length_bin"]) for row in selected
             ],
@@ -1888,7 +1897,12 @@ class LengthFrontierController:
         scene_counts: Counter = Counter()
         roles: list[str] = []
 
-        def choose_from_bins(bin_order: Sequence[int], role: str) -> None:
+        def choose_from_bins(
+            bin_order: Sequence[int],
+            role: str,
+            *,
+            required: bool = True,
+        ) -> int | None:
             for length_bin in bin_order:
                 index = self._pop_from_bin(
                     length_bin,
@@ -1914,10 +1928,13 @@ class LengthFrontierController:
                     )
                 ):
                     self.frontier_visit_counts[metadata["length_bin"]] += 1
-                return
-            raise RuntimeError(
-                f"unable to satisfy length/scene coverage for role={role}"
-            )
+                return int(metadata["length_bin"])
+            if required:
+                raise RuntimeError(
+                    "unable to satisfy length/scene coverage for "
+                    f"role={role}"
+                )
+            return None
 
         if (
             step <= self.warmup_steps
@@ -2009,21 +2026,75 @@ class LengthFrontierController:
                     )
                 ]
             )
+            eligible_interventions = (
+                []
+                if self.progressive_last_report is None
+                else [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "eligible_intervention_bins",
+                        [
+                            int(row["length_bin"])
+                            for row in self.progressive_last_report.get(
+                                "bins", []
+                            )
+                            if bool(row.get("eligible", False))
+                        ],
+                    )
+                ]
+            )
+            # A restored pre-fix state can omit the explicit eligible list,
+            # but it must still be derivable from the saved per-bin evidence.
+            # Planned interventions without matching gate evidence indicate a
+            # corrupt/incompatible controller state and are rejected.
+            invalid_plans = sorted(
+                set(planned_interventions).difference(
+                    eligible_interventions
+                )
+            )
+            if invalid_plans:
+                raise RuntimeError(
+                    "constrained intervention plan contains bins without "
+                    f"eligible evidence: {invalid_plans}"
+                )
             actual_interventions = []
+            intervention_attempts = []
             direct_slot_budget = 2 - self.constrained_reserved_amr_slots
             for length_bin in planned_interventions[:direct_slot_budget]:
-                fallback_order = sorted(
-                    range(5),
-                    key=lambda candidate: (
-                        abs(candidate - int(length_bin)), candidate
-                    ),
-                )
-                choose_from_bins(
-                    fallback_order,
+                eligible_order = [int(length_bin)] + [
+                    candidate
+                    for candidate in eligible_interventions
+                    if int(candidate) != int(length_bin)
+                ]
+                actual_bin = choose_from_bins(
+                    eligible_order,
                     "constrained_acquisition_frontier",
+                    required=False,
                 )
-                actual_interventions.append(
-                    int(self.index_metadata[selected[-1]]["length_bin"])
+                if actual_bin is None:
+                    intervention_attempts.append(
+                        {
+                            "planned_bin": int(length_bin),
+                            "actual_bin": None,
+                            "eligible_bins": list(eligible_order),
+                            "fallback_reason": (
+                                "no_eligible_bin_available_reference_fallback"
+                            ),
+                        }
+                    )
+                    continue
+                actual_interventions.append(int(actual_bin))
+                intervention_attempts.append(
+                    {
+                        "planned_bin": int(length_bin),
+                        "actual_bin": int(actual_bin),
+                        "eligible_bins": list(eligible_order),
+                        "fallback_reason": (
+                            "planned_bin_selected"
+                            if int(actual_bin) == int(length_bin)
+                            else "planned_unavailable_other_eligible_selected"
+                        ),
+                    }
                 )
             for fallback_index in range(
                 2 - len(actual_interventions)
@@ -2244,7 +2315,9 @@ class LengthFrontierController:
         elif self.sampling_mode == "constrained_v4":
             metadata["constrained"] = {
                 "planned_intervention_bins": planned_interventions,
+                "eligible_intervention_bins": eligible_interventions,
                 "actual_intervention_bins": actual_interventions,
+                "intervention_attempts": intervention_attempts,
                 "intervention_slots": len(actual_interventions),
                 "reference_slots": 8 - len(actual_interventions),
                 "decision": (
