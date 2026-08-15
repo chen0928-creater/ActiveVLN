@@ -143,6 +143,21 @@ actor_rollout_ref:
       min_cf_grad_norm: 1.0e-8
       max_correction_ratio: 1.0
       per_block_every: 5
+    # Source-aware guard for Length Dual-Frontier. It reconstructs the exact
+    # original/coverage gradient and the directed Frontier/AMR contribution.
+    # On conflict, only the intervention component is projected; the reference
+    # component is never changed. Disabled in every existing experiment.
+    frontier_gradient_guard:
+      enable: false
+      mode: diagnostic
+      snapshot_device: cpu
+      start_step: 21
+      apply_after_step: 21
+      epsilon: 1.0e-12
+      min_reference_grad_norm: 1.0e-8
+      min_intervention_grad_norm: 1.0e-8
+      max_correction_ratio: 1.0
+      per_block_every: 5
     ulysses_sequence_parallel_size: 1
     strategy: fsdp2
     checkpoint:

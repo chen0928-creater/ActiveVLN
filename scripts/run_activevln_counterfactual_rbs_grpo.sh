@@ -45,6 +45,11 @@ RBS_DISTANCE_TIE_TOLERANCE_M=${RBS_DISTANCE_TIE_TOLERANCE_M:-0.5}
 RBS_MIN_REMAINING_ACTIONS=${RBS_MIN_REMAINING_ACTIONS:-20}
 RBS_MIN_REMAINING_TURNS=${RBS_MIN_REMAINING_TURNS:-8}
 ROLLOUT_GPU_MEMORY_UTILIZATION=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.42}
+FRONTIER_GRADIENT_GUARD_ENABLE=${FRONTIER_GRADIENT_GUARD_ENABLE:-0}
+FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE:-project}
+FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
+FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
+FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
 
 if [[ "${FULL_TRAINING_STEPS}" != "100" \
    && "${FULL_TRAINING_STEPS}" != "350" ]]; then
@@ -57,6 +62,16 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
    && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
+  exit 2
+fi
+if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" \
+   && "${DUAL_FRONTIER_ENABLE}" != "1" ]]; then
+  echo "Frontier gradient guard requires DUAL_FRONTIER_ENABLE=1." >&2
+  exit 2
+fi
+if [[ "${FRONTIER_GRADIENT_GUARD_MODE}" != "diagnostic" \
+   && "${FRONTIER_GRADIENT_GUARD_MODE}" != "project" ]]; then
+  echo "Unsupported FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE}" >&2
   exit 2
 fi
 if ! [[ "${RUN_UNTIL_STEP}" =~ ^[0-9]+$ ]] \
@@ -277,6 +292,11 @@ echo "validation_parquet=${VAL_PARQUET} (external official evaluator)"
 echo "run_dir=${RUN_DIR}"
 echo "log_file=${LOG_FILE}"
 echo "resume_from_path=${RESUME_FROM_PATH:-disabled}"
+echo "frontier_gradient_guard_enable=${FRONTIER_GRADIENT_GUARD_ENABLE}"
+echo "frontier_gradient_guard_mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
+echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
+echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
 
 DUAL_FRONTIER_OVERRIDES=()
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
@@ -345,6 +365,20 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   fi
 fi
 
+FRONTIER_GRADIENT_OVERRIDES=()
+if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+  FRONTIER_GRADIENT_OVERRIDES=(
+    "actor_rollout_ref.actor.ract_gradient_repair.enable=false"
+    "actor_rollout_ref.actor.frontier_gradient_guard.enable=true"
+    "actor_rollout_ref.actor.frontier_gradient_guard.mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+    "actor_rollout_ref.actor.frontier_gradient_guard.snapshot_device=cpu"
+    "actor_rollout_ref.actor.frontier_gradient_guard.start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
+    "actor_rollout_ref.actor.frontier_gradient_guard.apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
+    "actor_rollout_ref.actor.frontier_gradient_guard.max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
+    "actor_rollout_ref.actor.frontier_gradient_guard.per_block_every=5"
+  )
+fi
+
 "${PYTHON}" -m verl.trainer.main_ppo \
   --config-path "${PROJECT_ROOT}/examples/vlnce" \
   --config-name train_vlnce_official_2gpu_h800.yaml \
@@ -377,6 +411,7 @@ fi
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_actions=${RBS_MIN_REMAINING_ACTIONS}" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_turns=${RBS_MIN_REMAINING_TURNS}" \
   "${DUAL_FRONTIER_OVERRIDES[@]}" \
+  "${FRONTIER_GRADIENT_OVERRIDES[@]}" \
   "actor_rollout_ref.rollout.agent.state_action_imitation.enable=false" \
   "actor_rollout_ref.rollout.agent.sgca.use_clause_state=false" \
   "actor_rollout_ref.rollout.agent.reward.reward_type=weighted_success_ndtw" \

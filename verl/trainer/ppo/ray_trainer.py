@@ -108,6 +108,139 @@ def _one_dimensional_object_array(values):
     return output
 
 
+def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
+    """Partition policy tokens into reference and directed-intervention sources.
+
+    The reference component is the original-distribution path: uniform groups,
+    plus the coverage/exploration group retained by the length controller.
+    Directed interventions are either a length-frontier group or a delayed AMR
+    recovery group.  Replay-prefix tokens have already been removed from
+    ``response_mask`` and therefore cannot enter either component.
+
+    The masks are attached only after sequence balancing so tensor rows and the
+    corresponding ``info`` records remain aligned on every DP rank.
+    """
+
+    if "response_mask" not in batch.batch or "advantages" not in batch.batch:
+        raise RuntimeError(
+            "frontier gradient guard requires response_mask and advantages"
+        )
+    info_rows = batch.non_tensor_batch.get("info")
+    if info_rows is None or len(info_rows) != len(batch.batch):
+        raise RuntimeError(
+            "frontier gradient guard requires one rollout info record per row"
+        )
+
+    response_mask = batch.batch["response_mask"]
+    response_length = int(batch.batch["responses"].size(1))
+    if response_mask.shape[-1] != response_length:
+        raise RuntimeError(
+            "frontier gradient guard response-mask length mismatch: "
+            f"{response_mask.shape[-1]} != {response_length}"
+        )
+    if "replay_prefix_mask" in batch.batch:
+        replay_prefix = batch.batch["replay_prefix_mask"][:, -response_length:]
+        assert_no_replay_prefix_loss(
+            response_mask,
+            replay_prefix,
+            context="frontier gradient guard",
+        )
+
+    intervention_rows = []
+    frontier_rows = []
+    amr_rows = []
+    reference_group_ids = set()
+    intervention_group_ids = set()
+    for row_index, info in enumerate(info_rows):
+        if not isinstance(info, dict):
+            raise TypeError(
+                "frontier gradient guard rollout info must be a dict: "
+                f"row={row_index}, type={type(info)!r}"
+            )
+        role = str(info.get("initial_normal_frontier_role", "")).strip()
+        if role not in {"uniform", "frontier", "exploration"}:
+            raise RuntimeError(
+                "frontier gradient guard found an invalid/missing sampler role: "
+                f"row={row_index}, role={role!r}"
+            )
+        recovery = info.get("recovery_sampling") or {}
+        strategy = str(recovery.get("strategy", ""))
+        is_amr = bool(
+            str(info.get("sample_state_type", "normal")) == "recoverable_best"
+            and strategy in {
+                "adaptive_maturation_4new",
+                "adaptive_completion_maturation_4new",
+            }
+        )
+        is_frontier = role == "frontier"
+        is_intervention = is_frontier or is_amr
+        intervention_rows.append(is_intervention)
+        frontier_rows.append(is_frontier)
+        amr_rows.append(is_amr)
+        group_id = (
+            int(info.get("initial_normal_episode_id", info.get("episode_id", -1))),
+            role,
+        )
+        if is_intervention:
+            intervention_group_ids.add(group_id)
+        else:
+            reference_group_ids.add(group_id)
+
+    row_selector = torch.tensor(
+        intervention_rows,
+        device=response_mask.device,
+        dtype=response_mask.dtype,
+    ).unsqueeze(-1)
+    intervention_mask = response_mask * row_selector
+    reference_mask = response_mask - intervention_mask
+    if torch.any(reference_mask < 0):
+        raise RuntimeError("frontier gradient guard created a negative mask")
+    if torch.any(reference_mask.bool() & intervention_mask.bool()):
+        raise RuntimeError("frontier gradient guard masks overlap")
+    if not torch.equal(
+        (reference_mask.bool() | intervention_mask.bool()),
+        response_mask.bool(),
+    ):
+        raise RuntimeError(
+            "frontier gradient guard masks do not partition actor tokens"
+        )
+
+    batch.batch["frontier_guard_reference_mask"] = reference_mask
+    batch.batch["frontier_guard_intervention_mask"] = intervention_mask
+
+    advantages = batch.batch["advantages"].to(torch.float32)
+    reference_tokens = float(reference_mask.sum().item())
+    intervention_tokens = float(intervention_mask.sum().item())
+
+    def energy(mask):
+        tokens = float(mask.sum().item())
+        if tokens <= 0.0:
+            return 0.0
+        return float((advantages.square() * mask).sum().item() / tokens)
+
+    return {
+        "frontier_guard/reference_rows": float(
+            len(intervention_rows) - sum(intervention_rows)
+        ),
+        "frontier_guard/intervention_rows": float(sum(intervention_rows)),
+        "frontier_guard/frontier_rows": float(sum(frontier_rows)),
+        "frontier_guard/amr_rows": float(sum(amr_rows)),
+        "frontier_guard/frontier_amr_overlap_rows": float(
+            sum(a and b for a, b in zip(frontier_rows, amr_rows))
+        ),
+        "frontier_guard/reference_groups": float(len(reference_group_ids)),
+        "frontier_guard/intervention_groups": float(
+            len(intervention_group_ids)
+        ),
+        "frontier_guard/reference_tokens": reference_tokens,
+        "frontier_guard/intervention_tokens": intervention_tokens,
+        "frontier_guard/reference_advantage_energy": energy(reference_mask),
+        "frontier_guard/intervention_advantage_energy": energy(
+            intervention_mask
+        ),
+    }
+
+
 def _length_frontier_group_observations(
     batch: DataProto,
     *,
@@ -2779,6 +2912,21 @@ class RayPPOTrainer:
 
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:
+                        frontier_guard_cfg = self.config.actor_rollout_ref.actor.get(
+                            "frontier_gradient_guard", {}
+                        )
+                        frontier_guard_enabled = bool(
+                            frontier_guard_cfg.get("enable", False)
+                        )
+                        if frontier_guard_enabled:
+                            if self.length_frontier_controller is None:
+                                raise RuntimeError(
+                                    "frontier gradient guard requires the length "
+                                    "frontier controller"
+                                )
+                            metrics.update(
+                                _attach_frontier_gradient_guard_masks(batch)
+                            )
                         # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
@@ -2786,6 +2934,37 @@ class RayPPOTrainer:
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                        if frontier_guard_enabled:
+                            guard_metrics = {
+                                key: float(value)
+                                for key, value in metrics.items()
+                                if key.startswith("actor/frontier_guard_")
+                                or key.startswith("frontier_guard/")
+                                or key.startswith("length_frontier/")
+                            }
+                            evidence_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "frontier_gradient_evidence.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            with open(evidence_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": int(self.global_steps),
+                                            "metrics": guard_metrics,
+                                            "initial_groups": frontier_observations,
+                                        },
+                                        sort_keys=True,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
                         if self.causal_ract_reward_scale is not None:
                             gradient_metrics = {
                                 key: float(value)

@@ -39,10 +39,20 @@ EVAL_EPISODES=${EVAL_EPISODES:-500}
 LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE:-global_v1}
 DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
 CONTINUOUS_STAGE_MODE=${CONTINUOUS_STAGE_MODE:-0}
+FRONTIER_GRADIENT_GUARD_ENABLE=${FRONTIER_GRADIENT_GUARD_ENABLE:-0}
+FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE:-project}
+FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
+FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
+FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
 
 if [[ "${CONTINUOUS_STAGE_MODE}" != "0" \
    && "${CONTINUOUS_STAGE_MODE}" != "1" ]]; then
   echo "CONTINUOUS_STAGE_MODE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" \
+   && "${DUAL_FRONTIER_ENABLE}" != "1" ]]; then
+  echo "Frontier gradient guard requires DUAL_FRONTIER_ENABLE=1." >&2
   exit 2
 fi
 if [[ "${CONTINUOUS_STAGE_MODE}" == "1" \
@@ -545,6 +555,8 @@ run_smoke() {
     RBS_DISTANCE_TIE_TOLERANCE_M=1.0 \
     RBS_MIN_REMAINING_ACTIONS=1 \
     RBS_MIN_REMAINING_TURNS=1 \
+    FRONTIER_GRADIENT_GUARD_START_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_START_STEP}") \
+    FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}") \
     RAY_TMPDIR="${SMOKE_RAY_TMP}" \
     bash scripts/run_activevln_counterfactual_rbs_grpo.sh
     stop_training_server
@@ -604,6 +616,55 @@ print(
             "anchors": len(state["anchors"]),
             "constraint_updates": state["total_constraint_updates"],
             "mechanism_rows": len(rows),
+        },
+        sort_keys=True,
+    ),
+)
+PY
+    fi
+    if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+      "${TRAIN_PYTHON}" - \
+        "${smoke_dir}/checkpoints/frontier_gradient_evidence.jsonl" <<'PY'
+import json
+import math
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+if not path.is_file():
+    raise RuntimeError(f"frontier gradient evidence is missing: {path}")
+rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+active = [
+    row for row in rows
+    if row.get("metrics", {}).get("actor/frontier_guard_active", 0.0) > 0.0
+]
+if not active:
+    raise RuntimeError("frontier gradient guard was never active in smoke")
+if not any(
+    row["metrics"].get("frontier_guard/intervention_tokens", 0.0) > 0.0
+    for row in active
+):
+    raise RuntimeError("smoke produced no Frontier/AMR intervention tokens")
+for row in active:
+    metrics = row["metrics"]
+    finite = metrics.get("actor/frontier_guard_grad_finite")
+    if finite is not None and finite != 1.0:
+        raise RuntimeError(f"non-finite frontier gradient evidence: {row}")
+    for key, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"non-finite {key}: {value}")
+print(
+    "Frontier gradient smoke guard exercised:",
+    json.dumps(
+        {
+            "rows": len(rows),
+            "active_rows": len(active),
+            "projection_rows": sum(
+                row["metrics"].get(
+                    "actor/frontier_guard_grad_projection_applied", 0.0
+                ) > 0.0
+                for row in active
+            ),
         },
         sort_keys=True,
     ),
@@ -792,6 +853,11 @@ fi
   echo "length_frontier_mode=${LENGTH_FRONTIER_MODE}"
   echo "dual_state_completion=${DUAL_STATE_COMPLETION_ENABLE}"
   echo "continuous_stage_mode=${CONTINUOUS_STAGE_MODE}"
+  echo "frontier_gradient_guard_enable=${FRONTIER_GRADIENT_GUARD_ENABLE}"
+  echo "frontier_gradient_guard_mode=${FRONTIER_GRADIENT_GUARD_MODE}"
+  echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
+  echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
+  echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
   if [[ "${CONTROLLER_FINAL_STEP}" == "100" ]]; then
     echo "official_eval_steps=50,100"
   elif [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
@@ -820,6 +886,8 @@ fi
   sha256sum \
     scripts/run_activevln_counterfactual_rbs_grpo.sh \
     scripts/run_activevln_counterfactual_rbs350_controller.sh \
+    scripts/run_activevln_length_dual_frontier_gradient350_controller.sh \
+    LENGTH_DUAL_FRONTIER_GRADIENT_GUARD_RUN_SPEC.md \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
     tools/rbs/pac_anchor.py \
@@ -827,6 +895,7 @@ fi
     tools/rbs/migrate_progressive_frontier_v3.py \
     tools/rbs/summarize_official_eval.py \
     verl/workers/agent/parallel_env_vlnce.py \
+    verl/workers/actor/dp_actor.py \
     verl/trainer/ppo/ray_trainer.py \
     examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
     eval/vlnce/eval_vlnce.py \

@@ -329,7 +329,7 @@ class DataParallelPPOActor(BasePPOActor):
         snapshot_device = str(snapshot_device).lower()
         if snapshot_device not in {"cpu", "cuda"}:
             raise ValueError(
-                "ract_gradient_repair.snapshot_device must be cpu or cuda"
+                "gradient snapshot_device must be cpu or cuda"
             )
 
         snapshot = {}
@@ -604,6 +604,328 @@ class DataParallelPPOActor(BasePPOActor):
                 )
         return metrics
 
+    def _backward_frontier_intervention_component(
+        self,
+        *,
+        micro_batches,
+        temperature: float,
+        multi_turn: bool,
+    ) -> dict[str, float]:
+        """Accumulate the exact directed-intervention PPO contribution.
+
+        The weighting reconstructs the ordinary token-mean update exactly:
+        reference + intervention equals the unchanged policy gradient before
+        any optional source-aware projection.
+        """
+
+        clip_ratio = self.config.clip_ratio
+        clip_ratio_low = (
+            self.config.clip_ratio_low
+            if self.config.clip_ratio_low is not None
+            else clip_ratio
+        )
+        clip_ratio_high = (
+            self.config.clip_ratio_high
+            if self.config.clip_ratio_high is not None
+            else clip_ratio
+        )
+        clip_ratio_c = self.config.get("clip_ratio_c", 3.0)
+        intervention_loss_sum = 0.0
+        intervention_tokens = 0.0
+        reference_tokens = 0.0
+
+        for item in micro_batches:
+            if isinstance(item, DataProto):
+                micro = {
+                    **item.batch.to(get_device_id()),
+                    **item.non_tensor_batch,
+                }
+            elif isinstance(item, dict):
+                micro = dict(item)
+                for key, value in micro.items():
+                    if isinstance(value, torch.Tensor):
+                        micro[key] = value.to(get_device_id())
+                    elif key == "multi_modal_inputs" and value is not None:
+                        micro[key] = [
+                            {
+                                inner_key: (
+                                    inner_value.to(get_device_id())
+                                    if isinstance(inner_value, torch.Tensor)
+                                    else inner_value
+                                )
+                                for inner_key, inner_value in item_dict.items()
+                            }
+                            for item_dict in value
+                        ]
+            else:
+                raise TypeError(
+                    "unsupported frontier-guard micro-batch type: "
+                    f"{type(item)!r}"
+                )
+
+            responses = micro["responses"]
+            response_length = responses.size(1)
+            action_or_attn_mask = (
+                micro["action_mask"]
+                if "action_mask" in micro
+                else micro["attention_mask"]
+            )
+            response_mask = (
+                micro["loss_mask"][:, -response_length:]
+                if multi_turn
+                else action_or_attn_mask[:, -response_length:]
+            ).to(torch.float32)
+            reference_mask = micro["frontier_guard_reference_mask"][
+                :, -response_length:
+            ].to(response_mask.dtype)
+            intervention_mask = micro[
+                "frontier_guard_intervention_mask"
+            ][:, -response_length:].to(response_mask.dtype)
+            if torch.any(reference_mask.bool() & intervention_mask.bool()):
+                raise RuntimeError("frontier gradient masks overlap in actor")
+            if not torch.equal(
+                (reference_mask.bool() | intervention_mask.bool()),
+                response_mask.bool(),
+            ):
+                raise RuntimeError(
+                    "frontier gradient masks do not partition actor tokens"
+                )
+
+            _, log_prob = self._forward_micro_batch(
+                micro_batch=micro,
+                temperature=temperature,
+                calculate_entropy=False,
+            )
+            n_all = response_mask.sum()
+            n_intervention = intervention_mask.sum()
+            if int(n_intervention.detach().item()) > 0:
+                intervention_loss, _, _, _ = compute_policy_loss(
+                    old_log_prob=micro["old_log_probs"],
+                    log_prob=log_prob,
+                    advantages=micro["advantages"],
+                    response_mask=intervention_mask,
+                    cliprange=clip_ratio,
+                    cliprange_low=clip_ratio_low,
+                    cliprange_high=clip_ratio_high,
+                    clip_ratio_c=clip_ratio_c,
+                    loss_agg_mode="token-mean",
+                )
+                contribution = (
+                    intervention_loss
+                    * n_intervention
+                    / n_all.clamp_min(1.0)
+                )
+                intervention_loss_sum += float(contribution.detach().item())
+            else:
+                # Preserve the FSDP backward/collective schedule when a local
+                # rank contains no directed-intervention row.
+                contribution = log_prob.sum() * 0.0
+            (contribution / self.gradient_accumulation).backward()
+            intervention_tokens += float(n_intervention.detach().item())
+            reference_tokens += float(reference_mask.sum().detach().item())
+
+        return {
+            "actor/frontier_guard_intervention_contribution": (
+                intervention_loss_sum
+            ),
+            "actor/frontier_guard_intervention_tokens": intervention_tokens,
+            "actor/frontier_guard_reference_tokens": reference_tokens,
+        }
+
+    def _restore_or_project_frontier_gradients(
+        self,
+        *,
+        total_gradients: dict[str, torch.Tensor],
+        mode: str,
+        global_step: int,
+        apply_after_step: int,
+        epsilon: float,
+        min_reference_norm: float,
+        min_intervention_norm: float,
+        max_correction_ratio: float,
+        log_per_block: bool,
+    ) -> dict[str, float]:
+        """Protect the reference source by projecting only intervention.
+
+        Let ``g_r`` be uniform/coverage gradient and ``g_i`` the directed
+        frontier/AMR gradient.  When they conflict, replace ``g_i`` by its
+        projection onto ``{g: <g, g_r> >= 0}``, while leaving ``g_r`` intact.
+        The bounded correction is applied globally across all FSDP shards.
+        """
+
+        first_total = next(iter(total_gradients.values()), None)
+        if first_total is None:
+            raise RuntimeError(
+                "frontier gradient guard received an empty gradient snapshot"
+            )
+        device = None
+        bucket_stats: dict[str, torch.Tensor] = {}
+        current_intervention: dict[str, torch.Tensor] = {}
+        for name, parameter in self.actor_module.named_parameters():
+            total = total_gradients.get(name)
+            if total is None:
+                continue
+            if parameter.grad is None:
+                raise RuntimeError(
+                    "frontier intervention backward did not produce a gradient "
+                    f"for {name!r}"
+                )
+            intervention = self._local_grad_tensor(parameter.grad)
+            if device is None:
+                device = intervention.device
+            if tuple(intervention.shape) != tuple(total.shape):
+                raise RuntimeError(
+                    "frontier gradient shard shape changed for "
+                    f"{name!r}"
+                )
+            current_intervention[name] = intervention
+            total_f = total.detach().to(
+                device=intervention.device,
+                dtype=torch.float32,
+                non_blocking=False,
+            )
+            intervention_f = intervention.detach().to(torch.float32)
+            reference_f = total_f - intervention_f
+            values = torch.stack(
+                (
+                    torch.sum(reference_f * intervention_f),
+                    torch.sum(reference_f.square()),
+                    torch.sum(intervention_f.square()),
+                    torch.sum(total_f.square()),
+                )
+            ).to(device=device, dtype=torch.float64)
+            bucket = self._ract_gradient_bucket(name)
+            if bucket not in bucket_stats:
+                bucket_stats[bucket] = torch.zeros(
+                    4, device=device, dtype=torch.float64
+                )
+            bucket_stats[bucket].add_(values)
+
+        if not bucket_stats:
+            raise RuntimeError(
+                "frontier gradient guard found no trainable gradients"
+            )
+        bucket_names = sorted(bucket_stats)
+        packed = torch.stack([bucket_stats[name] for name in bucket_names])
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(
+                packed, op=torch.distributed.ReduceOp.SUM
+            )
+        dot, reference_sq, intervention_sq, total_sq = [
+            float(value.item()) for value in packed.sum(dim=0)
+        ]
+        reference_norm = math.sqrt(max(reference_sq, 0.0))
+        intervention_norm = math.sqrt(max(intervention_sq, 0.0))
+        total_norm = math.sqrt(max(total_sq, 0.0))
+        cosine = (
+            dot
+            / max(reference_norm * intervention_norm, float(epsilon))
+            if reference_norm > 0.0 and intervention_norm > 0.0
+            else 0.0
+        )
+        raw_beta = max(0.0, -dot / max(reference_sq, float(epsilon)))
+        max_beta = (
+            float(max_correction_ratio)
+            * intervention_norm
+            / max(reference_norm, float(epsilon))
+            if reference_norm > 0.0
+            else 0.0
+        )
+        beta = min(raw_beta, max_beta)
+        finite = all(
+            math.isfinite(value)
+            for value in (
+                dot,
+                reference_sq,
+                intervention_sq,
+                total_sq,
+                cosine,
+                beta,
+            )
+        )
+        should_project = bool(
+            mode == "project"
+            and int(global_step) >= int(apply_after_step)
+            and dot < 0.0
+            and reference_norm >= float(min_reference_norm)
+            and intervention_norm >= float(min_intervention_norm)
+            and finite
+            and beta > 0.0
+        )
+
+        for name, parameter in self.actor_module.named_parameters():
+            total = total_gradients.get(name)
+            if total is None:
+                continue
+            intervention = current_intervention[name]
+            total_local = total.to(
+                device=intervention.device,
+                dtype=intervention.dtype,
+                non_blocking=False,
+            )
+            if should_project:
+                # g_final = g_total + beta * (g_total - g_intervention)
+                #         = g_reference + projected(g_intervention).
+                intervention.mul_(-beta).add_(
+                    total_local, alpha=(1.0 + beta)
+                )
+            else:
+                intervention.copy_(total_local)
+
+        projected_intervention_dot = (
+            dot + beta * reference_sq if should_project else dot
+        )
+        total_reference_dot = reference_sq + dot
+        projected_sq = (
+            total_sq
+            + 2.0 * beta * total_reference_dot
+            + beta * beta * reference_sq
+            if should_project
+            else total_sq
+        )
+        metrics = {
+            "actor/frontier_guard_grad_reference_norm": reference_norm,
+            "actor/frontier_guard_grad_intervention_norm": intervention_norm,
+            "actor/frontier_guard_grad_total_norm": total_norm,
+            "actor/frontier_guard_grad_dot": dot,
+            "actor/frontier_guard_grad_cosine": cosine,
+            "actor/frontier_guard_grad_conflict": float(dot < 0.0),
+            "actor/frontier_guard_grad_raw_beta": raw_beta,
+            "actor/frontier_guard_grad_beta": beta if should_project else 0.0,
+            "actor/frontier_guard_grad_projection_applied": float(
+                should_project
+            ),
+            "actor/frontier_guard_grad_projected_intervention_reference_dot": (
+                projected_intervention_dot
+            ),
+            "actor/frontier_guard_grad_projected_total_norm": math.sqrt(
+                max(projected_sq, 0.0)
+            ),
+            "actor/frontier_guard_grad_finite": float(finite),
+        }
+        if log_per_block:
+            for bucket_index, bucket in enumerate(bucket_names):
+                bucket_dot, bucket_ref_sq, bucket_int_sq, _ = [
+                    float(value.item()) for value in packed[bucket_index]
+                ]
+                bucket_denom = math.sqrt(
+                    max(bucket_ref_sq * bucket_int_sq, 0.0)
+                )
+                metrics[
+                    f"actor/frontier_guard_grad_{bucket}_cosine"
+                ] = (
+                    bucket_dot / max(bucket_denom, float(epsilon))
+                    if bucket_denom > 0.0
+                    else 0.0
+                )
+                metrics[
+                    f"actor/frontier_guard_grad_{bucket}_reference_norm"
+                ] = math.sqrt(max(bucket_ref_sq, 0.0))
+                metrics[
+                    f"actor/frontier_guard_grad_{bucket}_intervention_norm"
+                ] = math.sqrt(max(bucket_int_sq, 0.0))
+        return metrics
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def compute_log_prob(self, data: DataProto, calculate_entropy=False) -> torch.Tensor:
         """Compute the log probability of the responses given input_ids, attention_mask and position_ids
@@ -706,6 +1028,22 @@ class DataParallelPPOActor(BasePPOActor):
         ract_gradient_mode = str(
             ract_gradient_cfg.get("mode", "diagnostic")
         ).lower()
+        frontier_guard_cfg = self.config.get("frontier_gradient_guard", {})
+        frontier_guard_enabled = bool(frontier_guard_cfg.get("enable", False))
+        frontier_guard_mode = str(
+            frontier_guard_cfg.get("mode", "diagnostic")
+        ).lower()
+        frontier_guard_start_step = int(
+            frontier_guard_cfg.get("start_step", 21)
+        )
+        frontier_guard_active = bool(
+            frontier_guard_enabled and global_step >= frontier_guard_start_step
+        )
+        if ract_gradient_enabled and frontier_guard_enabled:
+            raise ValueError(
+                "RACT gradient repair and frontier gradient guard are mutually "
+                "exclusive"
+            )
         if ract_gradient_enabled:
             if ract_gradient_mode not in {"diagnostic", "project"}:
                 raise ValueError(
@@ -729,6 +1067,53 @@ class DataParallelPPOActor(BasePPOActor):
                 self.config.get("state_action_il_loss", {}).get("enable", False)
             ):
                 raise ValueError("RACT gradient repair is incompatible with IL")
+        if frontier_guard_enabled:
+            if frontier_guard_mode not in {"diagnostic", "project"}:
+                raise ValueError(
+                    "frontier_gradient_guard.mode must be diagnostic or project"
+                )
+            required_masks = {
+                "frontier_guard_reference_mask",
+                "frontier_guard_intervention_mask",
+            }
+            missing = sorted(required_masks.difference(data.batch.keys()))
+            if missing:
+                raise RuntimeError(
+                    "frontier gradient guard requires source masks: "
+                    f"{missing}"
+                )
+            if str(self.config.loss_agg_mode) != "token-mean":
+                raise ValueError(
+                    "frontier gradient guard requires token-mean loss"
+                )
+            if str(self.config.policy_loss.get("loss_mode", "vanilla")) != "vanilla":
+                raise ValueError(
+                    "frontier gradient guard requires vanilla PPO clipping"
+                )
+            if float(self.config.entropy_coeff) != 0.0 or bool(
+                self.config.use_kl_loss
+            ):
+                raise ValueError(
+                    "frontier gradient guard isolates policy gradients only"
+                )
+            if bool(self.config.use_dynamic_bsz):
+                raise ValueError(
+                    "frontier gradient guard requires fixed micro-batches"
+                )
+            if int(self.config.ppo_epochs) != 1:
+                raise ValueError(
+                    "frontier gradient guard requires ppo_epochs=1"
+                )
+            if bool(self.config.get("pac_anchor_loss", {}).get("enable", False)):
+                raise ValueError(
+                    "frontier gradient guard is incompatible with PAC"
+                )
+            if bool(
+                self.config.get("state_action_il_loss", {}).get("enable", False)
+            ):
+                raise ValueError(
+                    "frontier gradient guard is incompatible with IL"
+                )
 
         select_keys = [
             "responses",
@@ -742,6 +1127,8 @@ class DataParallelPPOActor(BasePPOActor):
             "state_action_il_loss_mask",
             "ract_prefix_mask",
             "ract_cf_mask",
+            "frontier_guard_reference_mask",
+            "frontier_guard_intervention_mask",
         ]
         pac_anchor_cfg = self.config.get("pac_anchor_loss", {})
         pac_anchor_enabled = bool(pac_anchor_cfg.get("enable", False))
@@ -1138,6 +1525,16 @@ class DataParallelPPOActor(BasePPOActor):
                     )
                     append_to_dict(metrics, micro_batch_metrics)
 
+                if frontier_guard_enabled:
+                    append_to_dict(
+                        metrics,
+                        {
+                            "actor/frontier_guard_active": float(
+                                frontier_guard_active
+                            )
+                        },
+                    )
+
                 if ract_gradient_enabled:
                     snapshot_device = str(
                         ract_gradient_cfg.get("snapshot_device", "cpu")
@@ -1179,6 +1576,74 @@ class DataParallelPPOActor(BasePPOActor):
                         metrics,
                         {
                             "actor/ract_grad_snapshot_cpu": float(
+                                snapshot_device == "cpu"
+                            )
+                        },
+                    )
+                    del total_gradients
+
+                if frontier_guard_active:
+                    snapshot_device = str(
+                        frontier_guard_cfg.get("snapshot_device", "cpu")
+                    ).lower()
+                    total_gradients = self._snapshot_local_gradients(
+                        snapshot_device=snapshot_device
+                    )
+                    self.actor_optimizer.zero_grad()
+                    intervention_metrics = (
+                        self._backward_frontier_intervention_component(
+                            micro_batches=micro_batches,
+                            temperature=temperature,
+                            multi_turn=multi_turn,
+                        )
+                    )
+                    block_every = max(
+                        1,
+                        int(
+                            frontier_guard_cfg.get("per_block_every", 5)
+                        ),
+                    )
+                    repair_metrics = (
+                        self._restore_or_project_frontier_gradients(
+                            total_gradients=total_gradients,
+                            mode=frontier_guard_mode,
+                            global_step=global_step,
+                            apply_after_step=int(
+                                frontier_guard_cfg.get(
+                                    "apply_after_step",
+                                    frontier_guard_start_step,
+                                )
+                            ),
+                            epsilon=float(
+                                frontier_guard_cfg.get("epsilon", 1.0e-12)
+                            ),
+                            min_reference_norm=float(
+                                frontier_guard_cfg.get(
+                                    "min_reference_grad_norm", 1.0e-8
+                                )
+                            ),
+                            min_intervention_norm=float(
+                                frontier_guard_cfg.get(
+                                    "min_intervention_grad_norm", 1.0e-8
+                                )
+                            ),
+                            max_correction_ratio=float(
+                                frontier_guard_cfg.get(
+                                    "max_correction_ratio", 1.0
+                                )
+                            ),
+                            log_per_block=(
+                                global_step >= 0
+                                and global_step % block_every == 0
+                            ),
+                        )
+                    )
+                    append_to_dict(metrics, intervention_metrics)
+                    append_to_dict(metrics, repair_metrics)
+                    append_to_dict(
+                        metrics,
+                        {
+                            "actor/frontier_guard_grad_snapshot_cpu": float(
                                 snapshot_device == "cpu"
                             )
                         },

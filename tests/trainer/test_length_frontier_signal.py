@@ -1,10 +1,15 @@
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
 import torch
 
+from verl import DataProto
 from verl.trainer.ppo.ray_trainer import (
+    _attach_frontier_gradient_guard_masks,
     _length_frontier_group_observations,
 )
+from verl.workers.actor.dp_actor import DataParallelPPOActor
 
 
 def test_successful_positive_advantage_signal_and_k0_retry_isolation():
@@ -75,3 +80,74 @@ def test_successful_positive_advantage_signal_and_k0_retry_isolation():
         2.0,
         3.0,
     ]
+
+
+def test_frontier_gradient_masks_partition_roles_and_amr_without_prefix():
+    info_rows = []
+    for episode_id, role, sample_type, strategy in (
+        (10, "uniform", "normal", None),
+        (20, "exploration", "recoverable_best", "adaptive_maturation_4new"),
+        (30, "frontier", "normal", None),
+    ):
+        for _ in range(4):
+            info_rows.append(
+                {
+                    "episode_id": episode_id,
+                    "initial_normal_episode_id": episode_id,
+                    "initial_normal_frontier_role": role,
+                    "sample_state_type": sample_type,
+                    "recovery_sampling": (
+                        None if strategy is None else {"strategy": strategy}
+                    ),
+                }
+            )
+    response_mask = torch.tensor([[1, 1, 0]] * 12)
+    batch = DataProto.from_dict(
+        tensors={
+            "responses": torch.ones(12, 3, dtype=torch.int64),
+            "response_mask": response_mask,
+            "advantages": torch.arange(36, dtype=torch.float32).reshape(12, 3),
+            "replay_prefix_mask": torch.zeros_like(response_mask),
+        },
+        non_tensors={"info": np.array(info_rows, dtype=object)},
+    )
+    metrics = _attach_frontier_gradient_guard_masks(batch)
+    reference = batch.batch["frontier_guard_reference_mask"]
+    intervention = batch.batch["frontier_guard_intervention_mask"]
+    assert torch.equal(reference[:4], response_mask[:4])
+    assert torch.count_nonzero(reference[4:]) == 0
+    assert torch.count_nonzero(intervention[:4]) == 0
+    assert torch.equal(intervention[4:], response_mask[4:])
+    assert torch.equal(
+        (reference.bool() | intervention.bool()), response_mask.bool()
+    )
+    assert metrics["frontier_guard/reference_groups"] == 1.0
+    assert metrics["frontier_guard/intervention_groups"] == 2.0
+    assert metrics["frontier_guard/frontier_rows"] == 4.0
+    assert metrics["frontier_guard/amr_rows"] == 4.0
+
+
+def test_frontier_guard_projects_only_intervention_against_reference():
+    actor = object.__new__(DataParallelPPOActor)
+    actor.actor_module = torch.nn.Linear(2, 1, bias=False)
+    parameter = actor.actor_module.weight
+    # g_reference=[1, 0], g_intervention=[-1, 0], g_total=[0, 0].
+    # The intervention projects to zero and the trusted reference is preserved.
+    parameter.grad = torch.tensor([[-1.0, 0.0]])
+    metrics = actor._restore_or_project_frontier_gradients(
+        total_gradients={"weight": torch.zeros_like(parameter.grad)},
+        mode="project",
+        global_step=21,
+        apply_after_step=21,
+        epsilon=1.0e-12,
+        min_reference_norm=1.0e-8,
+        min_intervention_norm=1.0e-8,
+        max_correction_ratio=1.0,
+        log_per_block=True,
+    )
+    assert metrics["actor/frontier_guard_grad_cosine"] == pytest.approx(-1.0)
+    assert metrics["actor/frontier_guard_grad_projection_applied"] == 1.0
+    assert metrics[
+        "actor/frontier_guard_grad_projected_intervention_reference_dot"
+    ] == pytest.approx(0.0)
+    assert torch.equal(parameter.grad, torch.tensor([[1.0, 0.0]]))
