@@ -128,6 +128,21 @@ actor_rollout_ref:
     entropy_coeff: 0.0
     pac_anchor_loss:
       enable: false
+    # Counterfactual Gradient Repair (CGR) first reconstructs the exact
+    # prefix gradient as g_total-g_cf, logs global/per-block conflict, then
+    # projects only the prefix component when it opposes the same-state CF
+    # direction.  It is opt-in and guarded against other auxiliary losses.
+    ract_gradient_repair:
+      enable: false
+      mode: diagnostic
+      # Exact local FSDP shards are retained on host between the two
+      # backwards, avoiding a model-sized extra allocation on each H800.
+      snapshot_device: cpu
+      apply_after_step: 6
+      epsilon: 1.0e-12
+      min_cf_grad_norm: 1.0e-8
+      max_correction_ratio: 1.0
+      per_block_every: 5
     ulysses_sequence_parallel_size: 1
     strategy: fsdp2
     checkpoint:
@@ -153,8 +168,8 @@ actor_rollout_ref:
     enable_chunked_prefill: false
     val_kwargs:
       n: 1
-      do_sample: false
-      top_p: 0.95
+      do_sample: true
+      top_p: 0.8
       temperature: 0.2
     agent:
       activate_agent: true
@@ -190,8 +205,10 @@ actor_rollout_ref:
       causal_ract:
         enable: false
         seed: ${data.seed}
-        num_roots: 2
-        children_per_root: 2
+        num_independent_roots: 3
+        num_same_state_siblings: 1
+        reachable_fraction: 0.5
+        max_prebranch_turns: 6
       # Keep every non-official intervention off in the baseline.
       recovery_sampling:
         enable: false

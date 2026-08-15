@@ -677,9 +677,6 @@ class RayPPOTrainer:
                         "pac_anchor_loss", {}
                     ).get("enable", False)
                 ),
-                "agent.dynamic_sampling": bool(
-                    agent_cfg.get("enable_dynamic_sampling", False)
-                ),
                 "agent.recovery_sampling": bool(
                     agent_cfg.get("recovery_sampling", {}).get("enable", False)
                 ),
@@ -699,9 +696,9 @@ class RayPPOTrainer:
                     + ", ".join(active)
                 )
             if int(config.actor_rollout_ref.rollout.n) != 4:
-                raise ValueError("Causal-RACT v1 requires rollout.n=4")
+                raise ValueError("Causal-RACT v2 requires rollout.n=4")
             if config.algorithm.adv_estimator != AdvantageEstimator.GRPO:
-                raise ValueError("Causal-RACT v1 requires the GRPO trainer path")
+                raise ValueError("Causal-RACT v2 requires the GRPO trainer path")
             if bool(config.algorithm.use_kl_in_reward):
                 raise ValueError(
                     "Causal-RACT raw-return LOO forbids KL inside the reward"
@@ -712,7 +709,7 @@ class RayPPOTrainer:
                 )
             ) != "vanilla":
                 raise ValueError(
-                    "Causal-RACT v1 diagnostics require the vanilla clipped PPO loss"
+                    "Causal-RACT v2 requires the vanilla clipped PPO loss"
                 )
         # number of GPUs total
         n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
@@ -2785,9 +2782,47 @@ class RayPPOTrainer:
                         # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                            batch.meta_info["global_step"] = int(self.global_steps)
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                        if self.causal_ract_reward_scale is not None:
+                            gradient_metrics = {
+                                key: float(value)
+                                for key, value in metrics.items()
+                                if key.startswith("actor/ract_grad_")
+                                or key in {
+                                    "ract/branch_reached_rate",
+                                    "ract/sibling_mixed_rate",
+                                    "ract/valid_returns",
+                                    "ract/valid_outcomes_per_group",
+                                    "ract/prefix_actor_tokens",
+                                    "ract/cf_actor_tokens",
+                                    "ract/valid_task_success_rate",
+                                }
+                            }
+                            if gradient_metrics:
+                                gradient_log = os.path.join(
+                                    self.config.trainer.default_local_dir,
+                                    "causal_ract_gradient_evidence.jsonl",
+                                )
+                                os.makedirs(
+                                    self.config.trainer.default_local_dir,
+                                    exist_ok=True,
+                                )
+                                with open(gradient_log, "a") as handle:
+                                    handle.write(
+                                        json.dumps(
+                                            {
+                                                "step": int(self.global_steps),
+                                                "metrics": gradient_metrics,
+                                            },
+                                            sort_keys=True,
+                                        )
+                                        + "\n"
+                                    )
+                                    handle.flush()
+                                    os.fsync(handle.fileno())
                         if self.pac_anchor_memory is not None:
                             pac_report = (
                                 self.pac_anchor_memory.observe_actor_metrics(

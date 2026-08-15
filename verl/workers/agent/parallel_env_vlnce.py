@@ -594,9 +594,6 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         incompatible = {
             "recovery_sampling": bool(recovery_cfg.get("enable", False)),
             "rbs": bool(rbs_cfg.get("enable", False)),
-            "dynamic_sampling": bool(
-                config.agent.get("enable_dynamic_sampling", False)
-            ),
             "fallback": bool(config.agent.get("enable_fallback", False)),
             "gt_action_loss": bool(config.agent.get("unmask_gt_actions", False)),
         }
@@ -609,13 +606,18 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 + ", ".join(enabled_incompatible)
             )
         if int(sampling_params.n) != 4:
-            raise ValueError("Causal-RACT v1 requires rollout.n=4")
-        if int(ract_cfg.get("num_roots", 2)) != 2 or int(
-            ract_cfg.get("children_per_root", 2)
-        ) != 2:
-            raise ValueError("Causal-RACT v1 fixes a 2-root x 2-child tree")
+            raise ValueError("Causal-RACT requires rollout.n=4")
+        if int(ract_cfg.get("num_independent_roots", 3)) != 3 or int(
+            ract_cfg.get("num_same_state_siblings", 1)
+        ) != 1:
+            raise ValueError("Causal-RACT v2 fixes 3 roots + 1 sibling")
         if int(config.agent.max_turn_budget) < 3:
             raise ValueError("Causal-RACT requires max_turn_budget >= 3")
+        branch_fraction = float(ract_cfg.get("reachable_fraction", 0.5))
+        if not 0.0 < branch_fraction <= 1.0:
+            raise ValueError("causal_ract.reachable_fraction must be in (0, 1]")
+        if int(ract_cfg.get("max_prebranch_turns", 6)) <= 0:
+            raise ValueError("causal_ract.max_prebranch_turns must be positive")
     if online_rbs_enabled:
         if recovery_enabled:
             raise ValueError(
@@ -744,7 +746,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         or state_consistency_enabled
     ):
         raise ValueError(
-            "Causal-RACT v1 forbids state-action IL and auxiliary/state-prompt "
+            "Causal-RACT v2 forbids state-action IL and auxiliary/state-prompt "
             "rewards so its continuous return remains the official ActiveVLN reward"
         )
     if state_action_il_enabled:
@@ -982,17 +984,44 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             discarded_sampling_policy_tokens_list.append(0)
             discarded_simulator_actions_list.append(0)
             policy_turn_boundary_ends_list.append([])
-            tree_id = int(local_rollout_idx // 2)
-            child_id = int(local_rollout_idx % 2)
+            # Three independent roots preserve most of official GRPO's root
+            # diversity.  The fourth environment shadows root 2 until a
+            # precommitted state and then becomes its IID sibling.
+            tree_id = min(int(local_rollout_idx), 2)
+            child_id = 1 if int(local_rollout_idx) == 3 else 0
             ract_tree_id_list.append(tree_id if ract_enabled else -1)
             ract_child_id_list.append(child_id if ract_enabled else -1)
-            if ract_enabled:
+            if ract_enabled and tree_id == 2:
+                gt_action_count = len(reference_action_list[-1])
+                gt_turns = max(
+                    1,
+                    int(
+                        math.ceil(
+                            gt_action_count
+                            / max(1, int(config.agent.max_actions_per_step))
+                        )
+                    ),
+                )
+                reachable_turns = max(
+                    1,
+                    int(
+                        math.ceil(
+                            gt_turns
+                            * float(ract_cfg.get("reachable_fraction", 0.5))
+                        )
+                    ),
+                )
+                reachable_turns = min(
+                    reachable_turns,
+                    int(ract_cfg.get("max_prebranch_turns", 6)),
+                )
                 plan = make_branch_plan(
                     base_seed=ract_base_seed,
                     global_step=ract_global_step,
                     prompt_index=i,
                     tree_id=tree_id,
                     max_turns=int(config.agent.max_turn_budget),
+                    reachable_turns=reachable_turns,
                 )
                 ract_branch_stratum_list.append(plan.stratum)
                 ract_branch_target_turn_list.append(plan.target_turn)
@@ -1552,10 +1581,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     if ract_enabled:
         for prompt_index in range(batch_size):
             group_start = prompt_index * 4
-            for owner, shadow in (
-                (group_start, group_start + 1),
-                (group_start + 2, group_start + 3),
-            ):
+            for owner, shadow in ((group_start + 2, group_start + 3),):
                 assert_physical_signatures_match(
                     ract_current_physical_signatures[owner],
                     ract_current_physical_signatures[shadow],
@@ -1585,10 +1611,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         if ract_enabled:
             for prompt_index in range(batch_size):
                 group_start = prompt_index * 4
-                for owner, shadow in (
-                    (group_start, group_start + 1),
-                    (group_start + 2, group_start + 3),
-                ):
+                for owner, shadow in ((group_start + 2, group_start + 3),):
                     if (
                         not ract_branch_reached_list[owner]
                         and active_mask[owner] != active_mask[shadow]
@@ -4318,7 +4341,6 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         and not state_action_il_enabled
         and config.agent.get('enable_dynamic_sampling', False)
         and not counterfactual_rbs_enabled
-        and not ract_enabled
     ):
         max_sample_attempts = int(config.agent.get('max_sample_attempts'))
         assert max_sample_attempts > 0
@@ -4412,6 +4434,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             ds_task_success_list = []
             ds_info_list = []
             ds_episode_len = []
+            ds_ract_seed_traces = []
             
             for i in range(len(groups_need_resample)):
                 for _ in range(sampling_params.n):
@@ -4428,6 +4451,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                     ds_tool_call_cnt_list.append(0)
                     ds_task_success_list.append(False)
                     ds_info_list.append({})
+                    ds_ract_seed_traces.append([])
         
                     n_history_actions = len(ds_prompts[i].non_tensor_batch.get('history_actions'))
                     ds_episode_len.append(n_history_actions)
@@ -4521,9 +4545,28 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
 
                 ds_active_indices = [idx for idx, is_active in enumerate(ds_active_mask) if is_active]
                 ds_active_vllm_inputs = [vinput for vinput, is_active in zip(ds_vllm_input_list, ds_active_mask) if is_active]
+                ds_sampling_params = agent_sampling_params
+                if ract_enabled:
+                    ds_sampling_params = []
+                    for ds_idx in ds_active_indices:
+                        ds_group_idx = ds_idx // int(sampling_params.n)
+                        local_root = ds_idx % int(sampling_params.n)
+                        source_prompt_idx = int(groups_need_resample[ds_group_idx])
+                        seed = make_rollout_seed(
+                            base_seed=ract_base_seed,
+                            global_step=ract_global_step,
+                            prompt_index=source_prompt_idx,
+                            tree_id=100 + 10 * n_attempts + local_root,
+                            child_id=0,
+                            turn=step,
+                        )
+                        params = deepcopy(agent_sampling_params)
+                        params.seed = seed
+                        ds_sampling_params.append(params)
+                        ds_ract_seed_traces[ds_idx].append(seed)
                 ds_actions = vllm_engine.generate(
                     prompts=ds_active_vllm_inputs,
-                    sampling_params=agent_sampling_params,
+                    sampling_params=ds_sampling_params,
                     use_tqdm=False
                 )
                 if pg.is_first_rank:
@@ -4669,6 +4712,49 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                 state_aux_reward_list[from_range] = [0.0] * sampling_params.n
                 for reset_idx in range(from_range.start, from_range.stop):
                     _reset_rollout_diagnostics(reset_idx)
+
+                if ract_enabled:
+                    # An official all-zero retry is deliberately four fresh,
+                    # independent roots.  It restores the signal-density
+                    # safeguard without pretending those roots share a state.
+                    for local_root, target_idx in enumerate(
+                        range(from_range.start, from_range.stop)
+                    ):
+                        ds_idx = to_range.start + local_root
+                        ract_tree_id_list[target_idx] = local_root
+                        ract_child_id_list[target_idx] = 0
+                        ract_branch_stratum_list[target_idx] = -1
+                        ract_branch_target_turn_list[target_idx] = -1
+                        ract_branch_propensity_list[target_idx] = 0.0
+                        ract_branch_reached_list[target_idx] = False
+                        ract_branch_token_start_list[target_idx] = -1
+                        ract_decode_seed_list[target_idx] = (
+                            ds_ract_seed_traces[ds_idx][-1]
+                            if ds_ract_seed_traces[ds_idx]
+                            else -1
+                        )
+                        ract_decode_seed_trace_list[target_idx] = list(
+                            ds_ract_seed_traces[ds_idx]
+                        )
+                        ract_physical_state_key_list[target_idx] = ""
+                        ract_policy_context_hash_list[target_idx] = ""
+                        ract_decoded_tokens_list[target_idx] = int(
+                            ds_running_action_masks[ds_idx][
+                                int(config.prompt_length):
+                            ].sum().item()
+                        )
+                        ract_context_tokens_list[target_idx] = 0
+                        ract_simulator_actions_list[target_idx] = int(
+                            ds_info_list[ds_idx].get("env_local_step", 0)
+                        )
+                        ract_decode_seconds_list[target_idx] = 0.0
+                        ract_env_seconds_list[target_idx] = 0.0
+                        ract_valid_list[target_idx] = True
+                        info_list[target_idx] = {
+                            **info_list[target_idx],
+                            "ract_retry_mode": "four_independent_roots",
+                            "ract_retry_round": int(n_attempts),
+                        }
 
                 online_candidate = ds_online_candidates[i]
                 if online_candidate is not None:

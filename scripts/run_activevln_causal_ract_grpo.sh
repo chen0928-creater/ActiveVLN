@@ -14,7 +14,9 @@ TRAIN_STEPS=${TRAIN_STEPS:-350}
 SAVE_FREQ=${SAVE_FREQ:-50}
 TEST_FREQ=${TEST_FREQ:-50}
 SAVE_BEST_ONLY=${SAVE_BEST_ONLY:-true}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_causal_ract_sft350_seed${SEED}_official500_v1}
+GRADIENT_MODE=${GRADIENT_MODE:-project}
+GRADIENT_APPLY_AFTER_STEP=${GRADIENT_APPLY_AFTER_STEP:-6}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_causal_ract_cgr_sft350_seed${SEED}_official500_v2}
 LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/causal_ract}
 RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 RESUME_FROM_PATH=${RESUME_FROM_PATH:-}
@@ -22,6 +24,10 @@ TMPDIR=${TMPDIR:-/userdata/chenkq/tmp/causal_ract_${SEED}}
 
 if [[ "${CUDA_VISIBLE_DEVICES}" != "2,3" ]]; then
   echo "Causal-RACT uses Habitat on physical 0,1 and trainers on 2,3; got ${CUDA_VISIBLE_DEVICES}" >&2
+  exit 2
+fi
+if [[ "${GRADIENT_MODE}" != "diagnostic" && "${GRADIENT_MODE}" != "project" ]]; then
+  echo "GRADIENT_MODE must be diagnostic or project; got ${GRADIENT_MODE}" >&2
   exit 2
 fi
 if [[ ! -x "${PYTHON}" ]]; then
@@ -103,6 +109,7 @@ git diff -- \
   vlnce_server/env.py \
   > "${REPRO_DIR}/selected_git_diff.patch"
 for source in \
+  CAUSAL_RACT_CGR_V2_RUN_SPEC.md \
   examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
   scripts/run_activevln_causal_ract_grpo.sh \
   verl/trainer/ppo/causal_ract.py \
@@ -127,7 +134,7 @@ echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 df -h /userdata
 df -h /dev/shm
 ulimit -n
-echo "method=Causal-RACT-v1 (random pre-action branch, 2 roots x 2 siblings)"
+echo "method=Causal-RACT-CGR-v2 (3 roots + 1 length-calibrated sibling; official retries)"
 echo "trainer_gpus=${CUDA_VISIBLE_DEVICES}; Habitat must already be on physical GPUs 0,1"
 echo "model=${MODEL_PATH}"
 echo "train=${TRAIN_PARQUET}"
@@ -148,12 +155,20 @@ echo "log=${LOG_FILE}"
   "algorithm.pac_anchor.enable=false" \
   "actor_rollout_ref.model.path=${MODEL_PATH}" \
   "actor_rollout_ref.actor.pac_anchor_loss.enable=false" \
+  "actor_rollout_ref.actor.ract_gradient_repair.enable=true" \
+  "actor_rollout_ref.actor.ract_gradient_repair.mode=${GRADIENT_MODE}" \
+  "actor_rollout_ref.actor.ract_gradient_repair.apply_after_step=${GRADIENT_APPLY_AFTER_STEP}" \
   "actor_rollout_ref.rollout.seed=${SEED}" \
   "actor_rollout_ref.rollout.n=4" \
   "actor_rollout_ref.rollout.agent.base_url=${SERVER_URL}" \
   "actor_rollout_ref.rollout.agent.causal_ract.enable=true" \
   "actor_rollout_ref.rollout.agent.causal_ract.seed=${SEED}" \
-  "actor_rollout_ref.rollout.agent.enable_dynamic_sampling=false" \
+  "actor_rollout_ref.rollout.agent.causal_ract.num_independent_roots=3" \
+  "actor_rollout_ref.rollout.agent.causal_ract.num_same_state_siblings=1" \
+  "actor_rollout_ref.rollout.agent.causal_ract.reachable_fraction=0.5" \
+  "actor_rollout_ref.rollout.agent.causal_ract.max_prebranch_turns=6" \
+  "actor_rollout_ref.rollout.agent.enable_dynamic_sampling=true" \
+  "actor_rollout_ref.rollout.agent.max_sample_attempts=2" \
   "actor_rollout_ref.rollout.agent.enable_fallback=false" \
   "actor_rollout_ref.rollout.agent.unmask_gt_actions=false" \
   "actor_rollout_ref.rollout.agent.recovery_sampling.enable=false" \

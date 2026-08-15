@@ -2,7 +2,8 @@
 
 The helpers in this module deliberately contain no simulator or vLLM code.
 Branch decisions are made before rollout, and hierarchical credit is computed
-from the fixed two-root/two-child tree emitted by the rollout worker.
+from three independent roots plus one same-state sibling.  An official-style
+all-zero retry is represented as four independent roots.
 """
 
 from __future__ import annotations
@@ -39,28 +40,33 @@ def make_branch_plan(
     prompt_index: int,
     tree_id: int,
     max_turns: int,
+    reachable_turns: int | None = None,
 ) -> BranchPlan:
-    """Precommit one uniformly stratified branch turn.
+    """Precommit one length-calibrated, uniformly stratified branch turn.
 
-    The three strata are formed only from the configured maximum turn budget;
-    no realized trajectory length, reward, action, or observation is used.
-    Empty strata are rejected instead of silently changing propensities.
+    ``reachable_turns`` must be computed from information available before the
+    rollout (for VLN we use a conservative fraction of GT action length).  No
+    realized trajectory length, reward, sampled action, or future observation
+    is used.  When fewer than three turns are eligible, the number of strata is
+    reduced explicitly and the recorded propensity remains exact.
     """
 
     if int(max_turns) < 3:
         raise ValueError("Causal-RACT requires max_turns >= 3")
-    if int(tree_id) not in (0, 1):
-        raise ValueError("Causal-RACT v1 fixes tree_id to 0 or 1")
-    turns = list(range(int(max_turns)))
-    strata = [list(chunk) for chunk in np.array_split(turns, 3)]
-    if any(not chunk for chunk in strata):
-        raise RuntimeError("branch-depth stratification produced an empty stratum")
+    if int(tree_id) < 0:
+        raise ValueError("tree_id must be non-negative")
+    eligible_turns = int(max_turns)
+    if reachable_turns is not None:
+        eligible_turns = min(eligible_turns, max(1, int(reachable_turns)))
+    turns = list(range(eligible_turns))
+    num_strata = min(3, len(turns))
+    strata = [list(chunk) for chunk in np.array_split(turns, num_strata)]
     rng = random.Random(
         _stable_seed("ract-plan", base_seed, global_step, prompt_index, tree_id)
     )
-    stratum = rng.randrange(3)
+    stratum = rng.randrange(num_strata)
     target_turn = strata[stratum][rng.randrange(len(strata[stratum]))]
-    propensity = (1.0 / 3.0) * (1.0 / len(strata[stratum]))
+    propensity = (1.0 / num_strata) * (1.0 / len(strata[stratum]))
     return BranchPlan(
         tree_id=int(tree_id),
         stratum=int(stratum),
@@ -80,8 +86,8 @@ def make_rollout_seed(
 ) -> int:
     """Return a deterministic, distinct seed for one generated action chunk."""
 
-    if int(tree_id) not in (0, 1) or int(child_id) not in (0, 1):
-        raise ValueError("Causal-RACT v1 fixes two trees and two children")
+    if int(tree_id) < 0 or int(child_id) not in (0, 1):
+        raise ValueError("invalid Causal-RACT tree/child identity")
     return _stable_seed(
         "ract-decode",
         base_seed,
@@ -220,7 +226,9 @@ def compute_causal_ract_advantage(
     sibling_reward_gaps: list[float] = []
     valid_successes = 0
     valid_outcomes = 0
-    task_success = data.batch.get("task_success")
+    task_success = (
+        data.batch["task_success"] if "task_success" in data.batch else None
+    )
     if task_success is not None:
         task_success = task_success.reshape(-1).bool()
     scale = float(reward_scale) + float(epsilon)
@@ -231,27 +239,62 @@ def compute_causal_ract_advantage(
                 raise RuntimeError(
                     f"Causal-RACT requires four rows per prompt, uid={uid!r} has {len(indices)}"
                 )
-            rows_by_tree: dict[int, dict[int, int]] = {0: {}, 1: {}}
+            rows_by_tree: dict[int, dict[int, int]] = {}
             for row in indices:
                 tree = int(tree_ids[row].item())
                 child = int(child_ids[row].item())
-                if tree not in (0, 1) or child not in (0, 1):
+                if tree < 0 or child not in (0, 1):
                     raise RuntimeError("invalid Causal-RACT tree/child identity")
+                rows_by_tree.setdefault(tree, {})
                 if child in rows_by_tree[tree]:
                     raise RuntimeError("duplicate Causal-RACT tree/child identity")
                 rows_by_tree[tree][child] = row
-            if any(set(children) != {0, 1} for children in rows_by_tree.values()):
-                raise RuntimeError("incomplete Causal-RACT 2x2 tree")
+            if len(rows_by_tree) not in (3, 4):
+                raise RuntimeError(
+                    "Causal-RACT requires 3 roots + 1 sibling or 4 retry roots"
+                )
+            branched_trees = [
+                tree for tree, children in rows_by_tree.items()
+                if set(children) == {0, 1}
+            ]
+            ordinary_trees = [
+                tree for tree, children in rows_by_tree.items()
+                if set(children) == {0}
+            ]
+            is_ract_group = len(rows_by_tree) == 3
+            is_retry_group = len(rows_by_tree) == 4
+            if is_ract_group and (
+                len(branched_trees) != 1 or len(ordinary_trees) != 2
+            ):
+                raise RuntimeError("invalid Causal-RACT 3+1 group")
+            if is_retry_group and (
+                branched_trees or len(ordinary_trees) != 4
+            ):
+                raise RuntimeError("invalid Causal-RACT four-root retry group")
 
             tree_returns: dict[int, torch.Tensor] = {}
             for tree, children in rows_by_tree.items():
                 owner = children[0]
+                if set(children) == {0}:
+                    if bool(reached[owner].item()) or not bool(valid[owner].item()):
+                        raise RuntimeError("ordinary root has invalid RACT flags")
+                    if torch.any(cf_mask[owner]):
+                        raise RuntimeError("ordinary root contains CF credit")
+                    tree_returns[tree] = scores[owner]
+                    valid_scores.append(float(scores[owner].item()))
+                    if task_success is not None:
+                        valid_successes += int(task_success[owner].item())
+                        valid_outcomes += 1
+                    continue
+
                 shadow = children[1]
                 tree_reached = bool(reached[owner].item())
                 if bool(reached[shadow].item()) != tree_reached:
                     raise RuntimeError("siblings disagree on branch_reached")
                 expected_valid = {owner, shadow} if tree_reached else {owner}
-                actual_valid = {row for row in children.values() if bool(valid[row].item())}
+                actual_valid = {
+                    row for row in children.values() if bool(valid[row].item())
+                }
                 if actual_valid != expected_valid:
                     raise RuntimeError("Causal-RACT valid-row contract was violated")
                 if tree_reached:
@@ -282,9 +325,14 @@ def compute_causal_ract_advantage(
                         valid_successes += int(task_success[owner].item())
                         valid_outcomes += 1
 
-            pre_0 = (tree_returns[0] - tree_returns[1]) / scale
-            pre_1 = -pre_0
-            for tree, pre in ((0, pre_0), (1, pre_1)):
+            if len(tree_returns) < 2:
+                raise RuntimeError("Causal-RACT prefix LOO needs at least two roots")
+            for tree, tree_return in tree_returns.items():
+                peer_returns = [
+                    value for peer_tree, value in tree_returns.items()
+                    if peer_tree != tree
+                ]
+                pre = (tree_return - torch.stack(peer_returns).mean()) / scale
                 owner = rows_by_tree[tree][0]
                 advantages[owner] += pre * prefix_mask[owner]
                 prefix_values.append(float(pre.item()))
@@ -303,6 +351,7 @@ def compute_causal_ract_advantage(
         "ract/sibling_mixed_rate": sibling_mixed_trees / max(1, reached_trees),
         "ract/sibling_reward_abs_gap_mean": float(np.mean(sibling_reward_gaps)) if sibling_reward_gaps else 0.0,
         "ract/valid_task_success_rate": valid_successes / max(1, valid_outcomes),
+        "ract/valid_outcomes_per_group": len(valid_scores) / max(1, len(uid_to_indices)),
     }
     return data, metrics, valid_scores
 
@@ -316,7 +365,7 @@ def causal_ract_evidence_rows(data: DataProto, *, step: int) -> list[dict]:
     rewards = data.batch["token_level_rewards"].sum(dim=-1)
     advantages = data.batch["advantages"]
     old_log_probs = data.batch.get("old_log_probs")
-    successes = data.batch.get("task_success")
+    successes = data.batch["task_success"] if "task_success" in data.batch else None
     infos = data.non_tensor_batch.get("info")
     uids = data.non_tensor_batch.get("uid")
 

@@ -19,7 +19,9 @@ Single Process Actor
 
 import itertools
 import logging
+import math
 import os
+import re
 from typing import Tuple
 
 import torch
@@ -295,6 +297,313 @@ class DataParallelPPOActor(BasePPOActor):
             self.actor_optimizer.step()
         return grad_norm
 
+    @staticmethod
+    def _local_grad_tensor(gradient: torch.Tensor) -> torch.Tensor:
+        """Return the local shard without materializing a full FSDP tensor."""
+
+        to_local = getattr(gradient, "to_local", None)
+        return to_local() if callable(to_local) else gradient
+
+    @staticmethod
+    def _ract_gradient_bucket(parameter_name: str) -> str:
+        match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", parameter_name)
+        if match:
+            return f"layer_{int(match.group(1)):02d}"
+        lowered = parameter_name.lower()
+        if "visual" in lowered or "vision" in lowered:
+            return "vision"
+        if "embed" in lowered or "lm_head" in lowered:
+            return "embedding_head"
+        return "other"
+
+    def _snapshot_local_gradients(
+        self, *, snapshot_device: str = "cpu"
+    ) -> dict[str, torch.Tensor]:
+        """Clone local FSDP gradient shards without gathering full weights.
+
+        CPU snapshots keep the second exact backward from retaining an extra
+        model-sized gradient shard on GPU.  Each shard is streamed back only
+        while its conflict statistics and repaired gradient are computed.
+        """
+
+        snapshot_device = str(snapshot_device).lower()
+        if snapshot_device not in {"cpu", "cuda"}:
+            raise ValueError(
+                "ract_gradient_repair.snapshot_device must be cpu or cuda"
+            )
+
+        snapshot = {}
+        for name, parameter in self.actor_module.named_parameters():
+            if parameter.grad is None:
+                continue
+            local_gradient = self._local_grad_tensor(parameter.grad).detach()
+            if snapshot_device == "cpu":
+                snapshot[name] = local_gradient.to(
+                    device="cpu", copy=True, non_blocking=False
+                )
+            else:
+                snapshot[name] = local_gradient.clone()
+        return snapshot
+
+    def _backward_ract_cf_component(
+        self,
+        *,
+        micro_batches,
+        temperature: float,
+        multi_turn: bool,
+    ) -> dict[str, float]:
+        """Accumulate the exact CF contribution to the ordinary PPO gradient.
+
+        The ordinary update averages per-micro-batch token means.  Therefore a
+        component token mean is multiplied by ``n_component / n_all`` before
+        gradient accumulation; prefix + CF then reconstructs the unchanged
+        policy loss exactly.
+        """
+
+        clip_ratio = self.config.clip_ratio
+        clip_ratio_low = (
+            self.config.clip_ratio_low
+            if self.config.clip_ratio_low is not None
+            else clip_ratio
+        )
+        clip_ratio_high = (
+            self.config.clip_ratio_high
+            if self.config.clip_ratio_high is not None
+            else clip_ratio
+        )
+        clip_ratio_c = self.config.get("clip_ratio_c", 3.0)
+        cf_loss_sum = 0.0
+        cf_tokens = 0.0
+        total_tokens = 0.0
+
+        for item in micro_batches:
+            if isinstance(item, DataProto):
+                micro = {**item.batch.to(get_device_id()), **item.non_tensor_batch}
+            elif isinstance(item, dict):
+                micro = dict(item)
+                for key, value in micro.items():
+                    if isinstance(value, torch.Tensor):
+                        micro[key] = value.to(get_device_id())
+                    elif key == "multi_modal_inputs" and value is not None:
+                        micro[key] = [
+                            {
+                                inner_key: (
+                                    inner_value.to(get_device_id())
+                                    if isinstance(inner_value, torch.Tensor)
+                                    else inner_value
+                                )
+                                for inner_key, inner_value in item_dict.items()
+                            }
+                            for item_dict in value
+                        ]
+            else:
+                raise TypeError(f"unsupported RACT micro-batch type: {type(item)!r}")
+
+            responses = micro["responses"]
+            response_length = responses.size(1)
+            action_or_attn_mask = (
+                micro["action_mask"]
+                if "action_mask" in micro
+                else micro["attention_mask"]
+            )
+            response_mask = (
+                micro["loss_mask"][:, -response_length:]
+                if multi_turn
+                else action_or_attn_mask[:, -response_length:]
+            ).to(torch.float32)
+            prefix_mask = micro["ract_prefix_mask"][:, -response_length:].to(
+                response_mask.dtype
+            )
+            cf_mask = micro["ract_cf_mask"][:, -response_length:].to(
+                response_mask.dtype
+            )
+            if torch.any(prefix_mask.bool() & cf_mask.bool()):
+                raise RuntimeError("RACT gradient masks overlap")
+            if not torch.equal(
+                (prefix_mask.bool() | cf_mask.bool()), response_mask.bool()
+            ):
+                raise RuntimeError(
+                    "RACT prefix/CF masks do not exactly partition policy tokens"
+                )
+
+            _, log_prob = self._forward_micro_batch(
+                micro_batch=micro,
+                temperature=temperature,
+                calculate_entropy=False,
+            )
+            n_all = response_mask.sum()
+            n_cf = cf_mask.sum()
+            if int(n_cf.detach().item()) > 0:
+                cf_loss, _, _, _ = compute_policy_loss(
+                    old_log_prob=micro["old_log_probs"],
+                    log_prob=log_prob,
+                    advantages=micro["advantages"],
+                    response_mask=cf_mask,
+                    cliprange=clip_ratio,
+                    cliprange_low=clip_ratio_low,
+                    cliprange_high=clip_ratio_high,
+                    clip_ratio_c=clip_ratio_c,
+                    loss_agg_mode="token-mean",
+                )
+                cf_contribution = cf_loss * n_cf / n_all.clamp_min(1.0)
+                cf_loss_sum += float(cf_contribution.detach().item())
+            else:
+                # Keep the FSDP backward/collective schedule identical across
+                # ranks even when one rank has no counterfactual tokens.
+                cf_contribution = log_prob.sum() * 0.0
+            (cf_contribution / self.gradient_accumulation).backward()
+            cf_tokens += float(n_cf.detach().item())
+            total_tokens += float(n_all.detach().item())
+
+        return {
+            "actor/ract_grad_cf_contribution": cf_loss_sum,
+            "actor/ract_grad_cf_tokens": cf_tokens,
+            "actor/ract_grad_total_tokens": total_tokens,
+        }
+
+    def _restore_or_project_ract_gradients(
+        self,
+        *,
+        total_gradients: dict[str, torch.Tensor],
+        mode: str,
+        global_step: int,
+        apply_after_step: int,
+        epsilon: float,
+        min_cf_norm: float,
+        max_correction_ratio: float,
+        log_per_block: bool,
+    ) -> dict[str, float]:
+        """Measure prefix/CF conflict and optionally repair the prefix part."""
+
+        first_total = next(iter(total_gradients.values()), None)
+        if first_total is None:
+            raise RuntimeError("RACT gradient repair received an empty snapshot")
+        device = None
+        bucket_stats: dict[str, torch.Tensor] = {}
+        current_cf: dict[str, torch.Tensor] = {}
+        for name, parameter in self.actor_module.named_parameters():
+            total = total_gradients.get(name)
+            if total is None:
+                continue
+            if parameter.grad is None:
+                raise RuntimeError(
+                    f"CF backward did not produce a gradient for {name!r}"
+                )
+            cf = self._local_grad_tensor(parameter.grad)
+            if device is None:
+                device = cf.device
+            if tuple(cf.shape) != tuple(total.shape):
+                raise RuntimeError(f"RACT gradient shard shape changed for {name!r}")
+            current_cf[name] = cf
+            total_f = total.detach().to(
+                device=cf.device, dtype=torch.float32, non_blocking=False
+            )
+            cf_f = cf.detach().to(torch.float32)
+            prefix_f = total_f - cf_f
+            values = torch.stack(
+                (
+                    torch.sum(prefix_f * cf_f),
+                    torch.sum(prefix_f.square()),
+                    torch.sum(cf_f.square()),
+                    torch.sum(total_f.square()),
+                )
+            ).to(device=device, dtype=torch.float64)
+            bucket = self._ract_gradient_bucket(name)
+            if bucket not in bucket_stats:
+                bucket_stats[bucket] = torch.zeros(
+                    4, device=device, dtype=torch.float64
+                )
+            bucket_stats[bucket].add_(values)
+
+        if not bucket_stats:
+            raise RuntimeError("RACT gradient repair found no trainable gradients")
+        bucket_names = sorted(bucket_stats)
+        packed = torch.stack([bucket_stats[name] for name in bucket_names])
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+        global_stats = packed.sum(dim=0)
+        dot, prefix_sq, cf_sq, total_sq = [
+            float(value.item()) for value in global_stats
+        ]
+        prefix_norm = math.sqrt(max(prefix_sq, 0.0))
+        cf_norm = math.sqrt(max(cf_sq, 0.0))
+        total_norm = math.sqrt(max(total_sq, 0.0))
+        denom = max(prefix_norm * cf_norm, float(epsilon))
+        cosine = dot / denom if prefix_norm > 0.0 and cf_norm > 0.0 else 0.0
+        raw_alpha = max(0.0, -dot / max(cf_sq, float(epsilon)))
+        max_alpha = (
+            float(max_correction_ratio) * prefix_norm / max(cf_norm, float(epsilon))
+            if cf_norm > 0.0
+            else 0.0
+        )
+        alpha = min(raw_alpha, max_alpha)
+        finite = all(
+            math.isfinite(value)
+            for value in (dot, prefix_sq, cf_sq, total_sq, cosine, alpha)
+        )
+        should_project = bool(
+            mode == "project"
+            and int(global_step) >= int(apply_after_step)
+            and dot < 0.0
+            and cf_norm >= float(min_cf_norm)
+            and finite
+            and alpha > 0.0
+        )
+
+        for name, parameter in self.actor_module.named_parameters():
+            total = total_gradients.get(name)
+            if total is None:
+                continue
+            cf = current_cf[name]
+            total_local = total.to(
+                device=cf.device, dtype=cf.dtype, non_blocking=False
+            )
+            if should_project:
+                # g_final = g_total + alpha * g_cf, equivalent to projecting
+                # only the conflicting component of g_prefix off g_cf.
+                cf.mul_(alpha).add_(total_local)
+            else:
+                cf.copy_(total_local)
+
+        projected_dot = dot + (alpha * cf_sq if should_project else 0.0)
+        projected_sq = (
+            total_sq + 2.0 * alpha * (dot + cf_sq) + alpha * alpha * cf_sq
+            if should_project
+            else total_sq
+        )
+        metrics = {
+            "actor/ract_grad_prefix_norm": prefix_norm,
+            "actor/ract_grad_cf_norm": cf_norm,
+            "actor/ract_grad_total_norm": total_norm,
+            "actor/ract_grad_dot": dot,
+            "actor/ract_grad_cosine": cosine,
+            "actor/ract_grad_conflict": float(dot < 0.0),
+            "actor/ract_grad_raw_projection_alpha": raw_alpha,
+            "actor/ract_grad_projection_alpha": alpha if should_project else 0.0,
+            "actor/ract_grad_projection_applied": float(should_project),
+            "actor/ract_grad_projected_prefix_cf_dot": projected_dot,
+            "actor/ract_grad_projected_total_norm": math.sqrt(max(projected_sq, 0.0)),
+            "actor/ract_grad_finite": float(finite),
+        }
+        if log_per_block:
+            for bucket_index, bucket in enumerate(bucket_names):
+                bucket_dot, bucket_pre_sq, bucket_cf_sq, _ = [
+                    float(value.item()) for value in packed[bucket_index]
+                ]
+                bucket_denom = math.sqrt(max(bucket_pre_sq * bucket_cf_sq, 0.0))
+                metrics[f"actor/ract_grad_{bucket}_cosine"] = (
+                    bucket_dot / max(bucket_denom, float(epsilon))
+                    if bucket_denom > 0.0
+                    else 0.0
+                )
+                metrics[f"actor/ract_grad_{bucket}_prefix_norm"] = math.sqrt(
+                    max(bucket_pre_sq, 0.0)
+                )
+                metrics[f"actor/ract_grad_{bucket}_cf_norm"] = math.sqrt(
+                    max(bucket_cf_sq, 0.0)
+                )
+        return metrics
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def compute_log_prob(self, data: DataProto, calculate_entropy=False) -> torch.Tensor:
         """Compute the log probability of the responses given input_ids, attention_mask and position_ids
@@ -391,6 +700,35 @@ class DataParallelPPOActor(BasePPOActor):
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         multi_turn = data.meta_info.get("multi_turn", False)
+        global_step = int(data.meta_info.get("global_step", -1))
+        ract_gradient_cfg = self.config.get("ract_gradient_repair", {})
+        ract_gradient_enabled = bool(ract_gradient_cfg.get("enable", False))
+        ract_gradient_mode = str(
+            ract_gradient_cfg.get("mode", "diagnostic")
+        ).lower()
+        if ract_gradient_enabled:
+            if ract_gradient_mode not in {"diagnostic", "project"}:
+                raise ValueError(
+                    "ract_gradient_repair.mode must be diagnostic or project"
+                )
+            if "ract_prefix_mask" not in data.batch or "ract_cf_mask" not in data.batch:
+                raise RuntimeError("RACT gradient repair requires prefix/CF masks")
+            if str(self.config.loss_agg_mode) != "token-mean":
+                raise ValueError("RACT gradient repair requires token-mean loss")
+            if str(self.config.policy_loss.get("loss_mode", "vanilla")) != "vanilla":
+                raise ValueError("RACT gradient repair requires vanilla PPO clipping")
+            if float(self.config.entropy_coeff) != 0.0 or bool(self.config.use_kl_loss):
+                raise ValueError("RACT gradient repair isolates policy gradients only")
+            if bool(self.config.use_dynamic_bsz):
+                raise ValueError("RACT gradient repair requires fixed micro-batches")
+            if int(self.config.ppo_epochs) != 1:
+                raise ValueError("RACT gradient repair v1 requires ppo_epochs=1")
+            if bool(self.config.get("pac_anchor_loss", {}).get("enable", False)):
+                raise ValueError("RACT gradient repair is incompatible with PAC")
+            if bool(
+                self.config.get("state_action_il_loss", {}).get("enable", False)
+            ):
+                raise ValueError("RACT gradient repair is incompatible with IL")
 
         select_keys = [
             "responses",
@@ -799,6 +1137,53 @@ class DataParallelPPOActor(BasePPOActor):
                         }
                     )
                     append_to_dict(metrics, micro_batch_metrics)
+
+                if ract_gradient_enabled:
+                    snapshot_device = str(
+                        ract_gradient_cfg.get("snapshot_device", "cpu")
+                    ).lower()
+                    total_gradients = self._snapshot_local_gradients(
+                        snapshot_device=snapshot_device
+                    )
+                    self.actor_optimizer.zero_grad()
+                    cf_metrics = self._backward_ract_cf_component(
+                        micro_batches=micro_batches,
+                        temperature=temperature,
+                        multi_turn=multi_turn,
+                    )
+                    block_every = max(
+                        1,
+                        int(ract_gradient_cfg.get("per_block_every", 5)),
+                    )
+                    repair_metrics = self._restore_or_project_ract_gradients(
+                        total_gradients=total_gradients,
+                        mode=ract_gradient_mode,
+                        global_step=global_step,
+                        apply_after_step=int(
+                            ract_gradient_cfg.get("apply_after_step", 5)
+                        ),
+                        epsilon=float(ract_gradient_cfg.get("epsilon", 1.0e-12)),
+                        min_cf_norm=float(
+                            ract_gradient_cfg.get("min_cf_grad_norm", 1.0e-8)
+                        ),
+                        max_correction_ratio=float(
+                            ract_gradient_cfg.get("max_correction_ratio", 1.0)
+                        ),
+                        log_per_block=(
+                            global_step >= 0 and global_step % block_every == 0
+                        ),
+                    )
+                    append_to_dict(metrics, cf_metrics)
+                    append_to_dict(metrics, repair_metrics)
+                    append_to_dict(
+                        metrics,
+                        {
+                            "actor/ract_grad_snapshot_cpu": float(
+                                snapshot_device == "cpu"
+                            )
+                        },
+                    )
+                    del total_gradients
 
                 grad_norm = self._optimizer_step()
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
