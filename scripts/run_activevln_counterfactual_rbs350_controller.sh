@@ -575,9 +575,11 @@ run_smoke() {
     RBS_MIN_REMAINING_TURNS=1 \
     FRONTIER_GRADIENT_GUARD_START_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_START_STEP}") \
     FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}") \
-    LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "") \
-    PAC_ANCHOR_WARMUP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "${PAC_ANCHOR_WARMUP_STEPS:-2}") \
-    RAY_TMPDIR="${SMOKE_RAY_TMP}" \
+	    LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "") \
+	    PAC_ANCHOR_WARMUP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "${PAC_ANCHOR_WARMUP_STEPS:-2}") \
+	    PAC_ANCHOR_MIN_AGE_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 2 || echo "${PAC_ANCHOR_MIN_AGE_STEPS:-5}") \
+	    PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 2 || echo "${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}") \
+	    RAY_TMPDIR="${SMOKE_RAY_TMP}" \
     bash scripts/run_activevln_counterfactual_rbs_grpo.sh
     stop_training_server
     smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
@@ -622,23 +624,31 @@ import torch
 state_path = pathlib.Path(sys.argv[1])
 log_path = pathlib.Path(sys.argv[2])
 state = torch.load(state_path, map_location="cpu", weights_only=False)
-if state.get("schema_version") != "activevln.pac_anchor.cost_bounded_route_cvar_v3":
+if state.get("schema_version") != "activevln.pac_anchor.stratified_age_gated_route_cvar_v4":
     raise RuntimeError(f"unexpected PAC schema: {state.get('schema_version')}")
 if not state.get("anchors"):
     raise RuntimeError("PAC smoke never collected a successful route anchor")
-if int(state.get("total_constraint_updates", 0)) <= 0:
+if int(state.get("total_constraint_forwards", 0)) <= 0:
     raise RuntimeError("PAC smoke never entered the rank-synchronous constraint forward")
 if not log_path.is_file():
     raise RuntimeError(f"PAC mechanism evidence log is missing: {log_path}")
 rows = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-if not rows or not any(row.get("attachment", {}).get("active") for row in rows):
+active_rows = [row for row in rows if row.get("attachment", {}).get("active")]
+if not active_rows:
     raise RuntimeError("PAC mechanism log contains no active anchor attachment")
+if not all(
+    int(row["attachment"].get("selected_age_steps", -1))
+    >= int(state["config"]["min_anchor_age_steps"])
+    for row in active_rows
+):
+    raise RuntimeError("PAC smoke selected a fresh, non-mature anchor")
 print(
     "PAC smoke guard exercised:",
     json.dumps(
         {
             "anchors": len(state["anchors"]),
-            "constraint_updates": state["total_constraint_updates"],
+            "constraint_forwards": state["total_constraint_forwards"],
+            "nonzero_updates": state["total_constraint_updates"],
             "mechanism_rows": len(rows),
         },
         sort_keys=True,
@@ -879,9 +889,12 @@ fi
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
       echo "optimizer_initialization=official_SFT_schedule"
     elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
-      echo "method=Persistent Moving-Frontier GRPO with Route-CVaR Gradient v6"
-      echo "method_scope=always-on acquisition boundary plus adjacent evidence-gated movement and successful-route behavioral gradient"
+      echo "method=Reference-Gated Persistent Moving-Frontier GRPO with Stratified Route-CVaR v6.1"
+      echo "method_scope=always-on Main plus reference-only adjacent transition and age-gated five-bin behavioral retention"
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
+      echo "pac_anchor_min_age_steps=${PAC_ANCHOR_MIN_AGE_STEPS:-5}"
+      echo "pac_anchor_max_bin_check_gap_steps=${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}"
+      echo "pac_anchor_bin_drift_ema_decay=${PAC_ANCHOR_BIN_DRIFT_EMA_DECAY:-0.80}"
       echo "optimizer_initialization=official_SFT_schedule"
     else
       echo "method=Length-Calibrated Dual-Frontier GRPO"

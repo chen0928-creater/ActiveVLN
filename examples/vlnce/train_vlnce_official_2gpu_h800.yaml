@@ -116,6 +116,12 @@ algorithm:
     # remain diagnostics but cannot consume an unsafe actor-memory tail.
     max_context_tokens: 3200
     prefer_length_bins: [4, 3, 2, 1, 0]
+    # A same-step success is not historical evidence.  Delay eligibility and
+    # force bounded cross-bin checks so the guard measures retained behavior
+    # rather than repeatedly selecting the newest/easiest anchor.
+    min_anchor_age_steps: 5
+    max_bin_check_gap_steps: 5
+    bin_drift_ema_decay: 0.80
   # Causal-RACT is opt-in and mutually exclusive with PAC/RBS/frontier.
   # A scale window is frozen while it is used; its raw returns only set the
   # next window's common prefix/CF normalization scale.

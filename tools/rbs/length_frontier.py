@@ -106,7 +106,7 @@ class LengthFrontierController:
     pac_schema_version = "activevln.length_frontier.pac_v1"
     constrained_schema_version = "activevln.length_frontier.constrained_v4"
     uplift_schema_version = "activevln.length_frontier.uplift_anchor_v5"
-    moving_anchor_schema_version = "activevln.length_frontier.moving_anchor_v6"
+    moving_anchor_schema_version = "activevln.length_frontier.moving_anchor_v6_1"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -641,11 +641,14 @@ class LengthFrontierController:
                     "initial_frontier_bin": 1,
                     "main_never_disabled": True,
                     "adjacent_moves_only": True,
+                    "transition_rows": "reference_only",
+                    "transition_rule": "current_mature_and_next_learnable",
                     "min_groups": self.constrained_min_groups,
                     "min_mixed_groups": self.constrained_min_mixed_groups,
                     "probe_ratio": self.progressive_probe_ratio,
                     "probe_probability": self.progressive_probe_probability,
                     "promotion_windows": self.progressive_promotion_windows,
+                    "rollback_windows": self.progressive_rollback_windows,
                     "cooldown_steps": self.progressive_cooldown_steps,
                     "min_frontier_slots": 1,
                     "max_frontier_slots": 2,
@@ -682,6 +685,8 @@ class LengthFrontierController:
         candidate_values: Sequence[float],
         reference_values: Sequence[float],
         ratio: float,
+        *,
+        rng: random.Random | None = None,
     ) -> float:
         candidate_values = [float(value) for value in candidate_values]
         reference_values = [float(value) for value in reference_values]
@@ -689,17 +694,18 @@ class LengthFrontierController:
             return 0.0
         candidate_count = len(candidate_values)
         reference_count = len(reference_values)
+        rng = self.progressive_rng if rng is None else rng
         wins = 0
         for _ in range(self.progressive_bootstrap_samples):
             candidate_mean = sum(
                 candidate_values[
-                    self.progressive_rng.randrange(candidate_count)
+                    rng.randrange(candidate_count)
                 ]
                 for _ in range(candidate_count)
             ) / candidate_count
             reference_mean = sum(
                 reference_values[
-                    self.progressive_rng.randrange(reference_count)
+                    rng.randrange(reference_count)
                 ]
                 for _ in range(reference_count)
             ) / reference_count
@@ -1087,6 +1093,19 @@ class LengthFrontierController:
         role = str(role)
         return role == "uniform" or role.startswith("uplift_reference")
 
+    @staticmethod
+    def _is_moving_reference_role(role: str) -> bool:
+        """Return whether a row may vote on a V6.1 boundary transition.
+
+        Directed Main/Probe rows are deliberately excluded.  They still train
+        the actor and remain in diagnostic totals, but cannot tighten their
+        own confidence interval and keep the controller locked to the bucket
+        it selected.
+        """
+
+        role = str(role)
+        return role == "uniform" or role == "moving_reference_uniform"
+
     def _uplift_bin_statistics(self) -> list[dict[str, Any]]:
         """Compare each natural Uniform bucket with the marginal Uniform arm.
 
@@ -1245,21 +1264,27 @@ class LengthFrontierController:
         return report
 
     def _moving_anchor_bin_statistics(self) -> list[dict[str, Any]]:
-        """Measure acquisition energy under both executed resource costs.
+        """Measure reference-side readiness and all-role diagnostics.
 
-        Unlike uplift-v5, this is intentionally a capability-boundary
-        controller rather than a causal intervention estimator. Directed rows
-        stay in the window because they are direct measurements of whether the
-        current Main remains mixed, has matured, or has become too hard. Zero
-        signal 0/4 and 4/4 groups remain in every bootstrap sample.
+        Only natural Uniform/reference rows vote on Main movement.  This keeps
+        the persistent directed slot from increasing its own sample count,
+        narrowing its own LCB, and then using that artificial confidence as a
+        reason to remain selected.  Main/Probe outcomes are still reported so
+        their realized training efficiency can be audited separately.
         """
 
-        by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        reference_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        all_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
         for observation in self.progressive_history:
-            by_bin[int(observation["length_bin"])].append(observation)
+            length_bin = int(observation["length_bin"])
+            all_by_bin[length_bin].append(observation)
+            if self._is_moving_reference_role(
+                observation.get("frontier_role", "")
+            ):
+                reference_by_bin[length_bin].append(observation)
 
         rows: list[dict[str, Any]] = []
-        for length_bin, observations in enumerate(by_bin):
+        for length_bin, observations in enumerate(reference_by_bin):
             counts = [0] * 5
             joint_values: list[float] = []
             sim_values: list[float] = []
@@ -1289,17 +1314,30 @@ class LengthFrontierController:
             metrics = outcome_metrics(counts)
             group_count = len(observations)
             mixed_count = sum(counts[1:4])
+            all_counts = [0] * 5
+            for observation in all_by_bin[length_bin]:
+                all_counts[int(observation["success_count"])] += 1
+            coverage_ready = group_count >= self.constrained_min_groups
+            signal_ready = bool(
+                coverage_ready
+                and mixed_count >= self.constrained_min_mixed_groups
+            )
             rows.append(
                 {
                     "length_bin": length_bin,
                     "name": LENGTH_BIN_NAMES[length_bin],
                     "counts": counts,
                     **metrics,
+                    "reference_group_count": group_count,
+                    "reference_mixed_group_count": mixed_count,
                     "recent_group_count": group_count,
                     "mixed_group_count": mixed_count,
-                    "evidence_ready": bool(
-                        group_count >= self.constrained_min_groups
-                        and mixed_count >= self.constrained_min_mixed_groups
+                    "coverage_ready": coverage_ready,
+                    "evidence_ready": signal_ready,
+                    "all_role_counts": all_counts,
+                    "all_role_group_count": len(all_by_bin[length_bin]),
+                    "directed_group_count": (
+                        len(all_by_bin[length_bin]) - group_count
                     ),
                     "joint_efficiency_mean": sum(joint_values)
                     / max(1, group_count),
@@ -1317,91 +1355,163 @@ class LengthFrontierController:
         return rows
 
     def _update_moving_anchor_controller(self, *, step: int) -> dict[str, Any]:
-        """Keep acquisition active while moving its boundary conservatively.
+        """Track an adjacent learnable boundary without self-voting.
 
-        Main never disappears. Its target is the bin with the strongest
-        conservative two-resource update energy, but movement is adjacent and
-        requires two consecutive controller windows. A harder Probe is the
-        only optional second slot and opens only when its readiness relative to
-        Main has direct training-side support.
+        Main never disappears. Promotion requires two independent facts from
+        reference-distribution rows: the current bucket has matured and the
+        immediately harder bucket is already learnable.  Collapse uses a
+        separate rollback counter and the configured, longer hysteresis.  A
+        distant high-energy bucket can therefore neither skip an intermediate
+        capability nor pull Main toward itself through directed observations.
         """
 
         step = int(step)
         stats = self._moving_anchor_bin_statistics()
         current = int(self.frontier_level if self.frontier_level is not None else 1)
-        evidence = [row for row in stats if bool(row["evidence_ready"])]
-        if evidence:
-            target = int(
-                max(
-                    evidence,
-                    key=lambda row: (
-                        float(row["joint_efficiency_lcb"]),
-                        float(row["joint_efficiency_mean"]),
-                        int(row["length_bin"]),
-                    ),
-                )["length_bin"]
+
+        def transition_evidence(main_bin: int) -> dict[str, Any]:
+            main = stats[int(main_bin)]
+            next_bin = int(main_bin) + 1
+            current_mature = bool(
+                main["coverage_ready"]
+                and float(main["R"]) >= self.progressive_hard_slot_r_high
+                and float(main["q3"]) + float(main["q4"])
+                >= float(main["q0"])
+                + float(main["q1"])
+                + self.progressive_hard_slot_tail_margin
             )
-        else:
-            target = current
+            if next_bin >= 5:
+                return {
+                    "next_bin": 4,
+                    "current_mature": current_mature,
+                    "next_learnable": False,
+                    "next_failure_rate": 0.0,
+                    "next_mixed_rate": 0.0,
+                    "readiness_probability": 0.0,
+                    "efficiency_ratio": 0.0,
+                }
+            next_row = stats[next_bin]
+            readiness_probability = 0.0
+            efficiency_ratio = 0.0
+            if bool(main["coverage_ready"]) and bool(
+                next_row["evidence_ready"]
+            ):
+                readiness_probability = (
+                    self._bootstrap_probability_at_least_ratio(
+                        next_row["_joint_values"],
+                        main["_joint_values"],
+                        self.progressive_probe_ratio,
+                        rng=self.frontier_rng,
+                    )
+                )
+                main_mean = float(main["joint_efficiency_mean"])
+                next_mean = float(next_row["joint_efficiency_mean"])
+                efficiency_ratio = (
+                    next_mean / main_mean
+                    if main_mean > 0.0
+                    else float(next_mean > 0.0)
+                )
+            next_failure_rate = float(next_row["q0"])
+            next_mixed_rate = (
+                float(next_row["q1"])
+                + float(next_row["q2"])
+                + float(next_row["q3"])
+            )
+            min_mixed_rate = (
+                self.constrained_min_mixed_groups
+                / float(self.constrained_min_groups)
+            )
+            next_learnable = bool(
+                next_row["evidence_ready"]
+                and next_failure_rate
+                <= 1.0 - self.progressive_hard_slot_r_low
+                and next_mixed_rate >= min_mixed_rate
+                and readiness_probability
+                >= self.progressive_probe_probability
+                and efficiency_ratio >= self.progressive_probe_ratio
+            )
+            return {
+                "next_bin": next_bin,
+                "current_mature": current_mature,
+                "next_learnable": next_learnable,
+                "next_failure_rate": next_failure_rate,
+                "next_mixed_rate": next_mixed_rate,
+                "readiness_probability": readiness_probability,
+                "efficiency_ratio": efficiency_ratio,
+            }
 
-        # B0 produced the old run's early speed, but allowing it to remain Main
-        # after B1 is learnable caused the measured long-horizon collapse. B0
-        # can become Main only when B1 itself is currently mostly impossible.
-        b1 = stats[1]
-        b1_failure_rate = (
-            float(b1["counts"][0]) / max(1, int(b1["recent_group_count"]))
+        transition = transition_evidence(current)
+        promotion_signal = bool(
+            current < 4
+            and transition["current_mature"]
+            and transition["next_learnable"]
         )
-        if target == 0 and bool(b1["evidence_ready"]) and b1_failure_rate <= 0.55:
-            target = 1
+        self.promotion_counter = (
+            self.promotion_counter + 1 if promotion_signal else 0
+        )
+        self.promotion_probe_bin = (
+            int(transition["next_bin"]) if promotion_signal else None
+        )
 
-        desired_direction = (target > current) - (target < current)
-        if desired_direction:
-            if self.promotion_probe_bin == target:
-                self.promotion_counter += 1
-            else:
-                self.promotion_probe_bin = target
-                self.promotion_counter = 1
-        else:
-            self.promotion_probe_bin = None
-            self.promotion_counter = 0
+        rollback_probability = 1.0
+        rollback_signal = False
+        if current > 0:
+            main = stats[current]
+            previous = stats[current - 1]
+            current_collapse = bool(
+                main["coverage_ready"]
+                and float(main["q0"])
+                > 1.0 - self.progressive_hard_slot_r_low
+            )
+            if current_collapse and bool(previous["evidence_ready"]):
+                rollback_probability = (
+                    self._bootstrap_probability_at_least_ratio(
+                        main["_joint_values"],
+                        previous["_joint_values"],
+                        self.progressive_rollback_ratio,
+                        rng=self.frontier_rng,
+                    )
+                )
+                rollback_signal = bool(
+                    rollback_probability
+                    < self.progressive_rollback_probability
+                )
+        self.rollback_counter = (
+            self.rollback_counter + 1 if rollback_signal else 0
+        )
 
         moved = "none"
-        if (
-            desired_direction
-            and self.promotion_counter >= self.progressive_promotion_windows
-            and step >= self.cooldown_until
-        ):
-            current += desired_direction
-            self.frontier_level = current
-            moved = "promote_one_bin" if desired_direction > 0 else "rollback_one_bin"
-            self.promotion_probe_bin = None
-            self.promotion_counter = 0
-            self.cooldown_until = step + self.progressive_cooldown_steps
+        if step >= self.cooldown_until:
+            if (
+                current < 4
+                and self.promotion_counter
+                >= self.progressive_promotion_windows
+            ):
+                current += 1
+                self.frontier_level = current
+                moved = "promote_one_bin"
+                self.promotion_counter = 0
+                self.promotion_probe_bin = None
+                self.rollback_counter = 0
+                self.cooldown_until = step + self.progressive_cooldown_steps
+                transition = transition_evidence(current)
+            elif (
+                current > 0
+                and self.rollback_counter
+                >= self.progressive_rollback_windows
+            ):
+                current -= 1
+                self.frontier_level = current
+                moved = "rollback_one_bin"
+                self.promotion_counter = 0
+                self.promotion_probe_bin = None
+                self.rollback_counter = 0
+                self.cooldown_until = step + self.progressive_cooldown_steps
+                transition = transition_evidence(current)
 
-        main = stats[current]
-        next_bin = min(4, current + 1)
-        probe_probability = 0.0
-        probe_ratio = 0.0
-        probe_enabled = False
-        if next_bin > current and bool(main["evidence_ready"]) and bool(
-            stats[next_bin]["evidence_ready"]
-        ):
-            probe_probability = self._bootstrap_probability_at_least_ratio(
-                stats[next_bin]["_joint_values"],
-                main["_joint_values"],
-                self.progressive_probe_ratio,
-            )
-            main_mean = float(main["joint_efficiency_mean"])
-            probe_ratio = (
-                float(stats[next_bin]["joint_efficiency_mean"]) / main_mean
-                if main_mean > 0.0
-                else 0.0
-            )
-            probe_enabled = bool(
-                probe_probability >= self.progressive_probe_probability
-                and probe_ratio >= self.progressive_probe_ratio
-            )
-
+        probe_enabled = bool(
+            current < 4 and transition["next_learnable"]
+        )
         self.frontier_slots = 2 if probe_enabled else 1
         public_stats = [
             {key: value for key, value in row.items() if key != "_joint_values"}
@@ -1411,13 +1521,21 @@ class LengthFrontierController:
             "step": step,
             "frontier_level": current,
             "frontier_name": LENGTH_BIN_NAMES[current],
-            "target_bin": target,
-            "target_name": LENGTH_BIN_NAMES[target],
-            "probe_bin": next_bin,
-            "probe_name": LENGTH_BIN_NAMES[next_bin],
+            "transition_bin": int(transition["next_bin"]),
+            "transition_name": LENGTH_BIN_NAMES[int(transition["next_bin"])],
+            "current_mature": bool(transition["current_mature"]),
+            "next_learnable": bool(transition["next_learnable"]),
+            "next_failure_rate": float(transition["next_failure_rate"]),
+            "next_mixed_rate": float(transition["next_mixed_rate"]),
+            "probe_bin": int(transition["next_bin"]),
+            "probe_name": LENGTH_BIN_NAMES[int(transition["next_bin"])],
             "probe_enabled": probe_enabled,
-            "probe_probability": probe_probability,
-            "probe_efficiency_ratio": probe_ratio,
+            "probe_probability": float(
+                transition["readiness_probability"]
+            ),
+            "probe_efficiency_ratio": float(
+                transition["efficiency_ratio"]
+            ),
             "frontier_slots": self.frontier_slots,
             "decision": (
                 "persistent_main_plus_supported_harder_probe"
@@ -1427,6 +1545,9 @@ class LengthFrontierController:
             "controller_move": moved,
             "promotion_target": self.promotion_probe_bin,
             "promotion_counter": self.promotion_counter,
+            "rollback_signal": rollback_signal,
+            "rollback_probability": rollback_probability,
+            "rollback_counter": self.rollback_counter,
             "cooldown_until": self.cooldown_until,
             "role_efficiency": self._progressive_role_efficiency(),
             "bins": public_stats,

@@ -318,6 +318,103 @@ def test_moving_anchor_v6_keeps_main_and_opens_only_supported_probe(tmp_path):
     assert actual_metadata == expected_metadata
 
 
+def _moving_observation(*, step, length_bin, success_count, role, numerator):
+    return {
+        "step": int(step),
+        "episode_id": int(step) * 1000 + int(length_bin),
+        "length_bin": int(length_bin),
+        "success_count": int(success_count),
+        "frontier_role": str(role),
+        "e_expand": float(numerator) / 100.0,
+        "e_expand_numerator": float(numerator),
+        "sampled_tokens": 1000.0,
+        "simulator_actions": 100.0,
+    }
+
+
+def test_moving_anchor_v6_ignores_directed_self_votes_and_moves_adjacent(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="moving_anchor_v6"
+    )
+    controller.progressive_history.clear()
+    for offset in range(8):
+        controller.progressive_history.extend(
+            [
+                _moving_observation(
+                    step=offset,
+                    length_bin=1,
+                    success_count=3,
+                    role="moving_reference_uniform",
+                    numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=90.0,
+                ),
+                # An arbitrarily large directed B4 signal cannot vote to skip
+                # over B2/B3 or tighten B4's transition interval.
+                _moving_observation(
+                    step=offset,
+                    length_bin=4,
+                    success_count=2,
+                    role="moving_frontier_probe",
+                    numerator=10000.0,
+                ),
+            ]
+        )
+
+    first = controller._update_moving_anchor_controller(step=20)
+    assert first["frontier_level"] == 1
+    assert first["promotion_counter"] == 1
+    assert first["bins"][4]["reference_group_count"] == 0
+    assert first["bins"][4]["directed_group_count"] == 8
+
+    second = controller._update_moving_anchor_controller(step=30)
+    assert second["controller_move"] == "promote_one_bin"
+    assert second["frontier_level"] == 2
+
+
+def test_moving_anchor_v6_rollback_uses_three_independent_windows(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="moving_anchor_v6"
+    )
+    controller.frontier_level = 2
+    controller.progressive_history.clear()
+    for offset in range(8):
+        controller.progressive_history.extend(
+            [
+                _moving_observation(
+                    step=offset,
+                    length_bin=1,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=0,
+                    role="moving_reference_uniform",
+                    numerator=0.0,
+                ),
+            ]
+        )
+
+    first = controller._update_moving_anchor_controller(step=20)
+    second = controller._update_moving_anchor_controller(step=30)
+    assert first["rollback_counter"] == 1
+    assert second["rollback_counter"] == 2
+    assert controller.frontier_level == 2
+
+    third = controller._update_moving_anchor_controller(step=40)
+    assert third["controller_move"] == "rollback_one_bin"
+    assert third["frontier_level"] == 1
+    assert third["rollback_counter"] == 0
+
+
 def _block_bin_after_reference_coverage(controller, blocked_bin):
     original_pop = controller._pop_from_bin
 

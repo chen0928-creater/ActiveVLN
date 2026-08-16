@@ -1476,13 +1476,25 @@ class RayPPOTrainer:
                         "prefer_length_bins", [0, 1, 2, 3, 4]
                     )
                 ),
+                min_anchor_age_steps=int(
+                    pac_anchor_cfg.get("min_anchor_age_steps", 5)
+                ),
+                max_bin_check_gap_steps=int(
+                    pac_anchor_cfg.get("max_bin_check_gap_steps", 5)
+                ),
+                bin_drift_ema_decay=float(
+                    pac_anchor_cfg.get("bin_drift_ema_decay", 0.80)
+                ),
             )
             print(
                 "[PAC Anchor] enabled: capacity="
                 f"{self.pac_anchor_memory.capacity}, margin="
                 f"{self.pac_anchor_memory.margin_nats}, dual_init="
                 f"{self.pac_anchor_memory.dual_lambda}, max_context_tokens="
-                f"{self.pac_anchor_memory.max_context_tokens}"
+                f"{self.pac_anchor_memory.max_context_tokens}, min_age="
+                f"{self.pac_anchor_memory.min_anchor_age_steps}, max_bin_gap="
+                f"{self.pac_anchor_memory.max_bin_check_gap_steps}, min_per_bin="
+                f"{self.pac_anchor_memory.min_per_bin}"
             )
 
         try:
@@ -3169,6 +3181,19 @@ class RayPPOTrainer:
                                     "pac_anchor/new_anchors": float(
                                         len(pac_added_anchors)
                                     ),
+                                    "pac_anchor/mature_anchors": float(
+                                        pac_attachment[
+                                            "mature_anchor_count"
+                                        ]
+                                    ),
+                                    "pac_anchor/selected_bin": float(
+                                        pac_attachment["selected_bin"]
+                                    ),
+                                    "pac_anchor/selected_age_steps": float(
+                                        pac_attachment[
+                                            "selected_age_steps"
+                                        ]
+                                    ),
                                     "pac_anchor/effective_lambda": float(
                                         pac_attachment["effective_lambda"]
                                     ),
@@ -3311,6 +3336,21 @@ class RayPPOTrainer:
                                     "pac_anchor/dual_lambda": pac_report[
                                         "dual_lambda_after"
                                     ],
+                                    "pac_anchor/constraint_forwards": float(
+                                        pac_report[
+                                            "total_constraint_forwards"
+                                        ]
+                                    ),
+                                    "pac_anchor/nonzero_updates": float(
+                                        pac_report[
+                                            "total_constraint_updates"
+                                        ]
+                                    ),
+                                    "pac_anchor/nonzero_violations": float(
+                                        pac_report[
+                                            "total_nonzero_violations"
+                                        ]
+                                    ),
                                 }
                             )
                             pac_log = os.path.join(
