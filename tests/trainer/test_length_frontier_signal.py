@@ -9,7 +9,10 @@ from verl.trainer.ppo.ray_trainer import (
     _attach_frontier_gradient_guard_masks,
     _length_frontier_group_observations,
 )
-from verl.workers.actor.dp_actor import DataParallelPPOActor
+from verl.workers.actor.dp_actor import (
+    DataParallelPPOActor,
+    _resolve_frontier_guard_global_activation,
+)
 
 
 def test_successful_positive_advantage_signal_and_k0_retry_isolation():
@@ -127,7 +130,76 @@ def test_frontier_gradient_masks_partition_roles_and_amr_without_prefix():
     assert metrics["frontier_guard/frontier_rows"] == 4.0
     assert metrics["frontier_guard/amr_rows"] == 4.0
     assert metrics["frontier_guard/rho"] == pytest.approx(0.25)
+    assert metrics["frontier_guard/global_has_intervention"] == 1.0
+    assert batch.meta_info["frontier_guard_global_has_intervention"] is True
     assert batch.batch["frontier_guard_loss_coefficient"].sum().item() == pytest.approx(1.0)
+
+
+def test_frontier_guard_activation_uses_replicated_global_flag():
+    # Models a rank whose local shard has no intervention rows.  It must still
+    # enter the extra backward when another rank owns intervention tokens.
+    assert _resolve_frontier_guard_global_activation(
+        enabled_by_step=True,
+        meta_info={"frontier_guard_global_has_intervention": True},
+    )
+    assert not _resolve_frontier_guard_global_activation(
+        enabled_by_step=True,
+        meta_info={"frontier_guard_global_has_intervention": False},
+    )
+    assert not _resolve_frontier_guard_global_activation(
+        enabled_by_step=False,
+        meta_info={},
+    )
+    with pytest.raises(RuntimeError, match="pre-dispatch global"):
+        _resolve_frontier_guard_global_activation(
+            enabled_by_step=True,
+            meta_info={},
+        )
+
+
+def test_frontier_guard_global_flag_survives_asymmetric_two_rank_dispatch():
+    info_rows = []
+    for episode_id, role in ((10, "uniform"), (20, "frontier")):
+        for _ in range(4):
+            info_rows.append(
+                {
+                    "episode_id": episode_id,
+                    "initial_normal_episode_id": episode_id,
+                    "initial_normal_frontier_role": role,
+                    "initial_normal_length_bin": episode_id // 10 - 1,
+                    "sample_state_type": "normal",
+                    "recovery_sampling": None,
+                }
+            )
+    response_mask = torch.tensor([[1, 1, 0]] * 8)
+    batch = DataProto.from_dict(
+        tensors={
+            "responses": torch.ones(8, 3, dtype=torch.int64),
+            "response_mask": response_mask,
+            "advantages": torch.arange(24, dtype=torch.float32).reshape(8, 3),
+            "replay_prefix_mask": torch.zeros_like(response_mask),
+        },
+        non_tensors={"info": np.array(info_rows, dtype=object)},
+    )
+    _attach_frontier_gradient_guard_masks(batch)
+
+    # DP_COMPUTE_PROTO dispatches these chunks to separate ranks. Rank zero
+    # owns no intervention rows, but both ranks must enter the extra backward.
+    rank_shards = batch.chunk(2)
+    assert torch.count_nonzero(
+        rank_shards[0].batch["frontier_guard_intervention_mask"]
+    ) == 0
+    assert torch.count_nonzero(
+        rank_shards[1].batch["frontier_guard_intervention_mask"]
+    ) > 0
+    assert all(
+        shard.meta_info["frontier_guard_global_has_intervention"] is True
+        and _resolve_frontier_guard_global_activation(
+            enabled_by_step=True,
+            meta_info=shard.meta_info,
+        )
+        for shard in rank_shards
+    )
 
 
 def test_capability_balanced_coefficients_equalize_bins_and_preserve_rho():

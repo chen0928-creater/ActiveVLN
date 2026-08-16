@@ -56,6 +56,29 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _resolve_frontier_guard_global_activation(
+    *, enabled_by_step: bool, meta_info: dict
+) -> bool:
+    """Return one rank-synchronous Frontier-guard control-flow decision."""
+
+    if not enabled_by_step:
+        return False
+    key = "frontier_guard_global_has_intervention"
+    if key not in meta_info:
+        raise RuntimeError(
+            "frontier gradient guard requires the pre-dispatch global "
+            "intervention flag"
+        )
+    value = meta_info[key]
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1:
+            raise RuntimeError(
+                "frontier global intervention flag must be scalar"
+            )
+        value = value.detach().item()
+    return bool(value)
+
+
 class DataParallelPPOActor(BasePPOActor):
     def __init__(self, config, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None):
         """When optimizer is None, it is Reference Policy"""
@@ -1200,14 +1223,11 @@ class DataParallelPPOActor(BasePPOActor):
                 raise ValueError(
                     "frontier gradient guard is incompatible with IL"
                 )
-            frontier_guard_active = bool(
-                frontier_guard_active
-                and int(
-                    data.batch["frontier_guard_intervention_mask"]
-                    .sum()
-                    .item()
+            frontier_guard_active = (
+                _resolve_frontier_guard_global_activation(
+                    enabled_by_step=frontier_guard_active,
+                    meta_info=data.meta_info,
                 )
-                > 0
             )
 
         select_keys = [

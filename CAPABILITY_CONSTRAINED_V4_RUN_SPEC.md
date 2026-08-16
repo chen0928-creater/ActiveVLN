@@ -121,6 +121,13 @@ r2r_val_unseen_stratified613_seed5552.parquet
 
 ## 启动与消融
 
+控制器先运行 6-step preflight。仅在这个临时冒烟目录中，constrained
+证据阈值降为 1 group / 1 mixed group，使短测试能实际产生一个经过成本
+门控的 direct intervention，并端到端验证梯度保护；这样不依赖 AMR
+随机恰好恢复成功。正式 350-step 训练仍严格使用 8 groups / 2 mixed
+groups，冒烟的 sampler、optimizer 和 checkpoint 状态全部销毁，不会迁移
+到正式实验。
+
 完整 C 版：
 
 ```bash
@@ -140,3 +147,10 @@ bash scripts/run_activevln_constrained_v4_350_controller.sh
 ```
 
 正式比较优先从同一 SFT 起点跑 50-step B/C 配对；只有 C 的实际 harm gate 被触发且相对 B 不降，才把投影称为有效算法组件。单条 C 曲线不能独立证明每个模块都有效。
+
+## 运行恢复与保留策略
+
+- 正式训练只在 50/100/150/200/250/300/350 step 原子保存完整状态；checkpoint 频率与官方固定 613 条评测边界一致。
+- 每次新候选评测前最多允许 3 份完整状态共存：历史官方最优、当前续训点和尚未评测的新候选，避免保存新候选时提前误删历史最优。
+- 每次官方评测后立即删除非最优且非续训必需的 checkpoint；10-step 中间权重不保存。
+- 350 step 结束后只长期保留官方 613 指标最优权重。

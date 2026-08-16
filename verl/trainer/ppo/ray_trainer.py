@@ -252,6 +252,16 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
 
     batch.batch["frontier_guard_reference_mask"] = reference_mask
     batch.batch["frontier_guard_intervention_mask"] = intervention_mask
+    # Decide guard control flow on the complete pre-dispatch batch.  This
+    # meta_info value is replicated to every DP rank.  A rank-local decision is
+    # unsafe because one shard may contain no intervention actor tokens, which
+    # would make FSDP ranks execute different backward/collective schedules.
+    global_has_intervention = bool(
+        int(intervention_mask.count_nonzero().detach().item()) > 0
+    )
+    batch.meta_info["frontier_guard_global_has_intervention"] = (
+        global_has_intervention
+    )
 
     # Formal source weighting for the capability-balanced objective.  The
     # coefficient is normalized over the full pre-dispatch batch.  The actor
@@ -350,6 +360,9 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
         "frontier_guard/reference_advantage_energy": energy(reference_mask),
         "frontier_guard/intervention_advantage_energy": energy(
             intervention_mask
+        ),
+        "frontier_guard/global_has_intervention": float(
+            global_has_intervention
         ),
     }
 

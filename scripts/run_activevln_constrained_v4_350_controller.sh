@@ -33,7 +33,14 @@ export EVAL_EPISODES=${EVAL_EPISODES:-613}
 export EVAL_CHUNKS=${EVAL_CHUNKS:-16}
 export EVAL_MAX_ATTEMPTS=${EVAL_MAX_ATTEMPTS:-3}
 
-export RUN_TAG=${RUN_TAG:-20260815_capability_constrained_v4_fallbackfix1}
+# Checkpoint only at the official 50-step evaluation boundaries.  A maximum of
+# three allows the historical best, the current continuation point, and the new
+# unevaluated candidate to coexist; the controller prunes again after eval.
+export SAVE_FREQ=${SAVE_FREQ:-50}
+export MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-3}
+export MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-3}
+
+export RUN_TAG=${RUN_TAG:-20260816_capability_constrained_v4_ranksyncfix3}
 export EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_capability_constrained_v4_sft_seed${SEED}_step350_official613_${RUN_TAG}}
 export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_capability_constrained_v4}
 export RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}

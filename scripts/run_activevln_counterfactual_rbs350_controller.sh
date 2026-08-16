@@ -45,6 +45,9 @@ FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
 FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
+SAVE_FREQ=${SAVE_FREQ:-50}
+MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-8}
+MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-8}
 
 if [[ "${CONTINUOUS_STAGE_MODE}" != "0" \
    && "${CONTINUOUS_STAGE_MODE}" != "1" ]]; then
@@ -476,6 +479,9 @@ run_train_stage() {
   SERVER_URL="${TRAIN_SERVER_URL}" \
   FULL_TRAINING_STEPS="${FULL_TRAINING_STEPS}" \
   RUN_UNTIL_STEP="${target}" \
+  SAVE_FREQ="${SAVE_FREQ}" \
+  MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP}" \
+  MAX_CRITIC_CKPT_TO_KEEP="${MAX_CRITIC_CKPT_TO_KEEP}" \
   RESUME_FROM_PATH="${resume}" \
   DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
   LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
@@ -535,6 +541,10 @@ run_smoke() {
   write_phase smoke "${smoke_target}" starting
   if [[ "${reuse_complete_smoke}" != "1" ]]; then
     start_training_server smoke
+    # Smoke-only evidence thresholds: the production run keeps its configured
+    # 8-group / 2-mixed gate, while this short preflight opens one real direct
+    # intervention as soon as a mixed reference exists.  The gradient guard is
+    # therefore exercised even if every stochastic AMR retry happens to be 0/4.
     CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
     RUN_TAG="${RUN_TAG}_smoke" \
     EXPERIMENT_NAME="${smoke_name}" \
@@ -551,6 +561,8 @@ run_smoke() {
     DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
     LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
     DUAL_STATE_COMPLETION_ENABLE="${DUAL_STATE_COMPLETION_ENABLE}" \
+    CONSTRAINED_MIN_GROUPS=$([[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]] && echo 1 || echo "${CONSTRAINED_MIN_GROUPS:-8}") \
+    CONSTRAINED_MIN_MIXED_GROUPS=$([[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]] && echo 1 || echo "${CONSTRAINED_MIN_MIXED_GROUPS:-2}") \
     RBS_MIN_PROGRESS_M=0.0 \
     RBS_SUCCESS_DISTANCE=0.0 \
     RBS_NEAR_BEST_TOLERANCE_M=1.0 \
@@ -746,13 +758,13 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
     exit 1
   fi
   resume_step=${resume##*global_step_}
-  case "${resume_step}" in
-    50|100|150|200|250|300) ;;
-    *)
-      echo "Controller resume step must be a completed non-final stage: ${resume_step}" >&2
-      exit 1
-      ;;
-  esac
+  if ! [[ "${resume_step}" =~ ^[0-9]+$ ]] \
+    || (( resume_step <= 0 )) \
+    || (( resume_step >= CONTROLLER_FINAL_STEP )) \
+    || (( resume_step % SAVE_FREQ != 0 )); then
+    echo "Controller resume step must be a non-final ${SAVE_FREQ}-step recovery checkpoint: ${resume_step}" >&2
+    exit 1
+  fi
   for path in \
     "${resume}/actor/model_world_size_2_rank_0.pt" \
     "${resume}/actor/model_world_size_2_rank_1.pt" \
@@ -783,12 +795,13 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
       exit 1
     fi
   fi
-  if [[ ! -f "${EVAL_RUN_ROOT}/step${resume_step}/metrics.json" ]] \
+  last_evaluated_step=$((resume_step / 50 * 50))
+  if [[ ! -f "${EVAL_RUN_ROOT}/step${last_evaluated_step}/metrics.json" ]] \
     || [[ ! -f "${CHECKPOINT_ROOT}/best_official500.json" ]]; then
-    echo "Controller resume requires the previous stage's completed official500 evaluation and best-state record." >&2
+    echo "Controller resume requires the latest completed 50-step official evaluation and best-state record." >&2
     exit 1
   fi
-  echo "Validated controller recovery from completed step ${resume_step}: ${resume}"
+  echo "Validated controller recovery from step ${resume_step}; latest official evaluation is step ${last_evaluated_step}: ${resume}"
 else
   if find "${CHECKPOINT_ROOT}" -mindepth 1 -maxdepth 1 -type d \
     -name 'global_step_*' -print -quit | grep -q .; then
@@ -865,6 +878,9 @@ fi
   echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
   echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
   echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
+  echo "recovery_checkpoint_frequency=${SAVE_FREQ}"
+  echo "max_actor_recovery_checkpoints=${MAX_ACTOR_CKPT_TO_KEEP}"
+  echo "max_critic_recovery_checkpoints=${MAX_CRITIC_CKPT_TO_KEEP}"
   if [[ "${CONTROLLER_FINAL_STEP}" == "100" ]]; then
     echo "official_eval_steps=50,100"
   elif [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
