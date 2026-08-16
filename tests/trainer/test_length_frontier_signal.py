@@ -11,6 +11,7 @@ from verl.trainer.ppo.ray_trainer import (
 )
 from verl.workers.actor.dp_actor import (
     DataParallelPPOActor,
+    _frontier_guard_tensor_keys,
     _resolve_frontier_guard_global_activation,
 )
 
@@ -155,6 +156,29 @@ def test_frontier_guard_activation_uses_replicated_global_flag():
             enabled_by_step=True,
             meta_info={},
         )
+
+
+def test_disabled_frontier_guard_does_not_require_retired_actor_fields():
+    assert _frontier_guard_tensor_keys(
+        enabled=False,
+        objective_mode="official",
+    ) == []
+    assert _frontier_guard_tensor_keys(
+        enabled=True,
+        objective_mode="official",
+    ) == [
+        "frontier_guard_reference_mask",
+        "frontier_guard_intervention_mask",
+    ]
+    assert _frontier_guard_tensor_keys(
+        enabled=True,
+        objective_mode="capability_balanced",
+    ) == [
+        "frontier_guard_reference_mask",
+        "frontier_guard_intervention_mask",
+        "frontier_guard_loss_coefficient",
+        "frontier_guard_length_bin",
+    ]
 
 
 def test_frontier_guard_global_flag_survives_asymmetric_two_rank_dispatch():

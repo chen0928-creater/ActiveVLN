@@ -5081,18 +5081,21 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     ]
 
     pac_anchor_candidate_mask_list = []
-    for state, success, info in zip(
-        running_states, task_success_list, info_list
+    for state, action_mask, success in zip(
+        running_states, running_action_masks, task_success_list
     ):
         anchor_mask = torch.zeros_like(state, dtype=torch.int64)
-        actions = [str(action).strip().lower() for action in info.get("actions", [])]
-        token_count = int(info.get("pac_last_policy_response_tokens", 0))
-        if bool(success) and "stop" in actions and token_count > 0:
-            if token_count > int(state.shape[-1]) - int(config.prompt_length):
+        if bool(success):
+            if action_mask.shape != state.shape:
                 raise RuntimeError(
-                    "PAC final-action token count exceeds generated suffix"
+                    "PAC route action mask/state shape mismatch: "
+                    f"{tuple(action_mask.shape)} != {tuple(state.shape)}"
                 )
-            anchor_mask[-token_count:] = 1
+            anchor_mask.copy_(action_mask.to(torch.int64))
+            # The shared policy-action mask already excludes observations and
+            # replay prefix. Keep an explicit prompt invariant so a future
+            # rollout refactor cannot silently train on the prompt.
+            anchor_mask[: int(config.prompt_length)] = 0
         pac_anchor_candidate_mask_list.append(anchor_mask)
     
     for idx, info in enumerate(info_list):

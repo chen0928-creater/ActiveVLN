@@ -96,7 +96,10 @@ def test_pac_anchor_mask_resume_and_rank_symmetric_attachment():
     added = memory.observe_successes(batch, step=1)
     assert len(added) == 2
     assert len(memory.anchors) == 2
-    assert all(row["anchor_type"].endswith("success_stop_chunk") for row in added)
+    assert all(
+        row["anchor_type"] == "successful_current_policy_route_actions"
+        for row in added
+    )
 
     attachment = memory.attach(
         batch,
@@ -136,3 +139,30 @@ def test_pac_anchor_mask_resume_and_rank_symmetric_attachment():
 def test_pac_anchor_rejects_any_replay_prefix_overlap():
     with pytest.raises(RuntimeError, match="overlaps replay-prefix"):
         _memory().observe_successes(_rollout_batch(overlap_prefix=True), step=1)
+
+
+def test_pac_anchor_rejects_over_budget_context_without_losing_safe_routes():
+    batch = _rollout_batch()
+    # Make the first successful episode too expensive while leaving the
+    # second episode within the causal-context budget.
+    batch.batch["attention_mask"][0:4] = 1
+    batch.batch["attention_mask"][4:8, :4] = 0
+    memory = PACAnchorMemory(
+        seed=2026,
+        capacity=4,
+        max_context_tokens=10,
+    )
+    added = memory.observe_successes(batch, step=1)
+    assert len(added) == 1
+    assert added[0]["episode_id"] == 101
+    assert added[0]["context_tokens"] == 8
+    assert memory.last_rejected_over_budget == 4
+    attachment = memory.attach(
+        batch,
+        step=1,
+        dp_world_size=2,
+        local_mini_batch_size=16,
+    )
+    assert attachment["anchor_context_tokens"] == 8
+    assert attachment["rejected_over_budget"] == 4
+    assert attachment["total_rejected_over_budget"] == 4

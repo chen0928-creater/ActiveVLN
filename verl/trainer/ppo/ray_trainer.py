@@ -167,6 +167,7 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
                     "capability_reference_",
                     "coverage_reference",
                     "reference_fallback_",
+                    "uplift_reference",
                 )
             )
         )
@@ -178,6 +179,7 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
                     "progressive_frontier",
                     "pac_",
                     "constrained_acquisition_frontier",
+                    "uplift_acquisition_frontier",
                 )
             )
         )
@@ -187,6 +189,8 @@ def _attach_frontier_gradient_guard_masks(batch: DataProto) -> dict[str, float]:
                 "coverage_reference",
                 "reference_fallback_",
                 "constrained_acquisition_frontier",
+                "uplift_reference",
+                "uplift_acquisition_frontier",
             )
         )
         if not (valid_reference_role or valid_intervention_role):
@@ -1389,6 +1393,16 @@ class RayPPOTrainer:
                         "constrained_reserved_amr_slots", 1
                     )
                 ),
+                uplift_min_relative_gain=float(
+                    length_frontier_cfg.get(
+                        "uplift_min_relative_gain", 0.05
+                    )
+                ),
+                uplift_deploy_probability=float(
+                    length_frontier_cfg.get(
+                        "uplift_deploy_probability", 0.80
+                    )
+                ),
                 expected_bin_counts=(
                     None
                     if expected_counts is None
@@ -1453,6 +1467,9 @@ class RayPPOTrainer:
                 ),
                 warmup_steps=int(pac_anchor_cfg.get("warmup_steps", 2)),
                 max_per_scene=int(pac_anchor_cfg.get("max_per_scene", 2)),
+                max_context_tokens=int(
+                    pac_anchor_cfg.get("max_context_tokens", 3200)
+                ),
                 prefer_length_bins=tuple(
                     int(value)
                     for value in pac_anchor_cfg.get(
@@ -1464,7 +1481,8 @@ class RayPPOTrainer:
                 "[PAC Anchor] enabled: capacity="
                 f"{self.pac_anchor_memory.capacity}, margin="
                 f"{self.pac_anchor_memory.margin_nats}, dual_init="
-                f"{self.pac_anchor_memory.dual_lambda}"
+                f"{self.pac_anchor_memory.dual_lambda}, max_context_tokens="
+                f"{self.pac_anchor_memory.max_context_tokens}"
             )
 
         try:
@@ -3056,6 +3074,52 @@ class RayPPOTrainer:
                                             ),
                                         }
                                     )
+                            uplift_report = frontier_report.get("uplift")
+                            if uplift_report:
+                                selected_bins = set(
+                                    int(value)
+                                    for value in uplift_report.get(
+                                        "intervention_bins", []
+                                    )
+                                )
+                                metrics.update(
+                                    {
+                                        "length_frontier/uplift_intervention_slots": float(
+                                            uplift_report["intervention_slots"]
+                                        ),
+                                        "length_frontier/uplift_any_intervention": float(
+                                            bool(selected_bins)
+                                        ),
+                                    }
+                                )
+                                for row in uplift_report["bins"]:
+                                    length_bin = int(row["length_bin"])
+                                    prefix = f"length_frontier/uplift_B{length_bin}"
+                                    metrics.update(
+                                        {
+                                            f"{prefix}_reference_groups": float(
+                                                row["reference_group_count"]
+                                            ),
+                                            f"{prefix}_mixed": float(
+                                                row["mixed_group_count"]
+                                            ),
+                                            f"{prefix}_sim_lcb": float(
+                                                row["sim_uplift_lcb"]
+                                            ),
+                                            f"{prefix}_token_lcb": float(
+                                                row["token_uplift_lcb"]
+                                            ),
+                                            f"{prefix}_sim_gain_probability": float(
+                                                row["sim_gain_probability"]
+                                            ),
+                                            f"{prefix}_token_gain_probability": float(
+                                                row["token_gain_probability"]
+                                            ),
+                                            f"{prefix}_selected": float(
+                                                length_bin in selected_bins
+                                            ),
+                                        }
+                                    )
                             frontier_log = os.path.join(
                                 self.config.trainer.default_local_dir,
                                 "length_frontier.jsonl",
@@ -3111,6 +3175,16 @@ class RayPPOTrainer:
                                     "pac_anchor/forward_tokens": float(
                                         pac_attachment[
                                             "total_anchor_forward_tokens"
+                                        ]
+                                    ),
+                                    "pac_anchor/rejected_over_budget": float(
+                                        pac_attachment[
+                                            "rejected_over_budget"
+                                        ]
+                                    ),
+                                    "pac_anchor/total_rejected_over_budget": float(
+                                        pac_attachment[
+                                            "total_rejected_over_budget"
                                         ]
                                     ),
                                 }

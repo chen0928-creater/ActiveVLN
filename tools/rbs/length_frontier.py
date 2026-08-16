@@ -105,6 +105,8 @@ class LengthFrontierController:
     progressive31_schema_version = "activevln.length_frontier.v3.1"
     pac_schema_version = "activevln.length_frontier.pac_v1"
     constrained_schema_version = "activevln.length_frontier.constrained_v4"
+    uplift_schema_version = "activevln.length_frontier.uplift_anchor_v5"
+    moving_anchor_schema_version = "activevln.length_frontier.moving_anchor_v6"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -159,6 +161,8 @@ class LengthFrontierController:
         constrained_min_sim_lcb: float = 0.0,
         constrained_min_token_lcb: float = 0.0,
         constrained_reserved_amr_slots: int = 1,
+        uplift_min_relative_gain: float = 0.05,
+        uplift_deploy_probability: float = 0.80,
         expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
     ) -> None:
         if int(batch_size) != 8:
@@ -212,10 +216,13 @@ class LengthFrontierController:
             "progressive_v3_1",
             "pac_v1",
             "constrained_v4",
+            "uplift_anchor_v5",
+            "moving_anchor_v6",
         }:
             raise ValueError(
                 "length-frontier sampling_mode must be global_v1, local_v2, "
-                "progressive_v3, progressive_v3_1, pac_v1, or constrained_v4"
+                "progressive_v3, progressive_v3_1, pac_v1, constrained_v4, "
+                "uplift_anchor_v5, or moving_anchor_v6"
             )
         if self.sampling_mode == "local_v2" and (
             self.min_frontier_slots != 2
@@ -261,6 +268,24 @@ class LengthFrontierController:
             raise ValueError(
                 "constrained_v4 requires a dynamic 0--2 intervention budget "
                 "and no legacy exploration slot"
+            )
+        if self.sampling_mode == "uplift_anchor_v5" and (
+            self.min_frontier_slots != 0
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 0
+        ):
+            raise ValueError(
+                "uplift_anchor_v5 requires a dynamic 0--2 intervention "
+                "budget and no legacy exploration slot"
+            )
+        if self.sampling_mode == "moving_anchor_v6" and (
+            self.min_frontier_slots != 1
+            or self.max_frontier_slots != 2
+            or self.exploration_slots != 0
+        ):
+            raise ValueError(
+                "moving_anchor_v6 requires one persistent Main slot, at most "
+                "one evidence-gated Probe slot, and no legacy exploration slot"
             )
         self.progressive_history_steps = int(progressive_history_steps)
         self.progressive_min_groups = int(progressive_min_groups)
@@ -324,6 +349,10 @@ class LengthFrontierController:
         self.constrained_reserved_amr_slots = int(
             constrained_reserved_amr_slots
         )
+        self.uplift_min_relative_gain = float(uplift_min_relative_gain)
+        self.uplift_deploy_probability = float(
+            uplift_deploy_probability
+        )
         if self.progressive_history_steps < self.controller_period:
             raise ValueError(
                 "progressive history must cover at least one controller period"
@@ -380,6 +409,11 @@ class LengthFrontierController:
             or not 0 <= self.constrained_reserved_amr_slots <= 2
         ):
             raise ValueError("invalid constrained-v4 evidence/cost thresholds")
+        if (
+            self.uplift_min_relative_gain < 0.0
+            or not 0.0 <= self.uplift_deploy_probability <= 1.0
+        ):
+            raise ValueError("invalid uplift-anchor-v5 deployment thresholds")
 
         raw_gt = _read_json(raw_gt_path)
         episode_rows = _read_json(train_episodes_path)["episodes"]
@@ -472,6 +506,25 @@ class LengthFrontierController:
         self.progressive_last_report: dict[str, Any] | None = None
         self.hard_slot_promotion_counter = 0
         self.hard_slot_rollback_counter = 0
+        if self.sampling_mode == "moving_anchor_v6":
+            # The historical step-1--50 audit identifies B1 as the strongest
+            # reliable acquisition boundary. This is a frozen training-log
+            # prior, not an estimate made from the validation set. The online
+            # controller may move it only one adjacent bin at a time.
+            self.frontier_level = 1
+            self.frontier_slots = 1
+            self.progressive_last_report = {
+                "step": 0,
+                "frontier_level": 1,
+                "frontier_name": LENGTH_BIN_NAMES[1],
+                "probe_bin": 2,
+                "probe_name": LENGTH_BIN_NAMES[2],
+                "probe_enabled": False,
+                "frontier_slots": 1,
+                "decision": "frozen_B1_training_log_prior",
+                "controller_move": "none",
+                "bins": [],
+            }
 
     def _refill_bin(self, length_bin: int) -> None:
         values = list(self.indices_by_bin[int(length_bin)])
@@ -555,6 +608,49 @@ class LengthFrontierController:
                     ),
                 }
             )
+        elif self.sampling_mode == "uplift_anchor_v5":
+            config.update(
+                {
+                    "signal": "uniform_relative_positive_update_energy",
+                    "layout": "8_uniform_or_7_uniform+1_uplift;AMR<=1",
+                    "min_groups": self.constrained_min_groups,
+                    "min_mixed_groups": self.constrained_min_mixed_groups,
+                    "max_sim_cost_ratio": (
+                        self.constrained_max_sim_cost_ratio
+                    ),
+                    "max_token_cost_ratio": (
+                        self.constrained_max_token_cost_ratio
+                    ),
+                    "min_relative_gain": self.uplift_min_relative_gain,
+                    "deploy_probability": (
+                        self.uplift_deploy_probability
+                    ),
+                    "max_direct_intervention_slots": 1,
+                    "reserved_amr_slots": 1,
+                    "reference_roles_only": True,
+                }
+            )
+        elif self.sampling_mode == "moving_anchor_v6":
+            config.update(
+                {
+                    "signal": (
+                        "successful_positive_advantage_squared_per_"
+                        "simulator_action_and_sampled_token"
+                    ),
+                    "layout": "7_uniform+1_persistent_main_or_6_uniform+main+probe",
+                    "initial_frontier_bin": 1,
+                    "main_never_disabled": True,
+                    "adjacent_moves_only": True,
+                    "min_groups": self.constrained_min_groups,
+                    "min_mixed_groups": self.constrained_min_mixed_groups,
+                    "probe_ratio": self.progressive_probe_ratio,
+                    "probe_probability": self.progressive_probe_probability,
+                    "promotion_windows": self.progressive_promotion_windows,
+                    "cooldown_steps": self.progressive_cooldown_steps,
+                    "min_frontier_slots": 1,
+                    "max_frontier_slots": 2,
+                }
+            )
         return config
 
     def _bootstrap_interval(
@@ -628,7 +724,7 @@ class LengthFrontierController:
             role = str(observation.get("frontier_role", "unknown"))
             if "frontier" in role:
                 category = "frontier"
-            elif role == "uniform":
+            elif role == "uniform" or "reference" in role:
                 category = "uniform"
             else:
                 category = "coverage"
@@ -938,6 +1034,402 @@ class LengthFrontierController:
                 else "reference_only_no_positive_lcb"
             ),
             "bins": stats,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
+
+    def _bootstrap_uplift(
+        self,
+        candidate_values: Sequence[float],
+        reference_values: Sequence[float],
+    ) -> tuple[float, float, float]:
+        """Return a conservative CI and relative-gain probability.
+
+        Candidate and reference draws are resampled independently.  Although
+        the naturally occurring candidate-bin rows are also part of the
+        marginal Uniform reference, treating them as independent widens the
+        interval instead of granting a selected bucket an optimistic paired
+        advantage.
+        """
+
+        candidate_values = [float(value) for value in candidate_values]
+        reference_values = [float(value) for value in reference_values]
+        if not candidate_values or not reference_values:
+            return 0.0, 0.0, 0.0
+        candidate_count = len(candidate_values)
+        reference_count = len(reference_values)
+        differences = []
+        wins = 0
+        target_ratio = 1.0 + self.uplift_min_relative_gain
+        for _ in range(self.progressive_bootstrap_samples):
+            candidate_mean = sum(
+                candidate_values[
+                    self.frontier_rng.randrange(candidate_count)
+                ]
+                for _ in range(candidate_count)
+            ) / candidate_count
+            reference_mean = sum(
+                reference_values[
+                    self.frontier_rng.randrange(reference_count)
+                ]
+                for _ in range(reference_count)
+            ) / reference_count
+            differences.append(candidate_mean - reference_mean)
+            wins += int(candidate_mean >= target_ratio * reference_mean)
+        return (
+            _quantile(differences, self.progressive_ci_lower),
+            _quantile(differences, self.progressive_ci_upper),
+            wins / float(self.progressive_bootstrap_samples),
+        )
+
+    @staticmethod
+    def _is_uplift_reference_role(role: str) -> bool:
+        role = str(role)
+        return role == "uniform" or role.startswith("uplift_reference")
+
+    def _uplift_bin_statistics(self) -> list[dict[str, Any]]:
+        """Compare each natural Uniform bucket with the marginal Uniform arm.
+
+        Only reference-distribution rows are used to decide deployment.  Once
+        a bucket is selected, its directed rows therefore cannot reinforce
+        their own gate.  Zero-signal 0/4 and 4/4 groups remain in all ratios.
+        """
+
+        reference_rows = [
+            row
+            for row in self.progressive_history
+            if self._is_uplift_reference_role(row.get("frontier_role", ""))
+        ]
+
+        def efficiency(row: Mapping[str, Any], cost_name: str) -> float:
+            return max(
+                0.0, float(row.get("e_expand_numerator", 0.0))
+            ) / max(1.0, float(row.get(cost_name, 0.0)))
+
+        reference_sim_values = [
+            efficiency(row, "simulator_actions") for row in reference_rows
+        ]
+        reference_token_values = [
+            efficiency(row, "sampled_tokens") for row in reference_rows
+        ]
+        reference_sim_cost = sum(
+            max(1.0, float(row.get("simulator_actions", 0.0)))
+            for row in reference_rows
+        ) / max(1, len(reference_rows))
+        reference_token_cost = sum(
+            max(1.0, float(row.get("sampled_tokens", 0.0)))
+            for row in reference_rows
+        ) / max(1, len(reference_rows))
+
+        rows: list[dict[str, Any]] = []
+        for length_bin in range(5):
+            observations = [
+                row
+                for row in reference_rows
+                if int(row["length_bin"]) == length_bin
+            ]
+            counts = [0] * 5
+            for observation in observations:
+                counts[int(observation["success_count"])] += 1
+            sim_values = [
+                efficiency(row, "simulator_actions")
+                for row in observations
+            ]
+            token_values = [
+                efficiency(row, "sampled_tokens") for row in observations
+            ]
+            sim_lcb, sim_ucb, sim_probability = self._bootstrap_uplift(
+                sim_values, reference_sim_values
+            )
+            token_lcb, token_ucb, token_probability = (
+                self._bootstrap_uplift(
+                    token_values, reference_token_values
+                )
+            )
+            group_count = len(observations)
+            mixed_count = sum(counts[1:4])
+            mean_sim_cost = sum(
+                max(1.0, float(row.get("simulator_actions", 0.0)))
+                for row in observations
+            ) / max(1, group_count)
+            mean_token_cost = sum(
+                max(1.0, float(row.get("sampled_tokens", 0.0)))
+                for row in observations
+            ) / max(1, group_count)
+            evidence_ready = bool(
+                group_count >= self.constrained_min_groups
+                and mixed_count >= self.constrained_min_mixed_groups
+                and len(reference_rows) >= self.batch_size
+            )
+            cost_safe = bool(
+                mean_sim_cost
+                <= self.constrained_max_sim_cost_ratio * reference_sim_cost
+                and mean_token_cost
+                <= self.constrained_max_token_cost_ratio
+                * reference_token_cost
+            )
+            positive_uplift = bool(
+                sim_lcb > 0.0
+                and token_lcb >= 0.0
+                and sim_probability >= self.uplift_deploy_probability
+                and token_probability >= self.uplift_deploy_probability
+            )
+            rows.append(
+                {
+                    "length_bin": length_bin,
+                    "name": LENGTH_BIN_NAMES[length_bin],
+                    "counts": counts,
+                    "reference_group_count": group_count,
+                    "mixed_group_count": mixed_count,
+                    "evidence_ready": evidence_ready,
+                    "cost_safe": cost_safe,
+                    "positive_uplift": positive_uplift,
+                    "eligible": evidence_ready and cost_safe and positive_uplift,
+                    "sim_efficiency_mean": sum(sim_values)
+                    / max(1, group_count),
+                    "token_efficiency_mean": sum(token_values)
+                    / max(1, group_count),
+                    "sim_uplift_lcb": sim_lcb,
+                    "sim_uplift_ucb": sim_ucb,
+                    "token_uplift_lcb": token_lcb,
+                    "token_uplift_ucb": token_ucb,
+                    "sim_gain_probability": sim_probability,
+                    "token_gain_probability": token_probability,
+                    "mean_simulator_actions": mean_sim_cost,
+                    "mean_sampled_tokens": mean_token_cost,
+                    "reference_group_total": len(reference_rows),
+                    "reference_sim_efficiency": sum(reference_sim_values)
+                    / max(1, len(reference_sim_values)),
+                    "reference_token_efficiency": sum(reference_token_values)
+                    / max(1, len(reference_token_values)),
+                }
+            )
+        return rows
+
+    def _update_uplift_controller(self, *, step: int) -> dict[str, Any]:
+        stats = self._uplift_bin_statistics()
+        eligible = [row for row in stats if bool(row["eligible"])]
+        eligible.sort(
+            key=lambda row: (
+                min(
+                    float(row["sim_gain_probability"]),
+                    float(row["token_gain_probability"]),
+                ),
+                float(row["sim_uplift_lcb"]),
+                float(row["token_uplift_lcb"]),
+                -int(row["length_bin"]),
+            ),
+            reverse=True,
+        )
+        selected = eligible[:1]
+        self.frontier_slots = len(selected)
+        report = {
+            "step": int(step),
+            "intervention_slots": self.frontier_slots,
+            "reserved_amr_slots": 1,
+            "total_intervention_budget": 2,
+            "intervention_bins": [
+                int(row["length_bin"]) for row in selected
+            ],
+            "eligible_intervention_bins": [
+                int(row["length_bin"]) for row in eligible
+            ],
+            "decision": (
+                "deploy_positive_uniform_relative_uplift"
+                if selected
+                else "uniform_only_no_conservative_uplift"
+            ),
+            "bins": stats,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
+
+    def _moving_anchor_bin_statistics(self) -> list[dict[str, Any]]:
+        """Measure acquisition energy under both executed resource costs.
+
+        Unlike uplift-v5, this is intentionally a capability-boundary
+        controller rather than a causal intervention estimator. Directed rows
+        stay in the window because they are direct measurements of whether the
+        current Main remains mixed, has matured, or has become too hard. Zero
+        signal 0/4 and 4/4 groups remain in every bootstrap sample.
+        """
+
+        by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        for observation in self.progressive_history:
+            by_bin[int(observation["length_bin"])].append(observation)
+
+        rows: list[dict[str, Any]] = []
+        for length_bin, observations in enumerate(by_bin):
+            counts = [0] * 5
+            joint_values: list[float] = []
+            sim_values: list[float] = []
+            token_values: list[float] = []
+            for observation in observations:
+                counts[int(observation["success_count"])] += 1
+                numerator = max(
+                    0.0,
+                    float(observation.get("e_expand_numerator", 0.0)),
+                )
+                sim_cost = max(
+                    1.0, float(observation.get("simulator_actions", 0.0))
+                )
+                token_cost = max(
+                    1.0, float(observation.get("sampled_tokens", 0.0))
+                )
+                sim_efficiency = numerator / sim_cost
+                token_efficiency = numerator / token_cost
+                sim_values.append(sim_efficiency)
+                token_values.append(token_efficiency)
+                joint_values.append(
+                    math.sqrt(sim_efficiency * token_efficiency)
+                )
+            joint_lcb, joint_ucb = self._bootstrap_interval(
+                joint_values, rng=self.frontier_rng
+            )
+            metrics = outcome_metrics(counts)
+            group_count = len(observations)
+            mixed_count = sum(counts[1:4])
+            rows.append(
+                {
+                    "length_bin": length_bin,
+                    "name": LENGTH_BIN_NAMES[length_bin],
+                    "counts": counts,
+                    **metrics,
+                    "recent_group_count": group_count,
+                    "mixed_group_count": mixed_count,
+                    "evidence_ready": bool(
+                        group_count >= self.constrained_min_groups
+                        and mixed_count >= self.constrained_min_mixed_groups
+                    ),
+                    "joint_efficiency_mean": sum(joint_values)
+                    / max(1, group_count),
+                    "joint_efficiency_lcb": joint_lcb,
+                    "joint_efficiency_ucb": joint_ucb,
+                    "sim_efficiency_mean": sum(sim_values)
+                    / max(1, group_count),
+                    "token_efficiency_mean": sum(token_values)
+                    / max(1, group_count),
+                    # Kept for paired bootstrap readiness of the adjacent
+                    # harder bucket; this private field is removed from logs.
+                    "_joint_values": joint_values,
+                }
+            )
+        return rows
+
+    def _update_moving_anchor_controller(self, *, step: int) -> dict[str, Any]:
+        """Keep acquisition active while moving its boundary conservatively.
+
+        Main never disappears. Its target is the bin with the strongest
+        conservative two-resource update energy, but movement is adjacent and
+        requires two consecutive controller windows. A harder Probe is the
+        only optional second slot and opens only when its readiness relative to
+        Main has direct training-side support.
+        """
+
+        step = int(step)
+        stats = self._moving_anchor_bin_statistics()
+        current = int(self.frontier_level if self.frontier_level is not None else 1)
+        evidence = [row for row in stats if bool(row["evidence_ready"])]
+        if evidence:
+            target = int(
+                max(
+                    evidence,
+                    key=lambda row: (
+                        float(row["joint_efficiency_lcb"]),
+                        float(row["joint_efficiency_mean"]),
+                        int(row["length_bin"]),
+                    ),
+                )["length_bin"]
+            )
+        else:
+            target = current
+
+        # B0 produced the old run's early speed, but allowing it to remain Main
+        # after B1 is learnable caused the measured long-horizon collapse. B0
+        # can become Main only when B1 itself is currently mostly impossible.
+        b1 = stats[1]
+        b1_failure_rate = (
+            float(b1["counts"][0]) / max(1, int(b1["recent_group_count"]))
+        )
+        if target == 0 and bool(b1["evidence_ready"]) and b1_failure_rate <= 0.55:
+            target = 1
+
+        desired_direction = (target > current) - (target < current)
+        if desired_direction:
+            if self.promotion_probe_bin == target:
+                self.promotion_counter += 1
+            else:
+                self.promotion_probe_bin = target
+                self.promotion_counter = 1
+        else:
+            self.promotion_probe_bin = None
+            self.promotion_counter = 0
+
+        moved = "none"
+        if (
+            desired_direction
+            and self.promotion_counter >= self.progressive_promotion_windows
+            and step >= self.cooldown_until
+        ):
+            current += desired_direction
+            self.frontier_level = current
+            moved = "promote_one_bin" if desired_direction > 0 else "rollback_one_bin"
+            self.promotion_probe_bin = None
+            self.promotion_counter = 0
+            self.cooldown_until = step + self.progressive_cooldown_steps
+
+        main = stats[current]
+        next_bin = min(4, current + 1)
+        probe_probability = 0.0
+        probe_ratio = 0.0
+        probe_enabled = False
+        if next_bin > current and bool(main["evidence_ready"]) and bool(
+            stats[next_bin]["evidence_ready"]
+        ):
+            probe_probability = self._bootstrap_probability_at_least_ratio(
+                stats[next_bin]["_joint_values"],
+                main["_joint_values"],
+                self.progressive_probe_ratio,
+            )
+            main_mean = float(main["joint_efficiency_mean"])
+            probe_ratio = (
+                float(stats[next_bin]["joint_efficiency_mean"]) / main_mean
+                if main_mean > 0.0
+                else 0.0
+            )
+            probe_enabled = bool(
+                probe_probability >= self.progressive_probe_probability
+                and probe_ratio >= self.progressive_probe_ratio
+            )
+
+        self.frontier_slots = 2 if probe_enabled else 1
+        public_stats = [
+            {key: value for key, value in row.items() if key != "_joint_values"}
+            for row in stats
+        ]
+        report = {
+            "step": step,
+            "frontier_level": current,
+            "frontier_name": LENGTH_BIN_NAMES[current],
+            "target_bin": target,
+            "target_name": LENGTH_BIN_NAMES[target],
+            "probe_bin": next_bin,
+            "probe_name": LENGTH_BIN_NAMES[next_bin],
+            "probe_enabled": probe_enabled,
+            "probe_probability": probe_probability,
+            "probe_efficiency_ratio": probe_ratio,
+            "frontier_slots": self.frontier_slots,
+            "decision": (
+                "persistent_main_plus_supported_harder_probe"
+                if probe_enabled
+                else "persistent_main_uniform_fallback"
+            ),
+            "controller_move": moved,
+            "promotion_target": self.promotion_probe_bin,
+            "promotion_counter": self.promotion_counter,
+            "cooldown_until": self.cooldown_until,
+            "role_efficiency": self._progressive_role_efficiency(),
+            "bins": public_stats,
         }
         self.progressive_last_report = json.loads(json.dumps(report))
         return report
@@ -1517,7 +2009,13 @@ class LengthFrontierController:
             )
             if (
                 self.sampling_mode
-                in {"progressive_v3_1", "pac_v1", "constrained_v4"}
+                in {
+                    "progressive_v3_1",
+                    "pac_v1",
+                    "constrained_v4",
+                    "uplift_anchor_v5",
+                    "moving_anchor_v6",
+                }
                 and 0 < success_count < 4
                 and (
                     "e_expand" not in observation
@@ -1896,6 +2394,16 @@ class LengthFrontierController:
         bin_counts: Counter = Counter()
         scene_counts: Counter = Counter()
         roles: list[str] = []
+        # Uplift-v5 has a real Uniform warmup, so its metadata variables must
+        # exist even before the first controller decision at step 20.
+        planned_interventions: list[int] = []
+        eligible_interventions: list[int] = []
+        actual_interventions: list[int] = []
+        planned_main = (
+            None if self.frontier_level is None else int(self.frontier_level)
+        )
+        actual_main: int | None = None
+        actual_probe: int | None = None
 
         def choose_from_bins(
             bin_order: Sequence[int],
@@ -1925,6 +2433,8 @@ class LengthFrontierController:
                         "progressive_frontier",
                         "pac_",
                         "constrained_acquisition_frontier",
+                        "uplift_acquisition_frontier",
+                        "moving_frontier",
                     )
                 ):
                     self.frontier_visit_counts[metadata["length_bin"]] += 1
@@ -2000,6 +2510,99 @@ class LengthFrontierController:
             )
             allocation = tuple(
                 chosen_frontier_bins.count(length_bin)
+                for length_bin in range(5)
+            )
+        elif self.sampling_mode == "moving_anchor_v6":
+            if self.frontier_level is None or self.progressive_last_report is None:
+                raise RuntimeError("moving_anchor_v6 has no initialized Main state")
+
+            def moving_fallbacks(length_bin: int) -> list[int]:
+                return sorted(
+                    range(5),
+                    key=lambda candidate: (
+                        abs(candidate - int(length_bin)),
+                        -candidate,
+                    ),
+                )
+
+            planned_main = int(self.frontier_level)
+            actual_main = choose_from_bins(
+                moving_fallbacks(planned_main),
+                "moving_frontier_main",
+            )
+            actual_probe = None
+            if self.frontier_slots == 2:
+                planned_probe = int(self.progressive_last_report["probe_bin"])
+                probe_order = [
+                    value
+                    for value in moving_fallbacks(planned_probe)
+                    if value != actual_main
+                ]
+                actual_probe = choose_from_bins(
+                    probe_order,
+                    "moving_frontier_probe",
+                )
+                if actual_probe is None:
+                    raise RuntimeError("moving_anchor_v6 failed to allocate Probe")
+            while len(selected) < self.batch_size:
+                choose_from_bins(
+                    self._choose_uniform_bin(bin_counts),
+                    "moving_reference_uniform",
+                )
+            chosen = [int(actual_main)]
+            if actual_probe is not None:
+                chosen.append(int(actual_probe))
+            allocation = tuple(
+                chosen.count(length_bin) for length_bin in range(5)
+            )
+        elif self.sampling_mode == "uplift_anchor_v5":
+            planned_interventions = (
+                []
+                if self.progressive_last_report is None
+                else [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "intervention_bins", []
+                    )
+                ]
+            )
+            eligible_interventions = (
+                []
+                if self.progressive_last_report is None
+                else [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "eligible_intervention_bins", []
+                    )
+                ]
+            )
+            invalid_plans = sorted(
+                set(planned_interventions).difference(
+                    eligible_interventions
+                )
+            )
+            if invalid_plans:
+                raise RuntimeError(
+                    "uplift intervention plan contains bins without "
+                    f"eligible evidence: {invalid_plans}"
+                )
+            actual_interventions = []
+            if planned_interventions:
+                actual_bin = choose_from_bins(
+                    planned_interventions[:1],
+                    "uplift_acquisition_frontier",
+                    required=False,
+                )
+                if actual_bin is not None:
+                    actual_interventions.append(int(actual_bin))
+            while len(selected) < self.batch_size:
+                choose_from_bins(
+                    self._choose_uniform_bin(bin_counts),
+                    "uplift_reference_uniform",
+                )
+            self.frontier_slots = len(actual_interventions)
+            allocation = tuple(
+                actual_interventions.count(length_bin)
                 for length_bin in range(5)
             )
         elif self.sampling_mode == "constrained_v4":
@@ -2326,6 +2929,52 @@ class LengthFrontierController:
                     else self.progressive_last_report["decision"]
                 ),
             }
+        elif self.sampling_mode == "uplift_anchor_v5":
+            metadata["uplift"] = {
+                "planned_intervention_bins": planned_interventions,
+                "eligible_intervention_bins": eligible_interventions,
+                "actual_intervention_bins": actual_interventions,
+                "intervention_slots": len(actual_interventions),
+                "reference_slots": 8 - len(actual_interventions),
+                "decision": (
+                    "warmup_uniform_only"
+                    if self.progressive_last_report is None
+                    else self.progressive_last_report["decision"]
+                ),
+            }
+        elif self.sampling_mode == "moving_anchor_v6":
+            metadata["moving_anchor"] = {
+                "planned_main_bin": planned_main,
+                "actual_main_bin": (
+                    None if actual_main is None else int(actual_main)
+                ),
+                "planned_probe_bin": (
+                    int(self.progressive_last_report["probe_bin"])
+                    if step > self.warmup_steps and self.frontier_slots == 2
+                    else None
+                ),
+                "actual_probe_bin": (
+                    None if actual_probe is None else int(actual_probe)
+                ),
+                "frontier_slots": (
+                    0 if step <= self.warmup_steps else int(self.frontier_slots)
+                ),
+                "reference_slots": (
+                    self.batch_size
+                    if step <= self.warmup_steps
+                    else self.batch_size - int(self.frontier_slots)
+                ),
+                "decision": (
+                    "official_uniform_warmup"
+                    if step <= self.warmup_steps
+                    else self.progressive_last_report["decision"]
+                ),
+                "controller_move": (
+                    "none"
+                    if step <= self.warmup_steps
+                    else self.progressive_last_report["controller_move"]
+                ),
+            }
         self.last_sample = metadata
         return selected, metadata
 
@@ -2416,6 +3065,8 @@ class LengthFrontierController:
             "progressive_v3_1",
             "pac_v1",
             "constrained_v4",
+            "uplift_anchor_v5",
+            "moving_anchor_v6",
         }:
             self.progressive_history.extend(progressive_observations)
 
@@ -2461,6 +3112,47 @@ class LengthFrontierController:
                     self.control_history.append(json.loads(json.dumps(report)))
             else:
                 report["constrained"] = self.progressive_last_report
+            report["frontier_slots"] = self.frontier_slots
+            return report
+        if self.sampling_mode == "uplift_anchor_v5":
+            should_control = bool(
+                step >= self.warmup_steps
+                and (
+                    self.progressive_last_report is None
+                    or (
+                        step - self.last_control_step
+                        >= self.controller_period
+                        and len(self.window_steps) == self.controller_period
+                    )
+                )
+            )
+            if should_control:
+                uplift_report = self._update_uplift_controller(step=step)
+                self.last_control_step = step
+                report["controlled"] = True
+                report["uplift"] = uplift_report
+                self.control_history.append(json.loads(json.dumps(report)))
+            else:
+                report["uplift"] = self.progressive_last_report
+            report["frontier_slots"] = self.frontier_slots
+            return report
+        if self.sampling_mode == "moving_anchor_v6":
+            should_control = bool(
+                step >= self.warmup_steps
+                and step - self.last_control_step >= self.controller_period
+                and len(self.window_steps) == self.controller_period
+            )
+            if should_control:
+                moving_report = self._update_moving_anchor_controller(step=step)
+                self.last_control_step = step
+                report["controlled"] = True
+                report["moving_anchor"] = moving_report
+                self.control_history.append(json.loads(json.dumps(report)))
+            else:
+                report["moving_anchor"] = self.progressive_last_report
+            # The acquisition Main is an invariant, not an optional gate.
+            if self.frontier_slots not in {1, 2}:
+                raise RuntimeError("moving_anchor_v6 lost its persistent Main slot")
             report["frontier_slots"] = self.frontier_slots
             return report
         if self.sampling_mode == "pac_v1":
@@ -2595,15 +3287,23 @@ class LengthFrontierController:
     def state_dict(self) -> dict[str, Any]:
         return {
             "schema_version": (
-                self.constrained_schema_version
-                if self.sampling_mode == "constrained_v4"
+                self.moving_anchor_schema_version
+                if self.sampling_mode == "moving_anchor_v6"
                 else (
-                    self.pac_schema_version
-                    if self.sampling_mode == "pac_v1"
+                    self.uplift_schema_version
+                    if self.sampling_mode == "uplift_anchor_v5"
                     else (
-                        self.progressive31_schema_version
-                        if self.sampling_mode == "progressive_v3_1"
-                        else self.schema_version
+                        self.constrained_schema_version
+                        if self.sampling_mode == "constrained_v4"
+                        else (
+                            self.pac_schema_version
+                            if self.sampling_mode == "pac_v1"
+                            else (
+                                self.progressive31_schema_version
+                                if self.sampling_mode == "progressive_v3_1"
+                                else self.schema_version
+                            )
+                        )
                     )
                 )
             ),
@@ -2663,6 +3363,8 @@ class LengthFrontierController:
             self.progressive31_schema_version,
             self.pac_schema_version,
             self.constrained_schema_version,
+            self.uplift_schema_version,
+            self.moving_anchor_schema_version,
             self.local_schema_version,
             self.legacy_schema_version,
         }:
@@ -2675,6 +3377,8 @@ class LengthFrontierController:
             self.progressive31_schema_version,
             self.pac_schema_version,
             self.constrained_schema_version,
+            self.uplift_schema_version,
+            self.moving_anchor_schema_version,
             self.local_schema_version,
         } and saved_mode != self.sampling_mode:
             raise RuntimeError(
@@ -2697,6 +3401,8 @@ class LengthFrontierController:
                 "progressive_v3_1",
                 "pac_v1",
                 "constrained_v4",
+                "uplift_anchor_v5",
+                "moving_anchor_v6",
             }
         ):
             raise RuntimeError(
@@ -2723,6 +3429,10 @@ class LengthFrontierController:
         ):
             raise RuntimeError(
                 f"{self.sampling_mode} state must contain exactly two frontier slots"
+            )
+        if self.sampling_mode == "moving_anchor_v6" and self.frontier_slots not in {1, 2}:
+            raise RuntimeError(
+                "moving_anchor_v6 state must retain one Main and at most one Probe"
             )
         self.bin_visit_counts = [
             int(value) for value in state["bin_visit_counts"]
@@ -2752,6 +3462,8 @@ class LengthFrontierController:
             "progressive_v3_1",
             "pac_v1",
             "constrained_v4",
+            "uplift_anchor_v5",
+            "moving_anchor_v6",
         }:
             saved_config = state.get("progressive_config")
             if saved_config != self._progressive_config():
@@ -2767,7 +3479,10 @@ class LengthFrontierController:
                 ),
                 maxlen=self.progressive_history_steps * self.batch_size,
             )
-            if self.sampling_mode == "constrained_v4":
+            if self.sampling_mode in {
+                "constrained_v4",
+                "uplift_anchor_v5",
+            }:
                 saved_report = state.get("progressive_last_report")
                 self.progressive_last_report = (
                     None
@@ -2791,7 +3506,16 @@ class LengthFrontierController:
                     state.get("cooldown_until", -1)
                 )
                 self.progressive_last_report = None
-                if self.sampling_mode == "constrained_v4":
+                if self.sampling_mode == "uplift_anchor_v5":
+                    self._update_uplift_controller(
+                        step=self.last_control_step
+                    )
+                elif self.sampling_mode == "moving_anchor_v6":
+                    self.frontier_level = 1
+                    self._update_moving_anchor_controller(
+                        step=self.last_control_step
+                    )
+                elif self.sampling_mode == "constrained_v4":
                     self._update_constrained_controller(
                         step=self.last_control_step
                     )

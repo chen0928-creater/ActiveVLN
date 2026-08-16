@@ -79,6 +79,32 @@ def _resolve_frontier_guard_global_activation(
     return bool(value)
 
 
+def _frontier_guard_tensor_keys(
+    *, enabled: bool, objective_mode: str
+) -> list[str]:
+    """Return only the actor fields required by the active guard mode.
+
+    ``DataProto.select(..., strict=False)`` is used for the first mini-batch
+    split, but the multimodal micro-batch split is intentionally strict.  Do
+    not carry disabled or mode-specific fields into that second selection.
+    """
+
+    if not enabled:
+        return []
+    keys = [
+        "frontier_guard_reference_mask",
+        "frontier_guard_intervention_mask",
+    ]
+    if str(objective_mode).lower() == "capability_balanced":
+        keys.extend(
+            [
+                "frontier_guard_loss_coefficient",
+                "frontier_guard_length_bin",
+            ]
+        )
+    return keys
+
+
 class DataParallelPPOActor(BasePPOActor):
     def __init__(self, config, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None):
         """When optimizer is None, it is Reference Policy"""
@@ -1242,11 +1268,13 @@ class DataParallelPPOActor(BasePPOActor):
             "state_action_il_loss_mask",
             "ract_prefix_mask",
             "ract_cf_mask",
-            "frontier_guard_reference_mask",
-            "frontier_guard_intervention_mask",
-            "frontier_guard_loss_coefficient",
-            "frontier_guard_length_bin",
         ]
+        select_keys.extend(
+            _frontier_guard_tensor_keys(
+                enabled=frontier_guard_enabled,
+                objective_mode=frontier_objective_mode,
+            )
+        )
         pac_anchor_cfg = self.config.get("pac_anchor_loss", {})
         pac_anchor_enabled = bool(pac_anchor_cfg.get("enable", False))
         pac_anchor_tensor_keys = [
@@ -1646,13 +1674,36 @@ class DataParallelPPOActor(BasePPOActor):
                         current_mean = (
                             anchor_log_prob * anchor_mask
                         ).sum() / anchor_tokens
-                        drift = ref_mean - current_mean
                         margin = data["pac_anchor_margin"][
                             active_anchor_row
-                        ].reshape(-1)[0].to(drift.dtype)
+                        ].reshape(-1)[0].to(anchor_log_prob.dtype)
                         dual_lambda = data[
                             "pac_anchor_lambda"
-                        ][active_anchor_row].reshape(-1)[0].to(drift.dtype)
+                        ][active_anchor_row].reshape(-1)[0].to(
+                            anchor_log_prob.dtype
+                        )
+                        tail_fraction = float(
+                            pac_anchor_cfg.get("tail_fraction", 0.20)
+                        )
+                        if not 0.0 < tail_fraction <= 1.0:
+                            raise RuntimeError(
+                                "PAC anchor tail_fraction must be in (0, 1]"
+                            )
+                        token_drift = (ref_log_prob - anchor_log_prob)[
+                            anchor_mask.to(torch.bool)
+                        ]
+                        tail_tokens = max(
+                            1,
+                            int(
+                                math.ceil(
+                                    tail_fraction
+                                    * int(token_drift.numel())
+                                )
+                            ),
+                        )
+                        drift = torch.topk(
+                            token_drift, k=tail_tokens, largest=True
+                        ).values.mean()
                         violation = torch.relu(drift - margin)
                         anchor_loss = dual_lambda * violation
                         # The anchor term is a separate constraint mean, not
@@ -1670,6 +1721,9 @@ class DataParallelPPOActor(BasePPOActor):
                                 ),
                                 "actor/pac_anchor_tokens": float(
                                     anchor_tokens.detach().item()
+                                ),
+                                "actor/pac_anchor_tail_tokens": float(
+                                    tail_tokens
                                 ),
                                 "actor/pac_anchor_ref_logp": ref_mean.detach().item(),
                                 "actor/pac_anchor_current_logp": current_mean.detach().item(),

@@ -80,7 +80,9 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
    && "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
-   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" \
+   && "${LENGTH_FRONTIER_MODE}" != "uplift_anchor_v5" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -524,7 +526,9 @@ run_smoke() {
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]] \
-      && { [[ "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]] \
+      && { [[ "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
+            && "${LENGTH_FRONTIER_MODE}" != "uplift_anchor_v5" \
+            && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]] \
         || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; }; then
       reuse_complete_smoke=1
       echo "Revalidating complete smoke artifact after a post-run gate failure: ${smoke_dir}"
@@ -571,6 +575,8 @@ run_smoke() {
     RBS_MIN_REMAINING_TURNS=1 \
     FRONTIER_GRADIENT_GUARD_START_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_START_STEP}") \
     FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}") \
+    LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "") \
+    PAC_ANCHOR_WARMUP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "${PAC_ANCHOR_WARMUP_STEPS:-2}") \
     RAY_TMPDIR="${SMOKE_RAY_TMP}" \
     bash scripts/run_activevln_counterfactual_rbs_grpo.sh
     stop_training_server
@@ -594,12 +600,16 @@ run_smoke() {
       echo "Smoke checkpoint lacks resumable dual-frontier state." >&2
       exit 1
     fi
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]] \
+    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) ]] \
       && [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; then
       echo "PAC smoke checkpoint lacks anchor-memory state." >&2
       exit 1
     fi
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
       "${TRAIN_PYTHON}" - \
         "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" \
         "${smoke_dir}/checkpoints/pac_mechanism.jsonl" <<'PY'
@@ -612,10 +622,10 @@ import torch
 state_path = pathlib.Path(sys.argv[1])
 log_path = pathlib.Path(sys.argv[2])
 state = torch.load(state_path, map_location="cpu", weights_only=False)
-if state.get("schema_version") != "activevln.pac_anchor.v1":
+if state.get("schema_version") != "activevln.pac_anchor.cost_bounded_route_cvar_v3":
     raise RuntimeError(f"unexpected PAC schema: {state.get('schema_version')}")
 if not state.get("anchors"):
-    raise RuntimeError("PAC smoke never collected a stable 4/4 STOP anchor")
+    raise RuntimeError("PAC smoke never collected a successful route anchor")
 if int(state.get("total_constraint_updates", 0)) <= 0:
     raise RuntimeError("PAC smoke never entered the rank-synchronous constraint forward")
 if not log_path.is_file():
@@ -789,7 +799,9 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
         exit 1
       fi
     done
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
        && ! -f "${resume}/pac_anchor.pt" ]]; then
       echo "Controller PAC resume state is incomplete: ${resume}/pac_anchor.pt" >&2
       exit 1
@@ -861,6 +873,16 @@ fi
       echo "method=PAC-GRPO-v1 post-checkpoint intervention"
       echo "method_scope=mechanism study; tail-priority anchor surrogate, not final CVaR claim"
       echo "optimizer_initialization=fresh_from_model-only_official_RL350_checkpoint"
+    elif [[ "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" ]]; then
+      echo "method=Uniform-Uplift Navigation-RBS with Route-CVaR Anchors v5"
+      echo "method_scope=uniform-relative adaptive acquisition plus delayed navigation recovery and cost-bounded route-regression protection"
+      echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
+      echo "optimizer_initialization=official_SFT_schedule"
+    elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
+      echo "method=Persistent Moving-Frontier GRPO with Route-CVaR Gradient v6"
+      echo "method_scope=always-on acquisition boundary plus adjacent evidence-gated movement and successful-route behavioral gradient"
+      echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
+      echo "optimizer_initialization=official_SFT_schedule"
     else
       echo "method=Length-Calibrated Dual-Frontier GRPO"
     fi
@@ -913,6 +935,10 @@ fi
     LENGTH_DUAL_FRONTIER_GRADIENT_GUARD_RUN_SPEC.md \
     scripts/run_activevln_constrained_v4_350_controller.sh \
     CAPABILITY_CONSTRAINED_V4_RUN_SPEC.md \
+    scripts/run_activevln_uplift_anchor_v5_350_controller.sh \
+    UPLIFT_ANCHOR_V5_RUN_SPEC.md \
+    scripts/run_activevln_moving_anchor_v6_350_controller.sh \
+    MOVING_ANCHOR_V6_RUN_SPEC.md \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
     tools/rbs/analyze_constrained_v4.py \

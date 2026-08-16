@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 
-PAC_ANCHOR_SCHEMA_VERSION = "activevln.pac_anchor.v1"
+PAC_ANCHOR_SCHEMA_VERSION = "activevln.pac_anchor.cost_bounded_route_cvar_v3"
 
 
 def _cpu_clone(value: Any) -> Any:
@@ -39,9 +39,11 @@ def _object_array(values: list[Any]) -> np.ndarray:
 class PACAnchorMemory:
     """Checkpointable successful-action memory for PAC-GRPO.
 
-    Only the final current-policy action chunk of an accepted successful
-    trajectory is protected.  Replay-prefix and observation tokens can be
-    present in the causal input, but their anchor-loss mask is always zero.
+    All current-policy action chunks of an accepted successful trajectory are
+    protected. Replay-prefix and observation tokens can be present in the
+    causal input, but their anchor-loss mask is always zero. The actor applies
+    the constraint to the worst token-drift tail instead of diluting a route
+    regression in a trajectory-wide mean.
 
     To keep FSDP collectives identical across data-parallel ranks, one selected
     anchor is placed at the first row of every rank shard.  The same example is
@@ -61,6 +63,7 @@ class PACAnchorMemory:
         target_violation: float = 0.005,
         warmup_steps: int = 2,
         max_per_scene: int = 2,
+        max_context_tokens: int = 3200,
         prefer_length_bins: tuple[int, ...] = (0, 1, 2, 3, 4),
     ) -> None:
         if int(capacity) <= 0:
@@ -71,6 +74,8 @@ class PACAnchorMemory:
             raise ValueError("PAC dual_init must lie in [0, dual_max]")
         if float(dual_lr) < 0.0 or float(target_violation) < 0.0:
             raise ValueError("PAC dual update parameters must be nonnegative")
+        if int(max_context_tokens) <= 0:
+            raise ValueError("PAC max_context_tokens must be positive")
         self.seed = int(seed)
         self.rng = random.Random(self.seed)
         self.capacity = int(capacity)
@@ -81,6 +86,7 @@ class PACAnchorMemory:
         self.target_violation = float(target_violation)
         self.warmup_steps = int(warmup_steps)
         self.max_per_scene = int(max_per_scene)
+        self.max_context_tokens = int(max_context_tokens)
         self.prefer_length_bins = tuple(int(value) for value in prefer_length_bins)
         if sorted(self.prefer_length_bins) != [0, 1, 2, 3, 4]:
             raise ValueError("PAC length-bin preference must be a permutation of 0..4")
@@ -92,6 +98,8 @@ class PACAnchorMemory:
         self.total_collected = 0
         self.total_evicted = 0
         self.total_constraint_updates = 0
+        self.total_rejected_over_budget = 0
+        self.last_rejected_over_budget = 0
         self.outcome_history: list[dict[str, Any]] = []
 
     @staticmethod
@@ -115,7 +123,8 @@ class PACAnchorMemory:
         return (
             last_drift + min(0.02, 0.0002 * age_since_use),
             -int(anchor.get("use_count", 0)),
-            -length_bin,
+            length_bin,
+            -int(anchor["metadata"].get("context_tokens", 0)),
             -int(anchor["anchor_id"]),
         )
 
@@ -144,7 +153,7 @@ class PACAnchorMemory:
             self.total_evicted += 1
 
     def observe_successes(self, batch, *, step: int) -> list[dict[str, Any]]:
-        """Add stable 4/4 successful STOP chunks after old log-probs exist."""
+        """Add successful current-policy routes after old log-probs exist."""
 
         if "pac_anchor_candidate_mask" not in batch.batch:
             raise RuntimeError("PAC rollout is missing pac_anchor_candidate_mask")
@@ -166,13 +175,27 @@ class PACAnchorMemory:
         added: list[dict[str, Any]] = []
         bin_rank = {length_bin: rank for rank, length_bin in enumerate(self.prefer_length_bins)}
         candidates = []
+        rejected_over_budget = 0
         for row_index, info in enumerate(infos):
-            if int(info.get("initial_normal_group_success_count", -1)) != 4:
+            # K=1/2/3 successes are the newly acquired behaviors most likely
+            # to disappear later. K=4 remains useful, but an initial 0/4 that
+            # succeeded only through retry/RBS must not masquerade as a normal
+            # reference-distribution anchor.
+            if int(info.get("initial_normal_group_success_count", -1)) <= 0:
                 continue
             if not bool(info.get("task_success", False)):
                 continue
             token_count = int(candidate_mask[row_index].sum().item())
             if token_count <= 0:
+                continue
+            context_tokens = int(
+                batch.batch["attention_mask"][row_index]
+                .to(torch.int64)
+                .sum()
+                .item()
+            )
+            if context_tokens > self.max_context_tokens:
+                rejected_over_budget += 1
                 continue
             length_bin = int(info.get("initial_normal_length_bin", 4))
             masked_ref = batch.batch["old_log_probs"][row_index][
@@ -186,8 +209,12 @@ class PACAnchorMemory:
                     row_index,
                     info,
                     token_count,
+                    context_tokens,
                 )
             )
+
+        self.last_rejected_over_budget = int(rejected_over_budget)
+        self.total_rejected_over_budget += int(rejected_over_budget)
 
         # Keep at most one low-confidence successful branch from each episode.
         # This is more informative and diverse than storing two near-identical
@@ -218,7 +245,14 @@ class PACAnchorMemory:
 
         # At most two new contexts per optimizer step bounds host memory and
         # prevents one easy batch from replacing the whole memory.
-        for _, mean_ref_logp, row_index, info, token_count in unique_candidates:
+        for (
+            _,
+            mean_ref_logp,
+            row_index,
+            info,
+            token_count,
+            context_tokens,
+        ) in unique_candidates:
             key = self._candidate_key(info)
             if key in self.key_to_id:
                 anchor = self.anchors[self.key_to_id[key]]
@@ -269,8 +303,10 @@ class PACAnchorMemory:
                     "frontier_role": str(info.get("initial_normal_frontier_role", "uniform")),
                     "state_id": str(info.get("state_id", "")),
                     "actions": [str(action) for action in info.get("actions", [])],
-                    "anchor_type": "stable_4of4_success_stop_chunk",
+                    "anchor_type": "successful_current_policy_route_actions",
                     "anchor_tokens": token_count,
+                    "context_tokens": context_tokens,
+                    "max_context_tokens": self.max_context_tokens,
                     "reference_mean_logp": mean_ref_logp,
                     "distance_to_goal": float(info.get("distance_to_goal", math.nan)),
                     "env_local_step": int(info.get("env_local_step", 0)),
@@ -416,6 +452,9 @@ class PACAnchorMemory:
             "total_anchor_forward_tokens": (
                 anchor_context_tokens * len(active_rows)
             ),
+            "max_context_tokens": self.max_context_tokens,
+            "rejected_over_budget": self.last_rejected_over_budget,
+            "total_rejected_over_budget": self.total_rejected_over_budget,
         }
 
     def observe_actor_metrics(
@@ -467,6 +506,7 @@ class PACAnchorMemory:
             "total_collected": self.total_collected,
             "total_evicted": self.total_evicted,
             "total_constraint_updates": self.total_constraint_updates,
+            "total_rejected_over_budget": self.total_rejected_over_budget,
         }
         self.outcome_history.append(report)
         self.outcome_history = self.outcome_history[-200:]
@@ -502,6 +542,7 @@ class PACAnchorMemory:
                 "target_violation": self.target_violation,
                 "warmup_steps": self.warmup_steps,
                 "max_per_scene": self.max_per_scene,
+                "max_context_tokens": self.max_context_tokens,
                 "prefer_length_bins": self.prefer_length_bins,
             },
             "rng_state": self.rng.getstate(),
@@ -512,6 +553,8 @@ class PACAnchorMemory:
             "total_collected": self.total_collected,
             "total_evicted": self.total_evicted,
             "total_constraint_updates": self.total_constraint_updates,
+            "total_rejected_over_budget": self.total_rejected_over_budget,
+            "last_rejected_over_budget": self.last_rejected_over_budget,
             "outcome_history": self.outcome_history,
         }
 
@@ -538,4 +581,10 @@ class PACAnchorMemory:
         self.total_collected = int(state.get("total_collected", len(self.anchors)))
         self.total_evicted = int(state.get("total_evicted", 0))
         self.total_constraint_updates = int(state.get("total_constraint_updates", 0))
+        self.total_rejected_over_budget = int(
+            state.get("total_rejected_over_budget", 0)
+        )
+        self.last_rejected_over_budget = int(
+            state.get("last_rejected_over_budget", 0)
+        )
         self.outcome_history = list(state.get("outcome_history", []))[-200:]

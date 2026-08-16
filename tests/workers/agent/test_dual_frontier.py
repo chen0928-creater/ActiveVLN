@@ -73,14 +73,25 @@ def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
                     "progressive_v3_1",
                     "pac_v1",
                     "constrained_v4",
+                    "uplift_anchor_v5",
+                    "moving_anchor_v6",
                 }
                 else 5
             )
         ),
-        min_frontier_slots=0 if sampling_mode == "constrained_v4" else 2,
-        exploration_slots=(
-            0 if sampling_mode in {"pac_v1", "constrained_v4"} else 1
+        min_frontier_slots=(
+            0
+            if sampling_mode in {"constrained_v4", "uplift_anchor_v5"}
+            else (1 if sampling_mode == "moving_anchor_v6" else 2)
         ),
+        exploration_slots=(
+            0
+            if sampling_mode
+            in {"pac_v1", "constrained_v4", "uplift_anchor_v5", "moving_anchor_v6"}
+            else 1
+        ),
+        controller_period=(10 if sampling_mode == "moving_anchor_v6" else 20),
+        warmup_steps=(20 if sampling_mode == "moving_anchor_v6" else 20),
         expected_bin_counts=None,
     )
 
@@ -207,6 +218,102 @@ def test_constrained_v4_guarantees_capability_reference_and_exact_resume(
     )
     restored.load_state_dict(state)
     actual_indices, actual_metadata = restored.sample_batch(step=2)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
+
+
+def test_uplift_v5_warms_up_then_deploys_only_positive_relative_bin(
+    tmp_path,
+):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="uplift_anchor_v5"
+    )
+    for step in range(1, 21):
+        _, metadata = controller.sample_batch(step=step)
+        assert metadata["roles"] == ["uniform"] * 8
+        groups = []
+        for episode_id, length_bin, role in zip(
+            metadata["episode_ids"],
+            metadata["length_bins"],
+            metadata["roles"],
+        ):
+            numerator = 100.0 if int(length_bin) == 3 else 1.0
+            groups.append(
+                {
+                    "episode_id": episode_id,
+                    "length_bin": length_bin,
+                    "success_count": 2,
+                    "frontier_role": role,
+                    "e_expand": numerator / 100.0,
+                    "e_expand_numerator": numerator,
+                    "sampled_tokens": 1000.0,
+                    "simulator_actions": 100.0,
+                }
+            )
+        report = controller.observe_initial_groups(step=step, groups=groups)
+
+    assert report["uplift"]["intervention_bins"] == [3]
+    state = controller.state_dict()
+    expected_indices, expected_metadata = controller.sample_batch(step=21)
+    assert expected_metadata["roles"].count(
+        "uplift_acquisition_frontier"
+    ) == 1
+    assert expected_metadata["roles"].count(
+        "uplift_reference_uniform"
+    ) == 7
+    assert expected_metadata["uplift"]["actual_intervention_bins"] == [3]
+
+    restored = _make_controller(
+        tmp_path, seed=2026, sampling_mode="uplift_anchor_v5"
+    )
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=21)
+    assert actual_indices == expected_indices
+    assert actual_metadata == expected_metadata
+
+
+def test_moving_anchor_v6_keeps_main_and_opens_only_supported_probe(tmp_path):
+    controller = _make_controller(
+        tmp_path, seed=2026, sampling_mode="moving_anchor_v6"
+    )
+    for step in range(1, 21):
+        _, metadata = controller.sample_batch(step=step)
+        assert metadata["roles"] == ["uniform"] * 8
+        groups = []
+        for offset, length_bin in enumerate((0, 1, 1, 2, 2, 3, 4, 4)):
+            numerator = {0: 20.0, 1: 100.0, 2: 90.0, 3: 30.0, 4: 10.0}[
+                length_bin
+            ]
+            groups.append(
+                {
+                    "episode_id": step * 100 + offset,
+                    "length_bin": length_bin,
+                    "success_count": 2,
+                    "frontier_role": "uniform",
+                    "e_expand": numerator / 100.0,
+                    "e_expand_numerator": numerator,
+                    "sampled_tokens": 1000.0,
+                    "simulator_actions": 100.0,
+                }
+            )
+        report = controller.observe_initial_groups(step=step, groups=groups)
+
+    assert report["controlled"]
+    assert report["moving_anchor"]["frontier_level"] == 1
+    assert report["moving_anchor"]["probe_bin"] == 2
+    assert report["moving_anchor"]["probe_enabled"]
+    assert controller.frontier_slots == 2
+
+    state = controller.state_dict()
+    expected_indices, expected_metadata = controller.sample_batch(step=21)
+    assert expected_metadata["roles"].count("moving_frontier_main") == 1
+    assert expected_metadata["roles"].count("moving_frontier_probe") == 1
+    assert expected_metadata["roles"].count("moving_reference_uniform") == 6
+    restored = _make_controller(
+        tmp_path, seed=2026, sampling_mode="moving_anchor_v6"
+    )
+    restored.load_state_dict(state)
+    actual_indices, actual_metadata = restored.sample_batch(step=21)
     assert actual_indices == expected_indices
     assert actual_metadata == expected_metadata
 

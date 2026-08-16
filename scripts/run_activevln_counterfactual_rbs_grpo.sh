@@ -64,7 +64,9 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
    && "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
-   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "constrained_v4" \
+   && "${LENGTH_FRONTIER_MODE}" != "uplift_anchor_v5" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -180,7 +182,9 @@ if [[ -n "${RESUME_FROM_PATH}" ]]; then
         exit 1
       fi
     done
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+       || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
        && ! -f "${RESUME_FROM_PATH}/pac_anchor.pt" ]]; then
       echo "Incomplete PAC resume state: ${RESUME_FROM_PATH}/pac_anchor.pt" >&2
       exit 1
@@ -317,11 +321,25 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   LENGTH_FRONTIER_MIN_SLOTS=2
   LENGTH_FRONTIER_EXPLORATION_SLOTS=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 1)
   LENGTH_FRONTIER_WARMUP_STEPS=$([[ ${LENGTH_FRONTIER_MODE} == pac_v1 ]] && echo 0 || echo 20)
+  LENGTH_FRONTIER_CONTROLLER_PERIOD=20
   if [[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]]; then
     LENGTH_FRONTIER_MIN_SLOTS=0
     LENGTH_FRONTIER_MAX_SLOTS=2
     LENGTH_FRONTIER_EXPLORATION_SLOTS=0
     LENGTH_FRONTIER_WARMUP_STEPS=0
+  fi
+  if [[ "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" ]]; then
+    LENGTH_FRONTIER_MIN_SLOTS=0
+    LENGTH_FRONTIER_MAX_SLOTS=2
+    LENGTH_FRONTIER_EXPLORATION_SLOTS=0
+    LENGTH_FRONTIER_WARMUP_STEPS=20
+  fi
+  if [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
+    LENGTH_FRONTIER_MIN_SLOTS=1
+    LENGTH_FRONTIER_MAX_SLOTS=2
+    LENGTH_FRONTIER_EXPLORATION_SLOTS=0
+    LENGTH_FRONTIER_WARMUP_STEPS=${LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE:-20}
+    LENGTH_FRONTIER_CONTROLLER_PERIOD=10
   fi
   DUAL_FRONTIER_OVERRIDES=(
     "data.length_frontier.enable=true"
@@ -333,21 +351,22 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.max_frontier_slots=${LENGTH_FRONTIER_MAX_SLOTS}"
     "data.length_frontier.exploration_slots=${LENGTH_FRONTIER_EXPLORATION_SLOTS}"
     "data.length_frontier.warmup_steps=${LENGTH_FRONTIER_WARMUP_STEPS}"
+    "data.length_frontier.controller_period=${LENGTH_FRONTIER_CONTROLLER_PERIOD}"
     "data.length_frontier.progressive_history_steps=50"
     "data.length_frontier.progressive_min_groups=20"
     "data.length_frontier.progressive_min_mixed_groups=5"
     "data.length_frontier.progressive_bootstrap_samples=1000"
     "data.length_frontier.progressive_ci_lower=0.10"
     "data.length_frontier.progressive_ci_upper=0.90"
-    "data.length_frontier.progressive_promotion_windows=2"
-    "data.length_frontier.progressive_rollback_windows=3"
-    "data.length_frontier.progressive_cooldown_steps=20"
+    "data.length_frontier.progressive_promotion_windows=${PROGRESSIVE_PROMOTION_WINDOWS:-2}"
+    "data.length_frontier.progressive_rollback_windows=${PROGRESSIVE_ROLLBACK_WINDOWS:-3}"
+    "data.length_frontier.progressive_cooldown_steps=${PROGRESSIVE_COOLDOWN_STEPS:-20}"
     "data.length_frontier.progressive_hard_slot_r_high=0.50"
     "data.length_frontier.progressive_hard_slot_r_low=0.45"
     "data.length_frontier.progressive_hard_slot_tail_margin=0.03"
     "data.length_frontier.progressive_hard_slot_windows=2"
-    "data.length_frontier.progressive_probe_ratio=0.80"
-    "data.length_frontier.progressive_probe_probability=0.80"
+    "data.length_frontier.progressive_probe_ratio=${PROGRESSIVE_PROBE_RATIO:-0.80}"
+    "data.length_frontier.progressive_probe_probability=${PROGRESSIVE_PROBE_PROBABILITY:-0.80}"
     "data.length_frontier.progressive_probe_score_threshold=0.75"
     "data.length_frontier.progressive_transition_lcb_ratio=0.70"
     "data.length_frontier.progressive_rollback_ratio=0.70"
@@ -357,6 +376,8 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.constrained_max_sim_cost_ratio=${CONSTRAINED_MAX_SIM_COST_RATIO:-1.50}"
     "data.length_frontier.constrained_max_token_cost_ratio=${CONSTRAINED_MAX_TOKEN_COST_RATIO:-1.50}"
     "data.length_frontier.constrained_reserved_amr_slots=${CONSTRAINED_RESERVED_AMR_SLOTS:-1}"
+    "data.length_frontier.uplift_min_relative_gain=${UPLIFT_MIN_RELATIVE_GAIN:-0.05}"
+    "data.length_frontier.uplift_deploy_probability=${UPLIFT_DEPLOY_PROBABILITY:-0.80}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -373,7 +394,9 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_actions=4"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_turns=2"
   )
-  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
+  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+     || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+     || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
     DUAL_FRONTIER_OVERRIDES+=(
       "algorithm.pac_anchor.enable=true"
       "algorithm.pac_anchor.seed=${SEED}"
@@ -384,7 +407,10 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
       "algorithm.pac_anchor.dual_max=${PAC_ANCHOR_DUAL_MAX:-0.50}"
       "algorithm.pac_anchor.target_violation=${PAC_ANCHOR_TARGET_VIOLATION:-0.005}"
       "algorithm.pac_anchor.warmup_steps=${PAC_ANCHOR_WARMUP_STEPS:-2}"
+      "algorithm.pac_anchor.max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
+      "algorithm.pac_anchor.prefer_length_bins=${PAC_ANCHOR_PREFER_LENGTH_BINS:-[4,3,2,1,0]}"
       "actor_rollout_ref.actor.pac_anchor_loss.enable=true"
+      "actor_rollout_ref.actor.pac_anchor_loss.tail_fraction=${PAC_ANCHOR_TAIL_FRACTION:-0.20}"
     )
   fi
 fi
@@ -471,7 +497,9 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     echo "Dual-frontier checkpoint lacks length controller state." >&2
     exit 1
   fi
-  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+  if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+     || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
+     || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
      && ! -f "${CHECKPOINT}/pac_anchor.pt" ]]; then
     echo "PAC checkpoint lacks anchor-memory state." >&2
     exit 1

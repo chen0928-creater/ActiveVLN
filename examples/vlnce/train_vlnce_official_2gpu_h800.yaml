@@ -89,6 +89,11 @@ data:
     # Online AMR may replace at most one initial group, so reserve one of the
     # two total intervention slots and allow at most one direct Frontier group.
     constrained_reserved_amr_slots: 1
+    # V5 never uses absolute bucket signal as an intervention gate.  A direct
+    # bucket may displace one Uniform group only when both simulator- and
+    # token-normalized bootstrap uplift clear these conservative thresholds.
+    uplift_min_relative_gain: 0.05
+    uplift_deploy_probability: 0.80
 
 algorithm:
   adv_estimator: grpo
@@ -107,7 +112,10 @@ algorithm:
     target_violation: 0.005
     warmup_steps: 2
     max_per_scene: 2
-    prefer_length_bins: [0, 1, 2, 3, 4]
+    # Hard bound on a separate route-anchor forward. Longer successful routes
+    # remain diagnostics but cannot consume an unsafe actor-memory tail.
+    max_context_tokens: 3200
+    prefer_length_bins: [4, 3, 2, 1, 0]
   # Causal-RACT is opt-in and mutually exclusive with PAC/RBS/frontier.
   # A scale window is frozen while it is used; its raw returns only set the
   # next window's common prefix/CF normalization scale.
@@ -140,6 +148,7 @@ actor_rollout_ref:
     entropy_coeff: 0.0
     pac_anchor_loss:
       enable: false
+      tail_fraction: 0.20
     # Counterfactual Gradient Repair (CGR) first reconstructs the exact
     # prefix gradient as g_total-g_cf, logs global/per-block conflict, then
     # projects only the prefix component when it opposes the same-state CF
