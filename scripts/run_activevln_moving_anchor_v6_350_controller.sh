@@ -60,7 +60,7 @@ export EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_moving_anchor_v6_1_sft_seed$
 export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_moving_anchor_v6}
 export RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 export C_RBS_EVAL_ROOT=${C_RBS_EVAL_ROOT:-/userdata/chenkq/rae_vln/eval_results/${EXPERIMENT_NAME}}
-export FULL_TRAINING_STEPS=350
-export CONTROLLER_FINAL_STEP=350
+export FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
+export CONTROLLER_FINAL_STEP=${CONTROLLER_FINAL_STEP:-350}
 
 exec bash /userdata/chenkq/rae_vln/code/VLN/ActiveVLN/scripts/run_activevln_counterfactual_rbs350_controller.sh

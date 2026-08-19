@@ -55,8 +55,9 @@ FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_S
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
 
 if [[ "${FULL_TRAINING_STEPS}" != "100" \
-   && "${FULL_TRAINING_STEPS}" != "350" ]]; then
-  echo "Formal runs support a 100-step post-RL intervention or the original 350-step SFT schedule." >&2
+   && "${FULL_TRAINING_STEPS}" != "350" \
+   && "${FULL_TRAINING_STEPS}" != "450" ]]; then
+  echo "Formal runs support a 100-step post-RL intervention, the original 350-step SFT schedule, or an audited 450-step continuation." >&2
   exit 2
 fi
 if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \

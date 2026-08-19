@@ -67,8 +67,10 @@ fi
 
 if [[ "${CONTROLLER_FINAL_STEP}" != "100" \
    && "${CONTROLLER_FINAL_STEP}" != "300" \
-   && "${CONTROLLER_FINAL_STEP}" != "350" ]]; then
-  echo "CONTROLLER_FINAL_STEP must be 100, 300, or 350." >&2
+   && "${CONTROLLER_FINAL_STEP}" != "350" \
+   && "${CONTROLLER_FINAL_STEP}" != "400" \
+   && "${CONTROLLER_FINAL_STEP}" != "450" ]]; then
+  echo "CONTROLLER_FINAL_STEP must be 100, 300, 350, 400, or 450." >&2
   exit 2
 fi
 if (( CONTROLLER_FINAL_STEP > FULL_TRAINING_STEPS )); then
@@ -920,8 +922,12 @@ fi
     echo "official_eval_steps=50,100"
   elif [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
     echo "official_eval_steps=50,100,150,200,250,300"
-  else
+  elif [[ "${CONTROLLER_FINAL_STEP}" == "350" ]]; then
     echo "official_eval_steps=50,100,150,200,250,300,350"
+  elif [[ "${CONTROLLER_FINAL_STEP}" == "400" ]]; then
+    echo "official_eval_steps=50,100,150,200,250,300,350,400"
+  else
+    echo "official_eval_steps=50,100,150,200,250,300,350,400,450"
   fi
   echo "official_eval_episodes=${EVAL_EPISODES}"
   echo "official_eval_temperature=0.2"
@@ -1006,7 +1012,7 @@ if [[ "${CONTINUOUS_STAGE_MODE}" == "1" && -z "${resume}" ]]; then
   exit 0
 fi
 
-for step in 50 100 150 200 250 300 350; do
+for step in 50 100 150 200 250 300 350 400 450; do
   if (( step > CONTROLLER_FINAL_STEP )); then
     continue
   fi
