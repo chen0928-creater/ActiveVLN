@@ -27,8 +27,9 @@ eta_task = sum(success-positive advantage^2) / sum(sampled policy tokens)
 lambda_scale = sqrt(max(0, 1 - (eta_current / eta_anchor)^2))
 ```
 
-普通task advantage始终完整保留，只把缺失的更新能量用原始V9 milestone
-advantage逐渐补齐。若task信号在80%置信度下恢复并连续满足已有
+普通task advantage始终完整保留，并随纯task信号缺口单调增加原始V9
+milestone advantage。这不是严格能量守恒等式，因为task和structural
+advantage不保证正交。若task信号在80%置信度下恢复并连续满足已有
 rollback_windows=3，则关闭补偿并刷新锚点。
 
 ## 严格边界
@@ -36,6 +37,8 @@ rollback_windows=3，则关闭补偿并刷新锚点。
 - 不读取613或任何验证指标；
 - 不设置固定step切换点；
 - 定向Main/Probe不能给控制器投票；
+- 控制器只读取结构信用加入前保存的`task_expand_numerator`，字段缺失时
+  fail-closed，绝不回退到combined `e_expand_numerator`；
 - 不做梯度snapshot、第二次backward、cosine gate或参数投影；
 - Frontier仍只使用task信号，结构信用不能改变自己的采样目标；
 - reward、PPO、RBS、Route-CVaR、预算、seed和官方613协议保持V6/V9不变；

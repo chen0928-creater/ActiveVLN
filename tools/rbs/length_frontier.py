@@ -1450,14 +1450,16 @@ class LengthFrontierController:
         is confidently better.  Two confidently degraded windows activate
         structural refinement; three recovered windows deactivate it.
 
-        Once active, the structural scale is the energy complement
+        Once active, the structural scale is a monotonic deficit response
 
         ``sqrt(max(0, 1 - (current / anchor) ** 2))``.
 
-        Thus the ordinary task advantage is never reduced, a small deficit
-        receives a small auxiliary contribution, and a collapsed task signal
-        approaches the already validated V9 objective.  This is a token-space
-        single-pass mixture, not a parameter-gradient projection.
+        This schedule is not an exact energy-conservation identity because
+        task and structural advantages need not be orthogonal.  The ordinary
+        task advantage is never reduced, a small deficit receives a small
+        auxiliary contribution, and a collapsed task signal approaches the
+        already validated V9 objective.  This is a token-space single-pass
+        mixture, not a parameter-gradient projection.
         """
 
         if self.sampling_mode != "moving_anchor_v6":
@@ -1468,6 +1470,14 @@ class LengthFrontierController:
         step = int(step)
         state = self.adaptive_structural_energy_state
         history = list(self.progressive_history)
+        # This controller must remain causally independent of the auxiliary
+        # signal it controls. ``e_expand_numerator`` is computed from the
+        # actor's combined task + structural advantage after refinement is
+        # enabled, whereas this tensor is copied before structural credit is
+        # added. Never fall back to the combined field: missing pure-task
+        # attribution must disable the decision rather than create a
+        # self-confirming feedback loop.
+        task_signal_key = "task_expand_numerator"
         if not history:
             report = {
                 "step": step,
@@ -1478,6 +1488,7 @@ class LengthFrontierController:
                 "decision": "waiting_for_reference_history",
                 "evidence_ready": False,
                 "reference_group_count": 0,
+                "task_signal_numerator_key": task_signal_key,
             }
             state["last_report"] = report
             return json.loads(json.dumps(report))
@@ -1518,11 +1529,11 @@ class LengthFrontierController:
             * (self.batch_size - self.max_frontier_slots)
         )
         signal_rows_complete = all(
-            "e_expand_numerator" in row
+            task_signal_key in row
             and "sampled_tokens" in row
-            and math.isfinite(float(row["e_expand_numerator"]))
+            and math.isfinite(float(row[task_signal_key]))
             and math.isfinite(float(row["sampled_tokens"]))
-            and float(row["e_expand_numerator"]) >= 0.0
+            and float(row[task_signal_key]) >= 0.0
             and float(row["sampled_tokens"]) > 0.0
             for row in reference_rows
         )
@@ -1540,10 +1551,10 @@ class LengthFrontierController:
                     "effective_groups": 0.0,
                     "numerator": 0.0,
                     "sampled_tokens": 0.0,
-                }
+            }
             weights = [max(1.0, float(row["sampled_tokens"])) for row in rows]
             values = [
-                max(0.0, float(row["e_expand_numerator"])) / weight
+                max(0.0, float(row[task_signal_key])) / weight
                 for row, weight in zip(rows, weights)
             ]
             weight_sum = sum(weights)
@@ -1568,7 +1579,7 @@ class LengthFrontierController:
                 "standard_error": standard_error,
                 "effective_groups": effective_groups,
                 "numerator": sum(
-                    max(0.0, float(row["e_expand_numerator"]))
+                    max(0.0, float(row[task_signal_key]))
                     for row in rows
                 ),
                 "sampled_tokens": weight_sum,
@@ -1737,6 +1748,7 @@ class LengthFrontierController:
             "evidence_ready": evidence_ready,
             "reference_group_count": len(reference_rows),
             "minimum_reference_groups": minimum_reference_groups,
+            "task_signal_numerator_key": task_signal_key,
             "counts": counts,
             **outcome,
             "task_efficiency": float(current["mean"]),

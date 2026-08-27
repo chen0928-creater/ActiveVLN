@@ -77,7 +77,15 @@ def _append_phase_step(controller, step, reference_ks):
         )
 
 
-def _append_energy_step(controller, step, efficiency):
+def _append_energy_step(
+    controller,
+    step,
+    task_efficiency,
+    *,
+    combined_efficiency=None,
+):
+    if combined_efficiency is None:
+        combined_efficiency = task_efficiency
     for index in range(6):
         controller.progressive_history.append(
             {
@@ -86,7 +94,8 @@ def _append_energy_step(controller, step, efficiency):
                 "frontier_role": "moving_reference_uniform",
                 "length_bin": index % 5,
                 "sampled_tokens": 100.0,
-                "e_expand_numerator": 100.0 * efficiency,
+                "e_expand_numerator": 100.0 * combined_efficiency,
+                "task_expand_numerator": 100.0 * task_efficiency,
             }
         )
     # Directed rows have an artificially huge signal but may not vote.
@@ -99,6 +108,7 @@ def _append_energy_step(controller, step, efficiency):
                 "length_bin": 4,
                 "sampled_tokens": 100.0,
                 "e_expand_numerator": 1000.0,
+                "task_expand_numerator": 1000.0,
             }
         )
 
@@ -133,16 +143,31 @@ def test_task_energy_deficit_is_continuous_and_reference_only():
     assert anchor["phase"] == "acquire"
     assert anchor["structural_scale"] == 0.0
     assert anchor["task_efficiency_anchor"] == pytest.approx(0.4)
+    assert anchor["task_signal_numerator_key"] == (
+        "task_expand_numerator"
+    )
 
     for step in range(51, 61):
-        _append_energy_step(controller, step, 0.2)
+        # Simulate auxiliary structural credit making the combined actor
+        # signal look excellent while the independent task signal declines.
+        _append_energy_step(
+            controller,
+            step,
+            0.2,
+            combined_efficiency=1.2,
+        )
     first = controller.update_adaptive_structural_energy(step=61)
     assert first["confidently_degraded"] is True
     assert first["decline_streak"] == 1
     assert first["structural_scale"] == 0.0
 
     for step in range(61, 71):
-        _append_energy_step(controller, step, 0.2)
+        _append_energy_step(
+            controller,
+            step,
+            0.2,
+            combined_efficiency=1.2,
+        )
     second = controller.update_adaptive_structural_energy(step=71)
     assert second["decision"] == (
         "activate_task_signal_deficit_compensation"
@@ -151,6 +176,44 @@ def test_task_energy_deficit_is_continuous_and_reference_only():
     assert 0.0 < second["structural_scale"] < 1.0
     assert second["task_efficiency"] == pytest.approx(0.32)
     assert second["structural_scale"] == pytest.approx(0.6)
+
+    # Even after refinement is active, a further increase in the combined
+    # signal cannot be mistaken for recovery of the pure task signal.
+    for step in range(71, 81):
+        _append_energy_step(
+            controller,
+            step,
+            0.2,
+            combined_efficiency=2.0,
+        )
+    third = controller.update_adaptive_structural_energy(step=81)
+    assert third["phase"] == "structural_refine"
+    assert third["task_efficiency"] == pytest.approx(0.28)
+    assert third["structural_scale"] == pytest.approx(
+        (1.0 - (0.28 / 0.4) ** 2) ** 0.5
+    )
+
+
+def test_task_energy_deficit_fails_closed_without_pure_task_signal():
+    controller = _phase_only_controller()
+    for step in range(1, 51):
+        for index in range(6):
+            controller.progressive_history.append(
+                {
+                    "step": step,
+                    "success_count": 2,
+                    "frontier_role": "moving_reference_uniform",
+                    "length_bin": index % 5,
+                    "sampled_tokens": 100.0,
+                    "e_expand_numerator": 1000.0,
+                }
+            )
+    report = controller.update_adaptive_structural_energy(step=51)
+    assert report["evidence_ready"] is False
+    assert report["task_efficiency_anchor"] == 0.0
+    assert controller.adaptive_structural_energy_state[
+        "task_efficiency_anchor"
+    ] is None
 
 
 def test_successful_positive_advantage_signal_and_k0_retry_isolation():
@@ -221,6 +284,55 @@ def test_successful_positive_advantage_signal_and_k0_retry_isolation():
         2.0,
         3.0,
     ]
+
+
+def test_frontier_observation_preserves_pre_structural_task_signal():
+    info_rows = []
+    for branch in range(4):
+        success = branch < 2
+        info_rows.append(
+            {
+                "initial_normal_episode_id": 701,
+                "initial_normal_group_success_count": 2,
+                "initial_normal_group_oracle_success_count": 2,
+                "initial_normal_branch_task_success": success,
+                "initial_normal_branch_oracle_success": success,
+                "initial_normal_length_bin": 3,
+                "initial_normal_frontier_role": "uniform",
+                "task_success": success,
+                "env_local_step": 3,
+                "replay_history_actions": [],
+            }
+        )
+    batch = SimpleNamespace(
+        batch={
+            "response_mask": torch.ones(4, 2),
+            # This is the actor signal after structural credit was added.
+            "advantages": torch.tensor(
+                [[5.0, 5.0], [5.0, 5.0], [-1.0, -1.0], [-1.0, -1.0]]
+            ),
+            # This copy was frozen before structural credit was added.
+            "task_trajectory_advantages": torch.tensor(
+                [[1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [-1.0, -1.0]]
+            ),
+            "structural_segment_advantages": torch.tensor(
+                [[4.0, 4.0], [4.0, 4.0], [0.0, 0.0], [0.0, 0.0]]
+            ),
+            "token_level_rewards": torch.zeros(4, 2),
+            "dynamic_resample_rounds": torch.zeros(4),
+            "total_sampled_policy_tokens": torch.full((4,), 2),
+            "discarded_simulator_actions": torch.zeros(4),
+        },
+        non_tensor_batch={"info": info_rows},
+    )
+    observation = _length_frontier_group_observations(
+        batch=batch,
+        expected_episode_ids=[701],
+        rollout_n=4,
+    )[0]
+    assert observation["e_expand_numerator"] == 100.0
+    assert observation["task_expand_numerator"] == 4.0
+    assert observation["structural_expand_numerator"] == 64.0
 
 
 def test_frontier_gradient_masks_partition_roles_and_amr_without_prefix():
