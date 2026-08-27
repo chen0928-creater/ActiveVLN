@@ -1,5 +1,6 @@
 from collections import defaultdict
 import hashlib
+import json
 import math
 import os
 import re
@@ -54,6 +55,71 @@ from verl.workers.agent.rbs_mask import assert_no_replay_prefix_loss
 from verl.trainer.ppo.causal_ract import make_branch_plan, make_rollout_seed
 
 
+def _closed_loop_decision_trace(info, episode_id):
+    """Compact the initial rollout into exact decision-attribution rows.
+
+    Retry/AMR can replace a 0/4 group's tensors later in this function. The
+    sentinel must reason about the original four closed-loop branches, so the
+    summary is frozen before any replacement and carries only hashes/actions,
+    not images or full observations.
+    """
+
+    trajectory = list(info.get("gen_traj") or [])
+    rows = []
+    for turn_index, turn in enumerate(trajectory):
+        if not isinstance(turn, dict):
+            continue
+        if turn_index == 0:
+            replay_trace = list(info.get("replay_trace") or [])
+            if replay_trace:
+                signature = replay_trace[-1]
+                required = (
+                    "state_key",
+                    "rgb_sha256",
+                    "model_observation_sha256",
+                )
+                canonical = (
+                    json.dumps(
+                        signature, sort_keys=True, separators=(",", ":")
+                    )
+                    if isinstance(signature, dict)
+                    and all(signature.get(name) for name in required)
+                    else None
+                )
+            else:
+                canonical = f"deterministic_normal_root:{int(episode_id)}"
+        else:
+            previous = trajectory[turn_index - 1]
+            signature = (
+                previous.get("physical_state_signature")
+                if isinstance(previous, dict)
+                else None
+            )
+            required = ("state_key", "rgb_sha256", "model_observation_sha256")
+            if not isinstance(signature, dict) or any(
+                not signature.get(name) for name in required
+            ):
+                canonical = None
+            else:
+                canonical = json.dumps(
+                    signature, sort_keys=True, separators=(",", ":")
+                )
+        rows.append(
+            {
+                "turn_index": int(turn_index),
+                "signature_sha256": (
+                    None
+                    if canonical is None
+                    else hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                ),
+                "action_chunk": " ".join(
+                    str(turn.get("response", "")).strip().lower().split()
+                ),
+            }
+        )
+    return rows
+
+
 def _ract_model_context_sha256(
     vllm_input, running_state, model_mm_input=None
 ) -> str:
@@ -87,6 +153,34 @@ def _ract_model_context_sha256(
 
 _ONLINE_RBS_BUFFERS = {}
 _AMR_BUFFERS = {}
+
+
+def _response_policy_action_spans(action_mask, prompt_length: int) -> list[dict]:
+    """Return exact contiguous actor-token spans relative to the response.
+
+    Multi-turn observations and every replay-prefix token have mask zero, so
+    contiguous non-zero runs are the policy's generated decision chunks.  The
+    resulting coordinates align directly with ``advantages`` and
+    ``loss_mask[:, -response_length:]``.
+    """
+
+    response_mask = action_mask[int(prompt_length):].detach().to("cpu").bool()
+    spans = []
+    start = None
+    for offset, is_actor in enumerate(response_mask.tolist() + [False]):
+        if is_actor and start is None:
+            start = offset
+        elif not is_actor and start is not None:
+            spans.append(
+                {
+                    "turn_index": int(len(spans)),
+                    "start": int(start),
+                    "end": int(offset),
+                    "tokens": int(offset - start),
+                }
+            )
+            start = None
+    return spans
 
 
 def _online_rbs_rank_and_world() -> tuple[int, int]:
@@ -3010,6 +3104,19 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         str(prompts[group_idx].non_tensor_batch.get("frontier_role", "uniform"))
         for group_idx in range(batch_size)
     ]
+    initial_closed_loop_trace_list = [
+        (
+            _closed_loop_decision_trace(
+                info,
+                initial_episode_ids[row_index // int(sampling_params.n)],
+            )
+            if initial_frontier_roles[
+                row_index // int(sampling_params.n)
+            ] == "moving_retention"
+            else []
+        )
+        for row_index, info in enumerate(info_list)
+    ]
     initial_scene_ids = [
         str(prompts[group_idx].non_tensor_batch.get("scene_id", ""))
         for group_idx in range(batch_size)
@@ -4435,7 +4542,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             ds_info_list = []
             ds_episode_len = []
             ds_ract_seed_traces = []
-            
+
             for i in range(len(groups_need_resample)):
                 for _ in range(sampling_params.n):
                     ds_vllm_input_list.append(deepcopy(ds_vllm_inputs[i]))
@@ -4452,10 +4559,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                     ds_task_success_list.append(False)
                     ds_info_list.append({})
                     ds_ract_seed_traces.append([])
-        
+
                     n_history_actions = len(ds_prompts[i].non_tensor_batch.get('history_actions'))
                     ds_episode_len.append(n_history_actions)
-                
+
             # handle gt actions
             for idx, obs in enumerate(ds_observations):
                 assert 'prompt_token_ids_vllm' in obs.keys() and 'prompt_token_ids_model' in obs.keys()
@@ -4468,15 +4575,15 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                     assert False
 
                 ds_vllm_input_list[idx]['prompt_token_ids'] = _concat_vllm_input(
-                    ds_vllm_input_list[idx]['prompt_token_ids'], 
+                    ds_vllm_input_list[idx]['prompt_token_ids'],
                     obs_token_ids_vllm,
                     tokenizer=tokenizer,
                 )
-                
+
                 ds_running_states[idx] = torch.cat([ds_running_states[idx], obs_token_ids_model])
                 obs_reward = torch.zeros(len(obs_token_ids_model), dtype=torch.float, device=ds_reward_tensor_list[idx].device)
                 ds_reward_tensor_list[idx] = torch.cat([ds_reward_tensor_list[idx], obs_reward], dim=-1)
-               
+
                 if not config.agent.get('unmask_gt_actions', False):
                     obs_mask = torch.zeros(len(obs_token_ids_model), dtype=torch.int64, device=ds_running_action_masks[idx].device)
                     ds_running_action_masks[idx] = torch.cat([ds_running_action_masks[idx], obs_mask])
@@ -5100,6 +5207,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     
     for idx, info in enumerate(info_list):
         initial_group_idx = idx // int(sampling_params.n)
+        policy_action_spans = _response_policy_action_spans(
+            running_action_masks[idx],
+            int(config.prompt_length),
+        )
         info_list[idx] = {
             **info,
             "initial_normal_episode_id": initial_episode_ids[
@@ -5129,6 +5240,9 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "initial_normal_scene_id": initial_scene_ids[
                 initial_group_idx
             ],
+            "initial_normal_closed_loop_trace": deepcopy(
+                initial_closed_loop_trace_list[idx]
+            ),
             "amr_attempt": deepcopy(
                 amr_attempt_records.get(initial_group_idx)
             ),
@@ -5190,6 +5304,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "replay_prefix_tokens": replay_prefix_token_count_list[idx],
             "sampled_policy_tokens": sampled_policy_token_count_list[idx],
             "policy_loss_tokens": policy_loss_token_count_list[idx],
+            "policy_action_token_spans": policy_action_spans,
             "total_sampled_policy_tokens": total_sampled_policy_token_count_list[idx],
             "discarded_sampling_policy_tokens": discarded_sampling_policy_tokens_list[idx],
             "dynamic_resample_rounds": dynamic_resample_rounds_list[idx],
@@ -5959,6 +6074,7 @@ class ParallelVlnceEnv:
             turn_budget = int(turn_budget)
             recovery_cfg = self.config.get("recovery_sampling", {})
             rbs_cfg = self.config.get("rbs", {})
+            structural_cfg = self.config.get("structural_milestone", {})
             recovery_strategy = str(recovery_cfg.get("strategy", "legacy")).lower()
             sgca_cfg = self.config.get("sgca", {})
             sgca_state_prompt_cfg = sgca_cfg.get("state_prompt", {})
@@ -6069,6 +6185,33 @@ class ParallelVlnceEnv:
                         or self.config.get("causal_ract", {}).get(
                             "enable", False
                         )
+                    ),
+                    enable_structural_milestones=bool(
+                        structural_cfg.get("enable", False)
+                    ),
+                    structural_resample_spacing_m=float(
+                        structural_cfg.get("resample_spacing_m", 0.25)
+                    ),
+                    structural_turn_lookaround_m=float(
+                        structural_cfg.get("turn_lookaround_m", 0.75)
+                    ),
+                    structural_turn_threshold_deg=float(
+                        structural_cfg.get("turn_threshold_deg", 35.0)
+                    ),
+                    structural_post_turn_offset_m=float(
+                        structural_cfg.get("post_turn_offset_m", 0.625)
+                    ),
+                    structural_min_spacing_m=float(
+                        structural_cfg.get("min_spacing_m", 1.5)
+                    ),
+                    structural_max_spacing_m=float(
+                        structural_cfg.get("max_spacing_m", 4.0)
+                    ),
+                    structural_reach_radius_m=float(
+                        structural_cfg.get("reach_radius_m", 1.0)
+                    ),
+                    structural_goal_radius_m=float(
+                        structural_cfg.get("goal_radius_m", 3.0)
                     ),
                     strict_budget_enforcement=bool(
                         rbs_cfg.get("enable", False)

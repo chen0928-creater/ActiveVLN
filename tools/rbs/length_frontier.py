@@ -163,6 +163,9 @@ class LengthFrontierController:
         constrained_reserved_amr_slots: int = 1,
         uplift_min_relative_gain: float = 0.05,
         uplift_deploy_probability: float = 0.80,
+        moving_structural_signal: bool = False,
+        moving_challenger_gate: bool = False,
+        moving_task_primary_signal: bool = False,
         expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
     ) -> None:
         if int(batch_size) != 8:
@@ -353,6 +356,22 @@ class LengthFrontierController:
         self.uplift_deploy_probability = float(
             uplift_deploy_probability
         )
+        self.moving_structural_signal = bool(moving_structural_signal)
+        self.moving_challenger_gate = bool(moving_challenger_gate)
+        self.moving_task_primary_signal = bool(moving_task_primary_signal)
+        if self.moving_structural_signal and self.moving_task_primary_signal:
+            raise ValueError(
+                "moving structural and task-primary signals are mutually exclusive"
+            )
+        if (
+            self.moving_structural_signal
+            or self.moving_challenger_gate
+            or self.moving_task_primary_signal
+        ) and self.sampling_mode != "moving_anchor_v6":
+            raise ValueError(
+                "moving structural/challenger controls require "
+                "sampling_mode=moving_anchor_v6"
+            )
         if self.progressive_history_steps < self.controller_period:
             raise ValueError(
                 "progressive history must cover at least one controller period"
@@ -475,6 +494,51 @@ class LengthFrontierController:
 
         self.alpha = [[1.0] * 5 for _ in range(5)]
         self.frontier_slots = self.min_frontier_slots
+        # A closed-loop retention request is issued only from training
+        # successful-route memory.  It replaces the optional Probe for one
+        # batch and is checkpointed so an interruption cannot silently change
+        # which historical capability is rehearsed next.
+        self.pending_retention_request: dict[str, Any] | None = None
+        self.retention_request_history: list[dict[str, Any]] = []
+        self.consolidation_signal_state: dict[str, Any] = {
+            "learned_regression_probability": 0.0,
+            "comparable_checks": 0,
+            "effective_window": 0,
+            "recent_regression_mass": 0.0,
+        }
+        # Training-objective lifecycle state.  It is deliberately colocated
+        # with the episode sampler because ``progressive_history`` contains
+        # the uncontaminated Uniform/reference outcomes used by the decision,
+        # and this state is already checkpointed atomically with queue/RNG
+        # state.  Merely constructing the controller does not activate the
+        # phase logic; named launchers must call
+        # ``update_adaptive_structural_phase`` explicitly.
+        self.adaptive_structural_phase_state: dict[str, Any] = {
+            "phase": "acquire",
+            "readiness_streak": 0,
+            "rollback_streak": 0,
+            "last_evaluated_observation_step": 0,
+            "last_transition_step": 0,
+            "cooldown_until": -1,
+            "last_report": None,
+            "history": [],
+        }
+        # V14 uses the same uncontaminated reference rows, but reacts to the
+        # quantity that actually collapsed during the V6 mid-training
+        # plateau: successful positive task-update energy per sampled token.
+        # The first complete high-signal window is the online baseline; no
+        # validation score or fixed optimizer step enters this state.
+        self.adaptive_structural_energy_state: dict[str, Any] = {
+            "phase": "acquire",
+            "decline_streak": 0,
+            "recovery_streak": 0,
+            "last_evaluated_observation_step": 0,
+            "last_transition_step": 0,
+            "cooldown_until": -1,
+            "task_efficiency_anchor": None,
+            "last_report": None,
+            "history": [],
+        }
         self.bin_visit_counts = [0] * 5
         self.frontier_visit_counts = [0] * 5
         self.bin_cycles = [0] * 5
@@ -654,7 +718,54 @@ class LengthFrontierController:
                     "max_frontier_slots": 2,
                 }
             )
+            # Omit disabled V10 keys so historical V6/V9 checkpoints retain
+            # byte-for-byte configuration compatibility on resume.
+            if (
+                self.moving_structural_signal
+                or self.moving_challenger_gate
+                or self.moving_task_primary_signal
+            ):
+                config.update(
+                    {
+                        "moving_structural_signal": (
+                            self.moving_structural_signal
+                        ),
+                        "moving_challenger_gate": (
+                            self.moving_challenger_gate
+                        ),
+                        "moving_task_primary_signal": (
+                            self.moving_task_primary_signal
+                        ),
+                        "signal": (
+                            "task_success_positive_task_advantage_energy_"
+                            "per_simulator_action_and_sampled_token"
+                            if self.moving_task_primary_signal
+                            else
+                            "task_success_expansion_plus_positive_"
+                            "structural_advantage_energy_per_simulator_"
+                            "action_and_sampled_token"
+                        ),
+                        "transition_rule": (
+                            "task_maturity_or_realized_safe_challenger"
+                        ),
+                        "probe_safety": (
+                            "same_bin_uniform_relative_realized_efficiency"
+                        ),
+                    }
+                )
         return config
+
+    def _frontier_signal_numerator(
+        self, observation: Mapping[str, Any]
+    ) -> float:
+        key = (
+            "frontier_acquisition_numerator"
+            if self.moving_structural_signal
+            else "task_expand_numerator"
+            if self.moving_task_primary_signal
+            else "e_expand_numerator"
+        )
+        return max(0.0, float(observation.get(key, 0.0)))
 
     def _bootstrap_interval(
         self,
@@ -735,8 +846,8 @@ class LengthFrontierController:
             else:
                 category = "coverage"
             totals[category]["groups"] += 1
-            totals[category]["numerator"] += float(
-                observation.get("e_expand_numerator", 0.0)
+            totals[category]["numerator"] += (
+                self._frontier_signal_numerator(observation)
             )
             totals[category]["tokens"] += float(
                 observation.get("sampled_tokens", 0.0)
@@ -1106,6 +1217,560 @@ class LengthFrontierController:
         role = str(role)
         return role == "uniform" or role == "moving_reference_uniform"
 
+    def update_adaptive_structural_phase(self, *, step: int) -> dict[str, Any]:
+        """Select V6 acquisition or V9 structural refinement from train data.
+
+        The decision uses only recent Uniform/reference groups.  Directed
+        Main/Probe rows cannot vote to activate their own auxiliary objective,
+        and validation metrics are never consulted.
+
+        Each reference group contributes ``-1`` for task-acquisition outcomes
+        K in {1,2}, ``+1`` for task-mature outcomes K in {3,4}, and ``0`` for
+        K=0.  A one-sided normal approximation estimates
+        ``P(mature_share >= acquisition_share)``.  Structural refinement is
+        allowed only after task-acquisition dominance can no longer be
+        established at the controller's existing confidence level, for the
+        existing promotion-window count.  The longer existing rollback
+        hysteresis restores exact V6 acquisition if that evidence disappears.
+
+        No new dataset-specific step, reward coefficient, or validation
+        threshold is introduced.  History length, confidence, promotion,
+        rollback, and cooldown reuse the already checkpointed moving-frontier
+        controller settings.
+        """
+
+        if self.sampling_mode != "moving_anchor_v6":
+            raise RuntimeError(
+                "adaptive structural phase requires moving_anchor_v6 reference roles"
+            )
+        step = int(step)
+        state = self.adaptive_structural_phase_state
+        history = list(self.progressive_history)
+        if not history:
+            report = {
+                "step": step,
+                "phase": str(state["phase"]),
+                "active": False,
+                "controlled": False,
+                "decision": "waiting_for_reference_history",
+                "evidence_ready": False,
+                "reference_group_count": 0,
+            }
+            state["last_report"] = report
+            return json.loads(json.dumps(report))
+
+        latest_observed_step = max(int(row["step"]) for row in history)
+        last_evaluated = int(state["last_evaluated_observation_step"])
+        previous_report = state.get("last_report")
+        if (
+            previous_report is not None
+            and latest_observed_step - last_evaluated < self.controller_period
+        ):
+            return json.loads(json.dumps(previous_report))
+
+        first_observed_step = max(
+            1, latest_observed_step - self.progressive_history_steps + 1
+        )
+        reference_rows = [
+            row
+            for row in history
+            if int(row["step"]) >= first_observed_step
+            and self._is_moving_reference_role(
+                row.get("frontier_role", "")
+            )
+        ]
+        observed_steps = {
+            int(row["step"])
+            for row in reference_rows
+        }
+        counts = [0] * 5
+        for row in reference_rows:
+            success_count = int(row["success_count"])
+            if not 0 <= success_count <= 4:
+                raise RuntimeError(
+                    "adaptive structural phase observed invalid K: "
+                    f"{success_count}"
+                )
+            counts[success_count] += 1
+
+        reference_group_count = len(reference_rows)
+        minimum_reference_groups = (
+            self.progressive_history_steps
+            * (self.batch_size - self.max_frontier_slots)
+        )
+        evidence_ready = bool(
+            len(observed_steps) >= self.progressive_history_steps
+            and reference_group_count >= minimum_reference_groups
+            and sum(counts[1:]) > 0
+        )
+        acquisition_count = counts[1] + counts[2]
+        mature_count = counts[3] + counts[4]
+        acquisition_share = acquisition_count / max(1, reference_group_count)
+        mature_share = mature_count / max(1, reference_group_count)
+
+        # z=+1 means mature, z=-1 means acquisition, and z=0 means K=0.
+        # This is the paired multinomial contrast C-A, not two independent
+        # binomial estimates.
+        contrast_values = [
+            (
+                1.0
+                if int(row["success_count"]) in {3, 4}
+                else -1.0
+                if int(row["success_count"]) in {1, 2}
+                else 0.0
+            )
+            for row in reference_rows
+        ]
+        contrast_mean = (
+            sum(contrast_values) / max(1, len(contrast_values))
+        )
+        if len(contrast_values) > 1:
+            contrast_variance = sum(
+                (value - contrast_mean) ** 2
+                for value in contrast_values
+            ) / (len(contrast_values) - 1)
+            contrast_se = math.sqrt(
+                contrast_variance / len(contrast_values)
+            )
+        else:
+            contrast_se = 0.0
+        if contrast_se > 0.0:
+            probability_mature_ge_acquisition = 0.5 * (
+                1.0
+                + math.erf(
+                    contrast_mean / contrast_se / math.sqrt(2.0)
+                )
+            )
+        elif contrast_mean > 0.0:
+            probability_mature_ge_acquisition = 1.0
+        elif contrast_mean < 0.0:
+            probability_mature_ge_acquisition = 0.0
+        else:
+            probability_mature_ge_acquisition = 0.5
+
+        # ``posterior_direction_trigger`` is already the controller's
+        # confidence requirement (0.80 in the frozen protocol).  Here the
+        # complementary tail asks whether acquisition dominance has ceased to
+        # be statistically reliable, rather than inventing a length- or
+        # step-specific switch threshold.
+        readiness_probability_floor = 1.0 - self.posterior_direction_trigger
+        refinement_ready = bool(
+            evidence_ready
+            and probability_mature_ge_acquisition
+            >= readiness_probability_floor
+        )
+
+        old_phase = str(state["phase"])
+        decision = "hold_" + old_phase
+        controlled = True
+        if old_phase == "acquire":
+            state["readiness_streak"] = (
+                int(state["readiness_streak"]) + 1
+                if refinement_ready
+                else 0
+            )
+            state["rollback_streak"] = 0
+            if (
+                int(state["readiness_streak"])
+                >= self.progressive_promotion_windows
+                and step >= int(state["cooldown_until"])
+            ):
+                state["phase"] = "structural_refine"
+                state["readiness_streak"] = 0
+                state["last_transition_step"] = step
+                state["cooldown_until"] = (
+                    step + self.progressive_cooldown_steps
+                )
+                decision = "promote_to_structural_refine"
+        elif old_phase == "structural_refine":
+            state["rollback_streak"] = (
+                0
+                if refinement_ready
+                else int(state["rollback_streak"]) + 1
+            )
+            state["readiness_streak"] = 0
+            if (
+                int(state["rollback_streak"])
+                >= self.progressive_rollback_windows
+                and step >= int(state["cooldown_until"])
+            ):
+                state["phase"] = "acquire"
+                state["rollback_streak"] = 0
+                state["last_transition_step"] = step
+                state["cooldown_until"] = (
+                    step + self.progressive_cooldown_steps
+                )
+                decision = "rollback_to_acquire"
+        else:
+            raise RuntimeError(
+                f"invalid adaptive structural phase: {old_phase!r}"
+            )
+
+        state["last_evaluated_observation_step"] = latest_observed_step
+        metrics = outcome_metrics(counts)
+        report = {
+            "step": step,
+            "latest_observed_step": latest_observed_step,
+            "window_first_step": first_observed_step,
+            "phase": str(state["phase"]),
+            "active": str(state["phase"]) == "structural_refine",
+            "controlled": controlled,
+            "decision": decision,
+            "evidence_ready": evidence_ready,
+            "reference_group_count": reference_group_count,
+            "minimum_reference_groups": minimum_reference_groups,
+            "counts": counts,
+            **metrics,
+            "acquisition_share": acquisition_share,
+            "mature_share": mature_share,
+            "mature_minus_acquisition": contrast_mean,
+            "contrast_standard_error": contrast_se,
+            "probability_mature_ge_acquisition": (
+                probability_mature_ge_acquisition
+            ),
+            "readiness_probability_floor": readiness_probability_floor,
+            "refinement_ready": refinement_ready,
+            "readiness_streak": int(state["readiness_streak"]),
+            "rollback_streak": int(state["rollback_streak"]),
+            "last_transition_step": int(state["last_transition_step"]),
+            "cooldown_until": int(state["cooldown_until"]),
+        }
+        state["last_report"] = json.loads(json.dumps(report))
+        state["history"].append(json.loads(json.dumps(report)))
+        state["history"] = state["history"][-200:]
+        return json.loads(json.dumps(report))
+
+    def update_adaptive_structural_energy(self, *, step: int) -> dict[str, Any]:
+        """Continuously fill a measured task-signal deficit with V9 credit.
+
+        Only recent Uniform/reference initial groups are eligible.  Their
+        successful-positive advantage-square numerator is divided by the
+        *actual sampled policy tokens*.  The first complete window becomes a
+        task-acquisition anchor and may move upward only when a later window
+        is confidently better.  Two confidently degraded windows activate
+        structural refinement; three recovered windows deactivate it.
+
+        Once active, the structural scale is the energy complement
+
+        ``sqrt(max(0, 1 - (current / anchor) ** 2))``.
+
+        Thus the ordinary task advantage is never reduced, a small deficit
+        receives a small auxiliary contribution, and a collapsed task signal
+        approaches the already validated V9 objective.  This is a token-space
+        single-pass mixture, not a parameter-gradient projection.
+        """
+
+        if self.sampling_mode != "moving_anchor_v6":
+            raise RuntimeError(
+                "adaptive structural energy requires moving_anchor_v6 "
+                "reference roles"
+            )
+        step = int(step)
+        state = self.adaptive_structural_energy_state
+        history = list(self.progressive_history)
+        if not history:
+            report = {
+                "step": step,
+                "phase": str(state["phase"]),
+                "active": False,
+                "structural_scale": 0.0,
+                "controlled": False,
+                "decision": "waiting_for_reference_history",
+                "evidence_ready": False,
+                "reference_group_count": 0,
+            }
+            state["last_report"] = report
+            return json.loads(json.dumps(report))
+
+        latest_observed_step = max(int(row["step"]) for row in history)
+        last_evaluated = int(state["last_evaluated_observation_step"])
+        previous_report = state.get("last_report")
+        if (
+            previous_report is not None
+            and latest_observed_step - last_evaluated < self.controller_period
+        ):
+            return json.loads(json.dumps(previous_report))
+
+        first_observed_step = max(
+            1, latest_observed_step - self.progressive_history_steps + 1
+        )
+        reference_rows = [
+            row
+            for row in history
+            if int(row["step"]) >= first_observed_step
+            and self._is_moving_reference_role(
+                row.get("frontier_role", "")
+            )
+        ]
+        observed_steps = {int(row["step"]) for row in reference_rows}
+        counts = [0] * 5
+        for row in reference_rows:
+            success_count = int(row["success_count"])
+            if not 0 <= success_count <= 4:
+                raise RuntimeError(
+                    "adaptive structural energy observed invalid K: "
+                    f"{success_count}"
+                )
+            counts[success_count] += 1
+
+        minimum_reference_groups = (
+            self.progressive_history_steps
+            * (self.batch_size - self.max_frontier_slots)
+        )
+        signal_rows_complete = all(
+            "e_expand_numerator" in row
+            and "sampled_tokens" in row
+            and math.isfinite(float(row["e_expand_numerator"]))
+            and math.isfinite(float(row["sampled_tokens"]))
+            and float(row["e_expand_numerator"]) >= 0.0
+            and float(row["sampled_tokens"]) > 0.0
+            for row in reference_rows
+        )
+        evidence_ready = bool(
+            len(observed_steps) >= self.progressive_history_steps
+            and len(reference_rows) >= minimum_reference_groups
+            and signal_rows_complete
+        )
+
+        def weighted_efficiency(rows: list[Mapping[str, Any]]) -> dict[str, float]:
+            if not rows:
+                return {
+                    "mean": 0.0,
+                    "standard_error": 0.0,
+                    "effective_groups": 0.0,
+                    "numerator": 0.0,
+                    "sampled_tokens": 0.0,
+                }
+            weights = [max(1.0, float(row["sampled_tokens"])) for row in rows]
+            values = [
+                max(0.0, float(row["e_expand_numerator"])) / weight
+                for row, weight in zip(rows, weights)
+            ]
+            weight_sum = sum(weights)
+            weight_square_sum = sum(weight * weight for weight in weights)
+            mean = sum(
+                weight * value for weight, value in zip(weights, values)
+            ) / weight_sum
+            effective_groups = weight_sum * weight_sum / max(
+                weight_square_sum, 1.0
+            )
+            variance = sum(
+                weight * (value - mean) ** 2
+                for weight, value in zip(weights, values)
+            ) / weight_sum
+            if effective_groups > 1.0:
+                variance *= effective_groups / (effective_groups - 1.0)
+            standard_error = math.sqrt(
+                max(0.0, variance) / max(1.0, effective_groups)
+            )
+            return {
+                "mean": mean,
+                "standard_error": standard_error,
+                "effective_groups": effective_groups,
+                "numerator": sum(
+                    max(0.0, float(row["e_expand_numerator"]))
+                    for row in rows
+                ),
+                "sampled_tokens": weight_sum,
+            }
+
+        current = weighted_efficiency(reference_rows) if evidence_ready else {
+            "mean": 0.0,
+            "standard_error": 0.0,
+            "effective_groups": 0.0,
+            "numerator": 0.0,
+            "sampled_tokens": 0.0,
+        }
+        anchor = state.get("task_efficiency_anchor")
+        decision = "waiting_for_complete_reference_window"
+        decline_probability = 0.0
+        improvement_probability = 0.0
+        if evidence_ready and anchor is None:
+            anchor = {
+                **current,
+                "observation_step": latest_observed_step,
+            }
+            state["task_efficiency_anchor"] = dict(anchor)
+            decision = "initialize_task_efficiency_anchor"
+        elif evidence_ready and anchor is not None:
+            difference_se = math.sqrt(
+                float(anchor["standard_error"]) ** 2
+                + float(current["standard_error"]) ** 2
+            )
+            difference = float(anchor["mean"]) - float(current["mean"])
+            if difference_se > 0.0:
+                decline_probability = 0.5 * (
+                    1.0
+                    + math.erf(
+                        difference / difference_se / math.sqrt(2.0)
+                    )
+                )
+            elif difference > 0.0:
+                decline_probability = 1.0
+            elif difference < 0.0:
+                decline_probability = 0.0
+            else:
+                decline_probability = 0.5
+            improvement_probability = 1.0 - decline_probability
+            decision = "hold_" + str(state["phase"])
+
+        confidence = self.posterior_direction_trigger
+        confidently_degraded = bool(
+            evidence_ready
+            and anchor is not None
+            and float(current["mean"]) < float(anchor["mean"])
+            and decline_probability >= confidence
+        )
+        confidently_improved = bool(
+            evidence_ready
+            and anchor is not None
+            and float(current["mean"]) > float(anchor["mean"])
+            and improvement_probability >= confidence
+        )
+
+        old_phase = str(state["phase"])
+        if old_phase == "acquire":
+            if confidently_improved:
+                anchor = {
+                    **current,
+                    "observation_step": latest_observed_step,
+                }
+                state["task_efficiency_anchor"] = dict(anchor)
+                state["decline_streak"] = 0
+                decision = "raise_task_efficiency_anchor"
+            else:
+                # A barely-passing posterior must not count the same as a
+                # near-certain collapse.  Each controller window contributes
+                # confidence mass in [0,1]; the existing promotion-window
+                # budget is therefore reached by two certain windows or more
+                # weaker-but-consistent windows. Any contradictory window
+                # resets the evidence and rejects transient early dips.
+                decline_mass = (
+                    max(0.0, 2.0 * decline_probability - 1.0)
+                    if confidently_degraded
+                    else 0.0
+                )
+                state["decline_streak"] = (
+                    float(state["decline_streak"]) + decline_mass
+                    if decline_mass > 0.0
+                    else 0.0
+                )
+            state["recovery_streak"] = 0
+            if (
+                float(state["decline_streak"])
+                >= self.progressive_promotion_windows
+                and step >= int(state["cooldown_until"])
+            ):
+                state["phase"] = "structural_refine"
+                state["decline_streak"] = 0
+                state["last_transition_step"] = step
+                state["cooldown_until"] = (
+                    step + self.progressive_cooldown_steps
+                )
+                decision = "activate_task_signal_deficit_compensation"
+        elif old_phase == "structural_refine":
+            recovered = bool(
+                evidence_ready
+                and anchor is not None
+                and improvement_probability >= confidence
+            )
+            recovery_mass = (
+                max(0.0, 2.0 * improvement_probability - 1.0)
+                if recovered
+                else 0.0
+            )
+            state["recovery_streak"] = (
+                float(state["recovery_streak"]) + recovery_mass
+                if recovery_mass > 0.0
+                else 0.0
+            )
+            state["decline_streak"] = 0
+            if (
+                float(state["recovery_streak"])
+                >= self.progressive_rollback_windows
+                and step >= int(state["cooldown_until"])
+            ):
+                state["phase"] = "acquire"
+                state["recovery_streak"] = 0
+                state["last_transition_step"] = step
+                state["cooldown_until"] = (
+                    step + self.progressive_cooldown_steps
+                )
+                anchor = {
+                    **current,
+                    "observation_step": latest_observed_step,
+                }
+                state["task_efficiency_anchor"] = dict(anchor)
+                decision = "deactivate_after_task_signal_recovery"
+        else:
+            raise RuntimeError(
+                f"invalid adaptive structural energy phase: {old_phase!r}"
+            )
+
+        structural_scale = 0.0
+        anchor = state.get("task_efficiency_anchor")
+        if (
+            str(state["phase"]) == "structural_refine"
+            and evidence_ready
+            and anchor is not None
+            and float(anchor["mean"]) > 0.0
+        ):
+            retained_fraction = min(
+                1.0,
+                max(0.0, float(current["mean"]) / float(anchor["mean"])),
+            )
+            structural_scale = math.sqrt(
+                max(0.0, 1.0 - retained_fraction * retained_fraction)
+            )
+
+        state["last_evaluated_observation_step"] = latest_observed_step
+        outcome = outcome_metrics(counts)
+        report = {
+            "step": step,
+            "latest_observed_step": latest_observed_step,
+            "window_first_step": first_observed_step,
+            "phase": str(state["phase"]),
+            "active": structural_scale > 0.0,
+            "structural_scale": structural_scale,
+            "controlled": True,
+            "decision": decision,
+            "evidence_ready": evidence_ready,
+            "reference_group_count": len(reference_rows),
+            "minimum_reference_groups": minimum_reference_groups,
+            "counts": counts,
+            **outcome,
+            "task_efficiency": float(current["mean"]),
+            "task_efficiency_standard_error": float(
+                current["standard_error"]
+            ),
+            "task_efficiency_effective_groups": float(
+                current["effective_groups"]
+            ),
+            "task_efficiency_anchor": (
+                0.0 if anchor is None else float(anchor["mean"])
+            ),
+            "task_efficiency_anchor_standard_error": (
+                0.0
+                if anchor is None
+                else float(anchor["standard_error"])
+            ),
+            "task_efficiency_anchor_observation_step": (
+                0 if anchor is None else int(anchor["observation_step"])
+            ),
+            "decline_probability": decline_probability,
+            "improvement_probability": improvement_probability,
+            "confidently_degraded": confidently_degraded,
+            "confidently_improved": confidently_improved,
+            "decline_streak": float(state["decline_streak"]),
+            "recovery_streak": float(state["recovery_streak"]),
+            "last_transition_step": int(state["last_transition_step"]),
+            "cooldown_until": int(state["cooldown_until"]),
+        }
+        state["last_report"] = json.loads(json.dumps(report))
+        state["history"].append(json.loads(json.dumps(report)))
+        state["history"] = state["history"][-200:]
+        return json.loads(json.dumps(report))
+
     def _uplift_bin_statistics(self) -> list[dict[str, Any]]:
         """Compare each natural Uniform bucket with the marginal Uniform arm.
 
@@ -1274,27 +1939,28 @@ class LengthFrontierController:
         """
 
         reference_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        main_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
+        probe_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
         all_by_bin: list[list[dict[str, Any]]] = [[] for _ in range(5)]
         for observation in self.progressive_history:
             length_bin = int(observation["length_bin"])
             all_by_bin[length_bin].append(observation)
-            if self._is_moving_reference_role(
-                observation.get("frontier_role", "")
-            ):
+            role = str(observation.get("frontier_role", ""))
+            if self._is_moving_reference_role(role):
                 reference_by_bin[length_bin].append(observation)
+            elif role == "moving_frontier_main":
+                main_by_bin[length_bin].append(observation)
+            elif role == "moving_frontier_probe":
+                probe_by_bin[length_bin].append(observation)
 
-        rows: list[dict[str, Any]] = []
-        for length_bin, observations in enumerate(reference_by_bin):
-            counts = [0] * 5
+        def efficiency_values(
+            observations: Sequence[Mapping[str, Any]],
+        ) -> tuple[list[float], list[float], list[float]]:
             joint_values: list[float] = []
             sim_values: list[float] = []
             token_values: list[float] = []
             for observation in observations:
-                counts[int(observation["success_count"])] += 1
-                numerator = max(
-                    0.0,
-                    float(observation.get("e_expand_numerator", 0.0)),
-                )
+                numerator = self._frontier_signal_numerator(observation)
                 sim_cost = max(
                     1.0, float(observation.get("simulator_actions", 0.0))
                 )
@@ -1308,6 +1974,22 @@ class LengthFrontierController:
                 joint_values.append(
                     math.sqrt(sim_efficiency * token_efficiency)
                 )
+            return joint_values, sim_values, token_values
+
+        rows: list[dict[str, Any]] = []
+        for length_bin, observations in enumerate(reference_by_bin):
+            counts = [0] * 5
+            for observation in observations:
+                counts[int(observation["success_count"])] += 1
+            joint_values, sim_values, token_values = efficiency_values(
+                observations
+            )
+            main_joint_values, _, _ = efficiency_values(
+                main_by_bin[length_bin]
+            )
+            probe_joint_values, _, _ = efficiency_values(
+                probe_by_bin[length_bin]
+            )
             joint_lcb, joint_ucb = self._bootstrap_interval(
                 joint_values, rng=self.frontier_rng
             )
@@ -1339,6 +2021,12 @@ class LengthFrontierController:
                     "directed_group_count": (
                         len(all_by_bin[length_bin]) - group_count
                     ),
+                    "main_group_count": len(main_joint_values),
+                    "probe_group_count": len(probe_joint_values),
+                    "main_joint_efficiency_mean": sum(main_joint_values)
+                    / max(1, len(main_joint_values)),
+                    "probe_joint_efficiency_mean": sum(probe_joint_values)
+                    / max(1, len(probe_joint_values)),
                     "joint_efficiency_mean": sum(joint_values)
                     / max(1, group_count),
                     "joint_efficiency_lcb": joint_lcb,
@@ -1350,6 +2038,8 @@ class LengthFrontierController:
                     # Kept for paired bootstrap readiness of the adjacent
                     # harder bucket; this private field is removed from logs.
                     "_joint_values": joint_values,
+                    "_main_joint_values": main_joint_values,
+                    "_probe_joint_values": probe_joint_values,
                 }
             )
         return rows
@@ -1384,11 +2074,20 @@ class LengthFrontierController:
                 return {
                     "next_bin": 4,
                     "current_mature": current_mature,
+                    "next_basic_learnable": False,
                     "next_learnable": False,
                     "next_failure_rate": 0.0,
                     "next_mixed_rate": 0.0,
                     "readiness_probability": 0.0,
                     "efficiency_ratio": 0.0,
+                    "challenger_evidence_ready": False,
+                    "challenger_probability": 0.0,
+                    "challenger_efficiency_ratio": 0.0,
+                    "challenger_dominates": False,
+                    "probe_realized_evidence_ready": False,
+                    "probe_realized_probability": 0.0,
+                    "probe_realized_efficiency_ratio": 0.0,
+                    "probe_realized_safe": True,
                 }
             next_row = stats[next_bin]
             readiness_probability = 0.0
@@ -1421,30 +2120,151 @@ class LengthFrontierController:
                 self.constrained_min_mixed_groups
                 / float(self.constrained_min_groups)
             )
-            next_learnable = bool(
+            next_basic_learnable = bool(
                 next_row["evidence_ready"]
                 and next_failure_rate
                 <= 1.0 - self.progressive_hard_slot_r_low
                 and next_mixed_rate >= min_mixed_rate
+            )
+            next_learnable = bool(
+                next_basic_learnable
                 and readiness_probability
                 >= self.progressive_probe_probability
                 and efficiency_ratio >= self.progressive_probe_ratio
             )
+
+            challenger_evidence_ready = False
+            challenger_probability = 0.0
+            challenger_efficiency_ratio = 0.0
+            challenger_dominates = False
+            probe_realized_evidence_ready = False
+            probe_realized_probability = 0.0
+            probe_realized_efficiency_ratio = 0.0
+            probe_realized_safe = True
+            if self.moving_challenger_gate:
+                main_values = main["_main_joint_values"]
+                probe_values = next_row["_probe_joint_values"]
+                reference_values = next_row["_joint_values"]
+                challenger_evidence_ready = bool(
+                    len(main_values) >= self.constrained_min_groups
+                    and len(probe_values) >= self.constrained_min_groups
+                )
+                if challenger_evidence_ready:
+                    challenger_probability = (
+                        self._bootstrap_probability_at_least_ratio(
+                            probe_values,
+                            main_values,
+                            1.0,
+                            rng=self.frontier_rng,
+                        )
+                    )
+                    main_role_mean = sum(main_values) / len(main_values)
+                    probe_role_mean = sum(probe_values) / len(probe_values)
+                    challenger_efficiency_ratio = (
+                        probe_role_mean / main_role_mean
+                        if main_role_mean > 0.0
+                        else float(probe_role_mean > 0.0)
+                    )
+                    challenger_dominates = bool(
+                        challenger_probability
+                        >= self.progressive_probe_probability
+                        and challenger_efficiency_ratio >= 1.0
+                    )
+                probe_realized_evidence_ready = bool(
+                    len(probe_values) >= self.constrained_min_groups
+                    and len(reference_values) >= self.constrained_min_groups
+                )
+                if probe_realized_evidence_ready:
+                    probe_realized_probability = (
+                        self._bootstrap_probability_at_least_ratio(
+                            probe_values,
+                            reference_values,
+                            self.progressive_probe_ratio,
+                            rng=self.frontier_rng,
+                        )
+                    )
+                    reference_mean = sum(reference_values) / len(
+                        reference_values
+                    )
+                    probe_mean = sum(probe_values) / len(probe_values)
+                    probe_realized_efficiency_ratio = (
+                        probe_mean / reference_mean
+                        if reference_mean > 0.0
+                        else float(probe_mean > 0.0)
+                    )
+                    probe_realized_safe = bool(
+                        probe_realized_probability
+                        >= self.progressive_probe_probability
+                        and probe_realized_efficiency_ratio
+                        >= self.progressive_probe_ratio
+                    )
             return {
                 "next_bin": next_bin,
                 "current_mature": current_mature,
+                "next_basic_learnable": next_basic_learnable,
                 "next_learnable": next_learnable,
                 "next_failure_rate": next_failure_rate,
                 "next_mixed_rate": next_mixed_rate,
                 "readiness_probability": readiness_probability,
                 "efficiency_ratio": efficiency_ratio,
+                "challenger_evidence_ready": challenger_evidence_ready,
+                "challenger_probability": challenger_probability,
+                "challenger_efficiency_ratio": (
+                    challenger_efficiency_ratio
+                ),
+                "challenger_dominates": challenger_dominates,
+                "probe_realized_evidence_ready": (
+                    probe_realized_evidence_ready
+                ),
+                "probe_realized_probability": (
+                    probe_realized_probability
+                ),
+                "probe_realized_efficiency_ratio": (
+                    probe_realized_efficiency_ratio
+                ),
+                "probe_realized_safe": probe_realized_safe,
             }
 
         transition = transition_evidence(current)
+        consolidation_risk = min(
+            1.0,
+            max(
+                0.0,
+                float(
+                    self.consolidation_signal_state.get(
+                        "learned_regression_probability", 0.0
+                    )
+                ),
+            ),
+        )
+        retained_fraction = 1.0 - consolidation_risk
+        support_probability = max(
+            float(transition["readiness_probability"]),
+            float(transition["challenger_probability"]),
+        )
+        support_efficiency = max(
+            float(transition["efficiency_ratio"]),
+            float(transition["challenger_efficiency_ratio"]),
+        )
+        adjusted_probe_probability = support_probability * retained_fraction
+        adjusted_probe_efficiency = support_efficiency * retained_fraction
+        consolidation_allows_probe = bool(
+            adjusted_probe_probability >= self.progressive_probe_probability
+            and adjusted_probe_efficiency >= self.progressive_probe_ratio
+        )
+        challenger_transition = bool(
+            transition["next_basic_learnable"]
+            and transition["challenger_dominates"]
+        )
         promotion_signal = bool(
             current < 4
-            and transition["current_mature"]
-            and transition["next_learnable"]
+            and (
+                transition["current_mature"]
+                or transition["challenger_dominates"]
+            )
+            and (transition["next_learnable"] or challenger_transition)
+            and transition["probe_realized_safe"]
+            and consolidation_allows_probe
         )
         self.promotion_counter = (
             self.promotion_counter + 1 if promotion_signal else 0
@@ -1479,6 +2299,9 @@ class LengthFrontierController:
         self.rollback_counter = (
             self.rollback_counter + 1 if rollback_signal else 0
         )
+        if not consolidation_allows_probe:
+            self.promotion_counter = 0
+            self.promotion_probe_bin = None
 
         moved = "none"
         if step >= self.cooldown_until:
@@ -1509,12 +2332,47 @@ class LengthFrontierController:
                 self.cooldown_until = step + self.progressive_cooldown_steps
                 transition = transition_evidence(current)
 
+        if self.moving_challenger_gate and moved != "none":
+            support_probability = max(
+                float(transition["readiness_probability"]),
+                float(transition["challenger_probability"]),
+            )
+            support_efficiency = max(
+                float(transition["efficiency_ratio"]),
+                float(transition["challenger_efficiency_ratio"]),
+            )
+            adjusted_probe_probability = (
+                support_probability * retained_fraction
+            )
+            adjusted_probe_efficiency = (
+                support_efficiency * retained_fraction
+            )
+            consolidation_allows_probe = bool(
+                adjusted_probe_probability
+                >= self.progressive_probe_probability
+                and adjusted_probe_efficiency
+                >= self.progressive_probe_ratio
+            )
+        probe_supported = bool(
+            transition["next_learnable"]
+            or (
+                transition["next_basic_learnable"]
+                and transition["challenger_dominates"]
+            )
+        )
         probe_enabled = bool(
-            current < 4 and transition["next_learnable"]
+            current < 4
+            and probe_supported
+            and transition["probe_realized_safe"]
+            and consolidation_allows_probe
         )
         self.frontier_slots = 2 if probe_enabled else 1
         public_stats = [
-            {key: value for key, value in row.items() if key != "_joint_values"}
+            {
+                key: value
+                for key, value in row.items()
+                if not key.startswith("_")
+            }
             for row in stats
         ]
         report = {
@@ -1524,6 +2382,9 @@ class LengthFrontierController:
             "transition_bin": int(transition["next_bin"]),
             "transition_name": LENGTH_BIN_NAMES[int(transition["next_bin"])],
             "current_mature": bool(transition["current_mature"]),
+            "next_basic_learnable": bool(
+                transition["next_basic_learnable"]
+            ),
             "next_learnable": bool(transition["next_learnable"]),
             "next_failure_rate": float(transition["next_failure_rate"]),
             "next_mixed_rate": float(transition["next_mixed_rate"]),
@@ -1535,6 +2396,37 @@ class LengthFrontierController:
             ),
             "probe_efficiency_ratio": float(
                 transition["efficiency_ratio"]
+            ),
+            "challenger_evidence_ready": bool(
+                transition["challenger_evidence_ready"]
+            ),
+            "challenger_probability": float(
+                transition["challenger_probability"]
+            ),
+            "challenger_efficiency_ratio": float(
+                transition["challenger_efficiency_ratio"]
+            ),
+            "challenger_dominates": bool(
+                transition["challenger_dominates"]
+            ),
+            "probe_realized_evidence_ready": bool(
+                transition["probe_realized_evidence_ready"]
+            ),
+            "probe_realized_probability": float(
+                transition["probe_realized_probability"]
+            ),
+            "probe_realized_efficiency_ratio": float(
+                transition["probe_realized_efficiency_ratio"]
+            ),
+            "probe_realized_safe": bool(
+                transition["probe_realized_safe"]
+            ),
+            "frontier_signal": (
+                "task_plus_structural"
+                if self.moving_structural_signal
+                else "task_primary"
+                if self.moving_task_primary_signal
+                else "legacy_e_expand"
             ),
             "frontier_slots": self.frontier_slots,
             "decision": (
@@ -1549,6 +2441,11 @@ class LengthFrontierController:
             "rollback_probability": rollback_probability,
             "rollback_counter": self.rollback_counter,
             "cooldown_until": self.cooldown_until,
+            "learned_regression_probability": consolidation_risk,
+            "adjusted_probe_probability": adjusted_probe_probability,
+            "adjusted_probe_efficiency_ratio": adjusted_probe_efficiency,
+            "consolidation_allows_probe": consolidation_allows_probe,
+            "consolidation_signal": dict(self.consolidation_signal_state),
             "role_efficiency": self._progressive_role_efficiency(),
             "bins": public_stats,
         }
@@ -2147,6 +3044,15 @@ class LengthFrontierController:
                     f"{self.sampling_mode} mixed groups require exact "
                     "e_expand and e_expand_numerator"
                 )
+            if (
+                self.moving_structural_signal
+                and 0 < success_count < 4
+                and "frontier_acquisition_numerator" not in observation
+            ):
+                raise RuntimeError(
+                    "moving structural signal requires exact "
+                    "frontier_acquisition_numerator"
+                )
             values = {
                 name: float(observation.get(name, 0.0))
                 for name in (
@@ -2154,6 +3060,9 @@ class LengthFrontierController:
                     "g_acq",
                     "e_expand",
                     "e_expand_numerator",
+                    "task_expand_numerator",
+                    "structural_expand_numerator",
+                    "frontier_acquisition_numerator",
                     "actor_tokens",
                     "sampled_tokens",
                     "simulator_actions",
@@ -2185,6 +3094,9 @@ class LengthFrontierController:
                 "g_acq": 0.0,
                 "e_expand": 0.0,
                 "e_expand_numerator": 0.0,
+                "task_expand_numerator": 0.0,
+                "structural_expand_numerator": 0.0,
+                "frontier_acquisition_numerator": 0.0,
                 "actor_tokens": 0.0,
                 "sampled_tokens": 0.0,
                 "simulator_actions": 0.0,
@@ -2208,6 +3120,9 @@ class LengthFrontierController:
         if success_count in {0, 4} and (
             values["e_expand"] != 0.0
             or values["e_expand_numerator"] != 0.0
+            or values["task_expand_numerator"] != 0.0
+            or values["structural_expand_numerator"] != 0.0
+            or values["frontier_acquisition_numerator"] != 0.0
         ):
             raise RuntimeError(
                 "non-mixed groups must have zero expansion signal: "
@@ -2525,6 +3440,8 @@ class LengthFrontierController:
         )
         actual_main: int | None = None
         actual_probe: int | None = None
+        actual_retention_episode: int | None = None
+        actual_retention_bin: int | None = None
 
         def choose_from_bins(
             bin_order: Sequence[int],
@@ -2566,6 +3483,27 @@ class LengthFrontierController:
                     f"role={role}"
                 )
             return None
+
+        def choose_specific_episode(episode_id: int, role: str) -> int | None:
+            index = self.episode_to_index.get(int(episode_id))
+            if index is None or index in selected_set:
+                return None
+            metadata = self.index_metadata[index]
+            length_bin = int(metadata["length_bin"])
+            scene_id = str(metadata["scene_id"])
+            if bin_counts[length_bin] >= self.max_per_length_bin:
+                return None
+            if scene_counts[scene_id] >= self.max_per_scene:
+                return None
+            # Retention is deliberate rehearsal and therefore must not consume
+            # or reorder the without-replacement reference queue.
+            selected.append(index)
+            selected_set.add(index)
+            bin_counts[length_bin] += 1
+            scene_counts[scene_id] += 1
+            self.bin_visit_counts[length_bin] += 1
+            roles.append(role)
+            return length_bin
 
         if (
             step <= self.warmup_steps
@@ -2646,13 +3584,35 @@ class LengthFrontierController:
                     ),
                 )
 
+            retention_request = self.pending_retention_request
+            if retention_request is not None:
+                requested_episode = int(retention_request["episode_id"])
+                actual_retention_bin = choose_specific_episode(
+                    requested_episode, "moving_retention"
+                )
+                if actual_retention_bin is not None:
+                    actual_retention_episode = requested_episode
+                    consumed = dict(retention_request)
+                    consumed.update(
+                        {
+                            "sampled_step": int(step),
+                            "length_bin": int(actual_retention_bin),
+                            "status": "sampled",
+                        }
+                    )
+                    self.retention_request_history.append(consumed)
+                    self.retention_request_history = (
+                        self.retention_request_history[-200:]
+                    )
+                    self.pending_retention_request = None
+
             planned_main = int(self.frontier_level)
             actual_main = choose_from_bins(
                 moving_fallbacks(planned_main),
                 "moving_frontier_main",
             )
             actual_probe = None
-            if self.frontier_slots == 2:
+            if self.frontier_slots == 2 and actual_retention_episode is None:
                 planned_probe = int(self.progressive_last_report["probe_bin"])
                 probe_order = [
                     value
@@ -2673,6 +3633,8 @@ class LengthFrontierController:
             chosen = [int(actual_main)]
             if actual_probe is not None:
                 chosen.append(int(actual_probe))
+            if actual_retention_bin is not None:
+                chosen.append(int(actual_retention_bin))
             allocation = tuple(
                 chosen.count(length_bin) for length_bin in range(5)
             )
@@ -3064,6 +4026,9 @@ class LengthFrontierController:
                 ),
             }
         elif self.sampling_mode == "moving_anchor_v6":
+            actual_slots = 1 + int(actual_probe is not None) + int(
+                actual_retention_episode is not None
+            )
             metadata["moving_anchor"] = {
                 "planned_main_bin": planned_main,
                 "actual_main_bin": (
@@ -3077,13 +4042,16 @@ class LengthFrontierController:
                 "actual_probe_bin": (
                     None if actual_probe is None else int(actual_probe)
                 ),
-                "frontier_slots": (
-                    0 if step <= self.warmup_steps else int(self.frontier_slots)
-                ),
+                "frontier_slots": 0 if step <= self.warmup_steps else actual_slots,
                 "reference_slots": (
                     self.batch_size
                     if step <= self.warmup_steps
-                    else self.batch_size - int(self.frontier_slots)
+                    else self.batch_size - actual_slots
+                ),
+                "retention_episode_id": actual_retention_episode,
+                "retention_bin": actual_retention_bin,
+                "retention_replaced_probe": bool(
+                    actual_retention_episode is not None
                 ),
                 "decision": (
                     "official_uniform_warmup"
@@ -3098,6 +4066,118 @@ class LengthFrontierController:
             }
         self.last_sample = metadata
         return selected, metadata
+
+    def set_retention_request(self, request: Mapping[str, Any] | None) -> None:
+        """Queue one training-only closed-loop rehearsal request."""
+
+        if request is None:
+            return
+        episode_id = int(request.get("episode_id", -1))
+        if episode_id not in self.episode_to_index:
+            raise RuntimeError(
+                f"retention request references unknown train episode {episode_id}"
+            )
+        normalized = {
+            "episode_id": episode_id,
+            "anchor_id": int(request.get("anchor_id", -1)),
+            "risk": float(request.get("risk", 0.0)),
+            "requested_step": int(request.get("requested_step", -1)),
+            "reason": str(request.get("reason", "route_bottleneck_risk")),
+        }
+        if self.pending_retention_request is None or float(
+            normalized["risk"]
+        ) >= float(self.pending_retention_request.get("risk", 0.0)):
+            self.pending_retention_request = normalized
+
+    def set_consolidation_signal(self, signal: Mapping[str, Any]) -> None:
+        """Apply training-only retention evidence to Probe/promotion safety."""
+
+        normalized = {
+            "learned_regression_probability": float(
+                signal.get("learned_regression_probability", 0.0)
+            ),
+            "comparable_checks": int(signal.get("comparable_checks", 0)),
+            "effective_window": int(signal.get("effective_window", 0)),
+            "recent_regression_mass": float(
+                signal.get("recent_regression_mass", 0.0)
+            ),
+        }
+        self.consolidation_signal_state = normalized
+        if self.sampling_mode != "moving_anchor_v6" or self.progressive_last_report is None:
+            return
+        retained_fraction = 1.0 - min(
+            1.0, max(0.0, normalized["learned_regression_probability"])
+        )
+        support_probability = max(
+            float(
+                self.progressive_last_report.get(
+                    "probe_probability", 0.0
+                )
+            ),
+            float(
+                self.progressive_last_report.get(
+                    "challenger_probability", 0.0
+                )
+            ),
+        )
+        support_efficiency = max(
+            float(
+                self.progressive_last_report.get(
+                    "probe_efficiency_ratio", 0.0
+                )
+            ),
+            float(
+                self.progressive_last_report.get(
+                    "challenger_efficiency_ratio", 0.0
+                )
+            ),
+        )
+        adjusted_probability = support_probability * retained_fraction
+        adjusted_efficiency = support_efficiency * retained_fraction
+        supported = bool(
+            self.progressive_last_report.get("next_learnable", False)
+            or (
+                self.progressive_last_report.get(
+                    "next_basic_learnable", False
+                )
+                and self.progressive_last_report.get(
+                    "challenger_dominates", False
+                )
+            )
+        )
+        allowed = bool(
+            supported
+            and self.progressive_last_report.get(
+                "probe_realized_safe", True
+            )
+            and adjusted_probability >= self.progressive_probe_probability
+            and adjusted_efficiency >= self.progressive_probe_ratio
+        )
+        self.frontier_slots = 2 if allowed else 1
+        if not allowed:
+            self.promotion_counter = 0
+            self.promotion_probe_bin = None
+        self.progressive_last_report["probe_enabled"] = allowed
+        self.progressive_last_report["frontier_slots"] = self.frontier_slots
+        self.progressive_last_report["learned_regression_probability"] = (
+            normalized["learned_regression_probability"]
+        )
+        self.progressive_last_report["adjusted_probe_probability"] = (
+            adjusted_probability
+        )
+        self.progressive_last_report["adjusted_probe_efficiency_ratio"] = (
+            adjusted_efficiency
+        )
+        self.progressive_last_report["consolidation_allows_probe"] = allowed
+        self.progressive_last_report["consolidation_signal"] = dict(normalized)
+        if not allowed:
+            self.progressive_last_report["decision"] = (
+                "persistent_main_learned_consolidation_uniform_fallback"
+            )
+        else:
+            self.progressive_last_report["decision"] = (
+                "persistent_main_plus_supported_harder_probe"
+            )
 
     def annotate_extra_infos(
         self, extra_infos: Sequence[Mapping[str, Any]]
@@ -3475,6 +4555,23 @@ class LengthFrontierController:
             "hard_slot_rollback_counter": (
                 self.hard_slot_rollback_counter
             ),
+            "pending_retention_request": (
+                None
+                if self.pending_retention_request is None
+                else dict(self.pending_retention_request)
+            ),
+            "retention_request_history": list(
+                self.retention_request_history[-200:]
+            ),
+            "consolidation_signal_state": dict(
+                self.consolidation_signal_state
+            ),
+            "adaptive_structural_phase_state": json.loads(
+                json.dumps(self.adaptive_structural_phase_state)
+            ),
+            "adaptive_structural_energy_state": json.loads(
+                json.dumps(self.adaptive_structural_energy_state)
+            ),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -3578,6 +4675,83 @@ class LengthFrontierController:
         self.last_control_step = int(state["last_control_step"])
         self.last_sample = state["last_sample"]
         self.control_history = list(state["control_history"])
+        pending_retention = state.get("pending_retention_request")
+        self.pending_retention_request = (
+            None
+            if pending_retention is None
+            else dict(pending_retention)
+        )
+        self.retention_request_history = list(
+            state.get("retention_request_history", [])
+        )[-200:]
+        self.consolidation_signal_state = dict(
+            state.get(
+                "consolidation_signal_state",
+                {
+                    "learned_regression_probability": 0.0,
+                    "comparable_checks": 0,
+                    "effective_window": 0,
+                    "recent_regression_mass": 0.0,
+                },
+            )
+        )
+        restored_structural_phase = state.get(
+            "adaptive_structural_phase_state"
+        )
+        if restored_structural_phase is None:
+            # Historical V6/V9 checkpoints predate the automatic objective
+            # lifecycle.  They retain their full reference history, so the
+            # first post-resume controller decision can initialize the phase
+            # without inventing missing observations.
+            self.adaptive_structural_phase_state = {
+                "phase": "acquire",
+                "readiness_streak": 0,
+                "rollback_streak": 0,
+                "last_evaluated_observation_step": 0,
+                "last_transition_step": 0,
+                "cooldown_until": -1,
+                "last_report": None,
+                "history": [],
+            }
+        else:
+            self.adaptive_structural_phase_state = json.loads(
+                json.dumps(restored_structural_phase)
+            )
+            if self.adaptive_structural_phase_state.get("phase") not in {
+                "acquire",
+                "structural_refine",
+            }:
+                raise RuntimeError(
+                    "invalid restored adaptive structural phase state: "
+                    f"{self.adaptive_structural_phase_state}"
+                )
+        restored_structural_energy = state.get(
+            "adaptive_structural_energy_state"
+        )
+        if restored_structural_energy is None:
+            self.adaptive_structural_energy_state = {
+                "phase": "acquire",
+                "decline_streak": 0,
+                "recovery_streak": 0,
+                "last_evaluated_observation_step": 0,
+                "last_transition_step": 0,
+                "cooldown_until": -1,
+                "task_efficiency_anchor": None,
+                "last_report": None,
+                "history": [],
+            }
+        else:
+            self.adaptive_structural_energy_state = json.loads(
+                json.dumps(restored_structural_energy)
+            )
+            if self.adaptive_structural_energy_state.get("phase") not in {
+                "acquire",
+                "structural_refine",
+            }:
+                raise RuntimeError(
+                    "invalid restored adaptive structural energy state: "
+                    f"{self.adaptive_structural_energy_state}"
+                )
         if self.sampling_mode in {
             "progressive_v3",
             "progressive_v3_1",

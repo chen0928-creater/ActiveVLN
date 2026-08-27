@@ -46,6 +46,17 @@ class VLNCEEnvConfig:
     enable_clause_state: bool = False
     enable_subgoal_prompt: bool = False
     enable_rbs_trace: bool = False
+    # Structural milestone credit is training-only supervision.  It changes
+    # neither the policy prompt nor official evaluation behavior.
+    enable_structural_milestones: bool = False
+    structural_resample_spacing_m: float = 0.25
+    structural_turn_lookaround_m: float = 0.75
+    structural_turn_threshold_deg: float = 35.0
+    structural_post_turn_offset_m: float = 0.625
+    structural_min_spacing_m: float = 1.5
+    structural_max_spacing_m: float = 4.0
+    structural_reach_radius_m: float = 1.0
+    structural_goal_radius_m: float = 3.0
     strict_budget_enforcement: bool = False
     max_subgoals: int = 8
     navigation_state_prompt_source: str = "none"

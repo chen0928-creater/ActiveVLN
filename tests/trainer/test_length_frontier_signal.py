@@ -1,3 +1,4 @@
+from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +15,142 @@ from verl.workers.actor.dp_actor import (
     _frontier_guard_tensor_keys,
     _resolve_frontier_guard_global_activation,
 )
+from tools.rbs.length_frontier import LengthFrontierController
+
+
+def _phase_only_controller():
+    controller = object.__new__(LengthFrontierController)
+    controller.sampling_mode = "moving_anchor_v6"
+    controller.progressive_history_steps = 50
+    controller.batch_size = 8
+    controller.max_frontier_slots = 2
+    controller.controller_period = 10
+    controller.posterior_direction_trigger = 0.80
+    controller.progressive_promotion_windows = 2
+    controller.progressive_rollback_windows = 3
+    controller.progressive_cooldown_steps = 10
+    controller.progressive_history = deque(maxlen=400)
+    controller.adaptive_structural_phase_state = {
+        "phase": "acquire",
+        "readiness_streak": 0,
+        "rollback_streak": 0,
+        "last_evaluated_observation_step": 0,
+        "last_transition_step": 0,
+        "cooldown_until": -1,
+        "last_report": None,
+        "history": [],
+    }
+    controller.adaptive_structural_energy_state = {
+        "phase": "acquire",
+        "decline_streak": 0,
+        "recovery_streak": 0,
+        "last_evaluated_observation_step": 0,
+        "last_transition_step": 0,
+        "cooldown_until": -1,
+        "task_efficiency_anchor": None,
+        "last_report": None,
+        "history": [],
+    }
+    return controller
+
+
+def _append_phase_step(controller, step, reference_ks):
+    assert len(reference_ks) == 6
+    for index, success_count in enumerate(reference_ks):
+        controller.progressive_history.append(
+            {
+                "step": step,
+                "success_count": success_count,
+                "frontier_role": "moving_reference_uniform",
+                "length_bin": index % 5,
+            }
+        )
+    # Directed rows are deliberately mature. They must not vote for the phase.
+    for role in ("moving_frontier_main", "moving_frontier_probe"):
+        controller.progressive_history.append(
+            {
+                "step": step,
+                "success_count": 4,
+                "frontier_role": role,
+                "length_bin": 4,
+            }
+        )
+
+
+def _append_energy_step(controller, step, efficiency):
+    for index in range(6):
+        controller.progressive_history.append(
+            {
+                "step": step,
+                "success_count": 2,
+                "frontier_role": "moving_reference_uniform",
+                "length_bin": index % 5,
+                "sampled_tokens": 100.0,
+                "e_expand_numerator": 100.0 * efficiency,
+            }
+        )
+    # Directed rows have an artificially huge signal but may not vote.
+    for role in ("moving_frontier_main", "moving_frontier_probe"):
+        controller.progressive_history.append(
+            {
+                "step": step,
+                "success_count": 4,
+                "frontier_role": role,
+                "length_bin": 4,
+                "sampled_tokens": 100.0,
+                "e_expand_numerator": 1000.0,
+            }
+        )
+
+
+def test_reference_only_phase_requires_two_windows_and_ignores_directed_rows():
+    controller = _phase_only_controller()
+    # Reference distribution: 2 acquisition, 3 mature, 1 K0 per step.
+    for step in range(1, 51):
+        _append_phase_step(controller, step, [1, 2, 3, 3, 4, 0])
+    first = controller.update_adaptive_structural_phase(step=51)
+    assert first["evidence_ready"] is True
+    assert first["reference_group_count"] == 300
+    assert first["readiness_streak"] == 1
+    assert first["phase"] == "acquire"
+    assert first["active"] is False
+
+    for step in range(51, 61):
+        _append_phase_step(controller, step, [1, 2, 3, 3, 4, 0])
+    second = controller.update_adaptive_structural_phase(step=61)
+    assert second["decision"] == "promote_to_structural_refine"
+    assert second["phase"] == "structural_refine"
+    assert second["active"] is True
+    assert second["counts"] == [50, 50, 50, 100, 50]
+
+
+def test_task_energy_deficit_is_continuous_and_reference_only():
+    controller = _phase_only_controller()
+    for step in range(1, 51):
+        _append_energy_step(controller, step, 0.4)
+    anchor = controller.update_adaptive_structural_energy(step=51)
+    assert anchor["decision"] == "initialize_task_efficiency_anchor"
+    assert anchor["phase"] == "acquire"
+    assert anchor["structural_scale"] == 0.0
+    assert anchor["task_efficiency_anchor"] == pytest.approx(0.4)
+
+    for step in range(51, 61):
+        _append_energy_step(controller, step, 0.2)
+    first = controller.update_adaptive_structural_energy(step=61)
+    assert first["confidently_degraded"] is True
+    assert first["decline_streak"] == 1
+    assert first["structural_scale"] == 0.0
+
+    for step in range(61, 71):
+        _append_energy_step(controller, step, 0.2)
+    second = controller.update_adaptive_structural_energy(step=71)
+    assert second["decision"] == (
+        "activate_task_signal_deficit_compensation"
+    )
+    assert second["phase"] == "structural_refine"
+    assert 0.0 < second["structural_scale"] < 1.0
+    assert second["task_efficiency"] == pytest.approx(0.32)
+    assert second["structural_scale"] == pytest.approx(0.6)
 
 
 def test_successful_positive_advantage_signal_and_k0_retry_isolation():

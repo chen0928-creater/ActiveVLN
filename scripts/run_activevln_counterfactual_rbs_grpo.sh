@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${CUDA_VISIBLE_DEVICES:?Set CUDA_VISIBLE_DEVICES=2,3; Habitat uses 0,1}"
-if [[ "${CUDA_VISIBLE_DEVICES}" != "2,3" ]]; then
-  echo "C-RBS training requires trainer GPUs 2,3; got ${CUDA_VISIBLE_DEVICES}" >&2
+: "${CUDA_VISIBLE_DEVICES:?Set CUDA_VISIBLE_DEVICES to the authorized trainer GPU pair}"
+EXPECTED_TRAINER_GPUS=${EXPECTED_TRAINER_GPUS:-2,3}
+if [[ "${CUDA_VISIBLE_DEVICES}" != "${EXPECTED_TRAINER_GPUS}" ]]; then
+  echo "C-RBS training requires trainer GPUs ${EXPECTED_TRAINER_GPUS}; got ${CUDA_VISIBLE_DEVICES}" >&2
   exit 2
 fi
 
@@ -28,6 +29,10 @@ RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 TMPDIR=${TMPDIR:-/userdata/chenkq/t/c}
 RAY_TMPDIR=${RAY_TMPDIR:-/userdata/chenkq/ray/t}
 RESUME_FROM_PATH=${RESUME_FROM_PATH:-}
+# Exact opt-in escape hatch for a protected cross-experiment fork.  Generic
+# stages still refuse external checkpoints; the V7 wrapper must name the one
+# fully resumable source path byte-for-byte.
+PROTECTED_EXTERNAL_RESUME_PATH=${PROTECTED_EXTERNAL_RESUME_PATH:-}
 DUAL_FRONTIER_ENABLE=${DUAL_FRONTIER_ENABLE:-0}
 LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE:-global_v1}
 DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
@@ -53,6 +58,34 @@ FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
 FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
+PAC_PROTECTION_MODE=${PAC_PROTECTION_MODE:-route_token_cvar}
+PAC_ROUTE_CRITICAL_CHUNKS=${PAC_ROUTE_CRITICAL_CHUNKS:-4}
+PAC_ROUTE_SENTINEL_PERIOD=${PAC_ROUTE_SENTINEL_PERIOD:-10}
+PAC_ROUTE_RETENTION_COOLDOWN=${PAC_ROUTE_RETENTION_COOLDOWN:-10}
+PAC_ROUTE_RETENTION_RISK_THRESHOLD=${PAC_ROUTE_RETENTION_RISK_THRESHOLD:-0.0}
+PAC_ROUTE_CAUSAL_MIN_SIBLING_VOTES=${PAC_ROUTE_CAUSAL_MIN_SIBLING_VOTES:-2}
+PAC_ROUTE_ONLINE_CAPACITY=${PAC_ROUTE_ONLINE_CAPACITY:-24}
+PAC_ROUTE_GRADIENT_MODE=${PAC_ROUTE_GRADIENT_MODE:-diagnostic}
+PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP=${PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP:-0}
+PAC_ROUTE_CVAR_FRACTION=${PAC_ROUTE_CVAR_FRACTION:-0.50}
+PAC_ROUTE_CLOSED_LOOP_MAX_GAIN_NATS=${PAC_ROUTE_CLOSED_LOOP_MAX_GAIN_NATS:-0.0}
+PAC_ROUTE_MAX_CORRECTION_RATIO=${PAC_ROUTE_MAX_CORRECTION_RATIO:-1.0}
+PAC_ROUTE_MAX_DUAL_UPDATE_RATIO=${PAC_ROUTE_MAX_DUAL_UPDATE_RATIO:-1.0}
+STRUCTURAL_MILESTONE_ENABLE=${STRUCTURAL_MILESTONE_ENABLE:-0}
+STRUCTURAL_ADAPTIVE_PHASE_ENABLE=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE:-0}
+STRUCTURAL_ADAPTIVE_PHASE_MODE=${STRUCTURAL_ADAPTIVE_PHASE_MODE:-maturity_balance}
+STRUCTURAL_LIFECYCLE_ENABLE=${STRUCTURAL_LIFECYCLE_ENABLE:-0}
+STRUCTURAL_MAX_RELATIVE_RMS=${STRUCTURAL_MAX_RELATIVE_RMS:-1.0}
+STRUCTURAL_GRADIENT_GUARD_ENABLE=${STRUCTURAL_GRADIENT_GUARD_ENABLE:-0}
+STRUCTURAL_GRADIENT_GUARD_MODE=${STRUCTURAL_GRADIENT_GUARD_MODE:-project}
+STRUCTURAL_GRADIENT_MAX_NORM_RATIO=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO:-1.0}
+MOVING_STRUCTURAL_SIGNAL=${MOVING_STRUCTURAL_SIGNAL:-0}
+MOVING_CHALLENGER_GATE=${MOVING_CHALLENGER_GATE:-0}
+MOVING_TASK_PRIMARY_SIGNAL=${MOVING_TASK_PRIMARY_SIGNAL:-0}
+# Activation offload is an execution-only memory safety switch.  It does not
+# alter rollout sampling, rewards, losses, batch composition, or optimizer
+# semantics; it only stores checkpointed activations on host between uses.
+ACTOR_ENABLE_ACTIVATION_OFFLOAD=${ACTOR_ENABLE_ACTIVATION_OFFLOAD:-0}
 
 if [[ "${FULL_TRAINING_STEPS}" != "100" \
    && "${FULL_TRAINING_STEPS}" != "350" \
@@ -74,6 +107,102 @@ fi
 if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" \
    && "${DUAL_FRONTIER_ENABLE}" != "1" ]]; then
   echo "Frontier gradient guard requires DUAL_FRONTIER_ENABLE=1." >&2
+  exit 2
+fi
+for structural_flag in \
+  STRUCTURAL_MILESTONE_ENABLE \
+  STRUCTURAL_ADAPTIVE_PHASE_ENABLE \
+  STRUCTURAL_LIFECYCLE_ENABLE \
+  STRUCTURAL_GRADIENT_GUARD_ENABLE; do
+  structural_value=${!structural_flag}
+  if [[ "${structural_value}" != "0" && "${structural_value}" != "1" ]]; then
+    echo "${structural_flag} must be 0 or 1." >&2
+    exit 2
+  fi
+done
+if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" \
+   && "${STRUCTURAL_MILESTONE_ENABLE}" != "1" ]]; then
+  echo "STRUCTURAL_ADAPTIVE_PHASE_ENABLE requires structural milestones." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_ADAPTIVE_PHASE_MODE}" != "maturity_balance" \
+   && "${STRUCTURAL_ADAPTIVE_PHASE_MODE}" != "task_energy_deficit" ]]; then
+  echo "Unsupported STRUCTURAL_ADAPTIVE_PHASE_MODE=${STRUCTURAL_ADAPTIVE_PHASE_MODE}" >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" \
+   && ( "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" \
+     || "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ) ]]; then
+  echo "Adaptive structural phase uses the single-pass V9 objective and forbids lifecycle gradient projection." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" \
+   && ( "${DUAL_FRONTIER_ENABLE}" != "1" \
+     || "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ) ]]; then
+  echo "Adaptive structural phase requires the moving_anchor_v6 reference sampler." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" \
+   && "${STRUCTURAL_MILESTONE_ENABLE}" != "1" ]]; then
+  echo "STRUCTURAL_LIFECYCLE_ENABLE requires structural milestones." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" \
+   && "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" != "1" ]]; then
+  echo "Lifecycle structural milestones require the exact structural gradient guard." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" \
+   && ( "${STRUCTURAL_MILESTONE_ENABLE}" != "1" \
+     || "${STRUCTURAL_LIFECYCLE_ENABLE}" != "1" ) ]]; then
+  echo "Structural gradient guard requires lifecycle structural milestones." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" \
+   && "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+  echo "Structural and Frontier gradient guards are mutually exclusive." >&2
+  exit 2
+fi
+if [[ "${STRUCTURAL_GRADIENT_GUARD_MODE}" != "diagnostic" \
+   && "${STRUCTURAL_GRADIENT_GUARD_MODE}" != "project" \
+   && "${STRUCTURAL_GRADIENT_GUARD_MODE}" != "evidence_adaptive" ]]; then
+  echo "Unsupported STRUCTURAL_GRADIENT_GUARD_MODE=${STRUCTURAL_GRADIENT_GUARD_MODE}" >&2
+  exit 2
+fi
+for moving_flag in \
+  MOVING_STRUCTURAL_SIGNAL \
+  MOVING_CHALLENGER_GATE \
+  MOVING_TASK_PRIMARY_SIGNAL; do
+  moving_value=${!moving_flag}
+  if [[ "${moving_value}" != "0" && "${moving_value}" != "1" ]]; then
+    echo "${moving_flag} must be 0 or 1." >&2
+    exit 2
+  fi
+done
+if [[ "${MOVING_STRUCTURAL_SIGNAL}" == "1" \
+   && ( "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" \
+     || "${STRUCTURAL_MILESTONE_ENABLE}" != "1" ) ]]; then
+  echo "MOVING_STRUCTURAL_SIGNAL requires moving_anchor_v6 with structural milestones." >&2
+  exit 2
+fi
+if [[ "${MOVING_CHALLENGER_GATE}" == "1" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
+  echo "MOVING_CHALLENGER_GATE requires moving_anchor_v6." >&2
+  exit 2
+fi
+if [[ "${MOVING_TASK_PRIMARY_SIGNAL}" == "1" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
+  echo "MOVING_TASK_PRIMARY_SIGNAL requires moving_anchor_v6." >&2
+  exit 2
+fi
+if [[ "${MOVING_TASK_PRIMARY_SIGNAL}" == "1" \
+   && "${MOVING_STRUCTURAL_SIGNAL}" == "1" ]]; then
+  echo "Moving structural and task-primary signals are mutually exclusive." >&2
+  exit 2
+fi
+if [[ "${ACTOR_ENABLE_ACTIVATION_OFFLOAD}" != "0" \
+   && "${ACTOR_ENABLE_ACTIVATION_OFFLOAD}" != "1" ]]; then
+  echo "ACTOR_ENABLE_ACTIVATION_OFFLOAD must be 0 or 1." >&2
   exit 2
 fi
 if [[ "${FRONTIER_GRADIENT_GUARD_MODE}" != "diagnostic" \
@@ -241,8 +370,13 @@ PY
   fi
   EXPECTED_ROOT=$(readlink -f "${RUN_DIR}/checkpoints")
   if [[ "$(dirname "${RESUME_FROM_PATH}")" != "${EXPECTED_ROOT}" ]]; then
-    echo "Resume checkpoint must belong to ${EXPECTED_ROOT}" >&2
-    exit 1
+    if [[ -z "${PROTECTED_EXTERNAL_RESUME_PATH}" ]] \
+      || [[ "${RESUME_FROM_PATH}" != "$(readlink -f "${PROTECTED_EXTERNAL_RESUME_PATH}")" ]] \
+      || [[ "${RESUME_FROM_PATH}" != /userdata/chenkq/* ]]; then
+      echo "Resume checkpoint must belong to ${EXPECTED_ROOT}, or exactly match the protected external fork path." >&2
+      exit 1
+    fi
+    echo "Protected external full-state fork accepted: ${RESUME_FROM_PATH}"
   fi
   RESUME_OVERRIDES=(
     "trainer.resume_mode=resume_path"
@@ -300,7 +434,7 @@ fi
 echo "C_thresholds=progress${RBS_MIN_PROGRESS_M},success_distance${RBS_SUCCESS_DISTANCE},near_best${RBS_NEAR_BEST_TOLERANCE_M},distance_tie${RBS_DISTANCE_TIE_TOLERANCE_M},remaining_actions${RBS_MIN_REMAINING_ACTIONS},remaining_turns${RBS_MIN_REMAINING_TURNS}"
 echo "prefix_policy_loss=masked; strict_physical_and_model_context_replay=true"
 echo "full_schedule=${FULL_TRAINING_STEPS}; run_until=${RUN_UNTIL_STEP}"
-echo "trainer_gpus=${CUDA_VISIBLE_DEVICES}; Habitat server GPUs=0,1"
+echo "trainer_gpus=${CUDA_VISIBLE_DEVICES}; Habitat server GPUs=${TRAIN_SERVER_GPUS:-externally_assigned}"
 echo "train_parquet=${TRAIN_PARQUET}"
 echo "validation_parquet=${VAL_PARQUET} (external official evaluator)"
 echo "run_dir=${RUN_DIR}"
@@ -312,6 +446,25 @@ echo "frontier_gradient_guard_objective=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}"
 echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
 echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
 echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
+echo "pac_protection_mode=${PAC_PROTECTION_MODE}"
+echo "pac_route_gradient_mode=${PAC_ROUTE_GRADIENT_MODE}"
+echo "pac_route_gradient_apply_after_step=${PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP}"
+echo "pac_route_cvar_fraction=${PAC_ROUTE_CVAR_FRACTION}"
+echo "pac_route_closed_loop_max_gain_nats=${PAC_ROUTE_CLOSED_LOOP_MAX_GAIN_NATS}"
+echo "pac_route_max_correction_ratio=${PAC_ROUTE_MAX_CORRECTION_RATIO}"
+echo "pac_route_max_dual_update_ratio=${PAC_ROUTE_MAX_DUAL_UPDATE_RATIO}"
+echo "pac_route_causal_min_sibling_votes=${PAC_ROUTE_CAUSAL_MIN_SIBLING_VOTES}"
+echo "pac_route_online_capacity=${PAC_ROUTE_ONLINE_CAPACITY}"
+echo "structural_milestone_enable=${STRUCTURAL_MILESTONE_ENABLE}"
+echo "structural_adaptive_phase_enable=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}"
+echo "structural_adaptive_phase_mode=${STRUCTURAL_ADAPTIVE_PHASE_MODE}"
+echo "structural_lifecycle_enable=${STRUCTURAL_LIFECYCLE_ENABLE}"
+echo "structural_gradient_guard_enable=${STRUCTURAL_GRADIENT_GUARD_ENABLE}"
+echo "structural_gradient_guard_mode=${STRUCTURAL_GRADIENT_GUARD_MODE}"
+echo "structural_gradient_max_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO}"
+echo "moving_structural_signal=${MOVING_STRUCTURAL_SIGNAL}"
+echo "moving_challenger_gate=${MOVING_CHALLENGER_GATE}"
+echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL}"
 
 DUAL_FRONTIER_OVERRIDES=()
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
@@ -379,6 +532,9 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.constrained_reserved_amr_slots=${CONSTRAINED_RESERVED_AMR_SLOTS:-1}"
     "data.length_frontier.uplift_min_relative_gain=${UPLIFT_MIN_RELATIVE_GAIN:-0.05}"
     "data.length_frontier.uplift_deploy_probability=${UPLIFT_DEPLOY_PROBABILITY:-0.80}"
+    "data.length_frontier.moving_structural_signal=$([[ ${MOVING_STRUCTURAL_SIGNAL} == 1 ]] && echo true || echo false)"
+    "data.length_frontier.moving_challenger_gate=$([[ ${MOVING_CHALLENGER_GATE} == 1 ]] && echo true || echo false)"
+    "data.length_frontier.moving_task_primary_signal=$([[ ${MOVING_TASK_PRIMARY_SIGNAL} == 1 ]] && echo true || echo false)"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -400,6 +556,7 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
      || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
     DUAL_FRONTIER_OVERRIDES+=(
       "algorithm.pac_anchor.enable=true"
+      "algorithm.pac_anchor.protection_mode=${PAC_PROTECTION_MODE}"
       "algorithm.pac_anchor.seed=${SEED}"
       "algorithm.pac_anchor.capacity=${PAC_ANCHOR_CAPACITY:-16}"
       "algorithm.pac_anchor.margin_nats=${PAC_ANCHOR_MARGIN_NATS:-0.02}"
@@ -413,8 +570,23 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
       "algorithm.pac_anchor.min_anchor_age_steps=${PAC_ANCHOR_MIN_AGE_STEPS:-5}"
       "algorithm.pac_anchor.max_bin_check_gap_steps=${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}"
       "algorithm.pac_anchor.bin_drift_ema_decay=${PAC_ANCHOR_BIN_DRIFT_EMA_DECAY:-0.80}"
+      "algorithm.pac_anchor.critical_chunks_per_route=${PAC_ROUTE_CRITICAL_CHUNKS}"
+      "algorithm.pac_anchor.sentinel_period_steps=${PAC_ROUTE_SENTINEL_PERIOD}"
+      "algorithm.pac_anchor.retention_cooldown_steps=${PAC_ROUTE_RETENTION_COOLDOWN}"
+      "algorithm.pac_anchor.retention_risk_threshold=${PAC_ROUTE_RETENTION_RISK_THRESHOLD}"
+      "algorithm.pac_anchor.causal_min_sibling_votes=${PAC_ROUTE_CAUSAL_MIN_SIBLING_VOTES}"
+      "algorithm.pac_anchor.online_capacity=${PAC_ROUTE_ONLINE_CAPACITY}"
       "actor_rollout_ref.actor.pac_anchor_loss.enable=true"
+      "actor_rollout_ref.actor.pac_anchor_loss.protection_mode=${PAC_PROTECTION_MODE}"
       "actor_rollout_ref.actor.pac_anchor_loss.tail_fraction=${PAC_ANCHOR_TAIL_FRACTION:-0.20}"
+      "actor_rollout_ref.actor.pac_anchor_loss.gradient_mode=${PAC_ROUTE_GRADIENT_MODE}"
+      "actor_rollout_ref.actor.pac_anchor_loss.snapshot_device=cpu"
+      "actor_rollout_ref.actor.pac_anchor_loss.apply_after_step=${PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP}"
+      "actor_rollout_ref.actor.pac_anchor_loss.critical_cvar_fraction=${PAC_ROUTE_CVAR_FRACTION}"
+      "actor_rollout_ref.actor.pac_anchor_loss.closed_loop_max_gain_nats=${PAC_ROUTE_CLOSED_LOOP_MAX_GAIN_NATS}"
+      "actor_rollout_ref.actor.pac_anchor_loss.max_correction_ratio=${PAC_ROUTE_MAX_CORRECTION_RATIO}"
+      "actor_rollout_ref.actor.pac_anchor_loss.max_dual_update_ratio=${PAC_ROUTE_MAX_DUAL_UPDATE_RATIO}"
+      "actor_rollout_ref.actor.pac_anchor_loss.per_block_every=5"
     )
   fi
 fi
@@ -434,6 +606,19 @@ if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
   )
 fi
 
+STRUCTURAL_GRADIENT_OVERRIDES=()
+if [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+  STRUCTURAL_GRADIENT_OVERRIDES=(
+    "actor_rollout_ref.actor.ract_gradient_repair.enable=false"
+    "actor_rollout_ref.actor.frontier_gradient_guard.enable=false"
+    "actor_rollout_ref.actor.structural_gradient_guard.enable=true"
+    "actor_rollout_ref.actor.structural_gradient_guard.mode=${STRUCTURAL_GRADIENT_GUARD_MODE}"
+    "actor_rollout_ref.actor.structural_gradient_guard.snapshot_device=cpu"
+    "actor_rollout_ref.actor.structural_gradient_guard.max_structural_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO}"
+    "actor_rollout_ref.actor.structural_gradient_guard.per_block_every=5"
+  )
+fi
+
 "${PYTHON}" -m verl.trainer.main_ppo \
   --config-path "${PROJECT_ROOT}/examples/vlnce" \
   --config-name train_vlnce_official_2gpu_h800.yaml \
@@ -443,6 +628,7 @@ fi
   "data.seed=${SEED}" \
   "data.shuffle=false" \
   "actor_rollout_ref.model.path=${MODEL_PATH}" \
+  "actor_rollout_ref.model.enable_activation_offload=$([[ ${ACTOR_ENABLE_ACTIVATION_OFFLOAD} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.seed=${SEED}" \
   "actor_rollout_ref.rollout.n=4" \
   "actor_rollout_ref.rollout.agent.base_url=${SERVER_URL}" \
@@ -465,8 +651,15 @@ fi
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.distance_tie_tolerance_m=${RBS_DISTANCE_TIE_TOLERANCE_M}" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_actions=${RBS_MIN_REMAINING_ACTIONS}" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_remaining_turns=${RBS_MIN_REMAINING_TURNS}" \
+  "algorithm.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.structural_milestone.adaptive_phase_enable=$([[ ${STRUCTURAL_ADAPTIVE_PHASE_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.structural_milestone.adaptive_phase_mode=${STRUCTURAL_ADAPTIVE_PHASE_MODE}" \
+  "algorithm.structural_milestone.lifecycle_enable=$([[ ${STRUCTURAL_LIFECYCLE_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.structural_milestone.max_relative_rms=${STRUCTURAL_MAX_RELATIVE_RMS}" \
+  "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 ]] && echo true || echo false)" \
   "${DUAL_FRONTIER_OVERRIDES[@]}" \
   "${FRONTIER_GRADIENT_OVERRIDES[@]}" \
+  "${STRUCTURAL_GRADIENT_OVERRIDES[@]}" \
   "actor_rollout_ref.rollout.agent.state_action_imitation.enable=false" \
   "actor_rollout_ref.rollout.agent.sgca.use_clause_state=false" \
   "actor_rollout_ref.rollout.agent.reward.reward_type=weighted_success_ndtw" \

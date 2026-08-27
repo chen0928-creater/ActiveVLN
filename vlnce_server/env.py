@@ -40,6 +40,11 @@ from .utils.semantic_progress import (
     format_subgoals_block,
     split_instruction_into_subgoals,
 )
+from .utils.structural_milestones import (
+    PLANNER_VERSION,
+    build_structural_milestones,
+    validate_ordered_milestones,
+)
 from .replay import (
     attach_model_observation,
     assert_replay_traces_match,
@@ -355,6 +360,58 @@ class Simulator:
             "gt_locations": np.array(self.env._task.measurements.measures['ndtw'].gt_locations),
         }
 
+    def geodesic_distance_to(self, target_position):
+        current_position = self.env.sim.get_agent_state().position
+        return float(
+            self.env.sim.geodesic_distance(current_position, target_position)
+        )
+
+    def prefix_milestone_cursor(
+        self,
+        milestones,
+        history_locations,
+        reach_radius_m,
+        goal_radius_m,
+    ):
+        """Find milestones already crossed by an exact replay prefix.
+
+        Euclidean distance is only a safe rejection prefilter.  Every possible
+        hit is verified with Habitat geodesic distance so two rooms separated
+        by a wall cannot alias.  ``correct_stop`` is never consumed by a replay
+        prefix because ActiveVLN prefixes cannot contain STOP.
+        """
+
+        cursor = 0
+        search_from = 0
+        positions = np.asarray(history_locations, dtype=np.float64)
+        while cursor < len(milestones):
+            milestone = milestones[cursor]
+            milestone_type = str(milestone["type"])
+            if milestone_type == "correct_stop":
+                break
+            target = np.asarray(milestone["position"], dtype=np.float64)
+            radius = (
+                float(goal_radius_m)
+                if milestone_type == "goal_entry"
+                else float(reach_radius_m)
+            )
+            matched_at = None
+            for position_index in range(search_from, len(positions)):
+                position = positions[position_index]
+                if float(np.linalg.norm(position - target)) > radius:
+                    continue
+                distance = float(
+                    self.env.sim.geodesic_distance(position, target)
+                )
+                if math.isfinite(distance) and distance <= radius:
+                    matched_at = position_index
+                    break
+            if matched_at is None:
+                break
+            cursor += 1
+            search_from = matched_at
+        return int(cursor)
+
     def get_physical_state_signature(self):
         agent_state = self.env.sim.get_agent_state()
         rotation = agent_state.rotation
@@ -447,6 +504,30 @@ class VLNCEEnv:
         self._success = False
         self._recovery_checkpoints = {}
         self.initial_state_id = self._get_initial_checkpoint()
+        self.structural_milestones = []
+        self._structural_prefix_cursor = 0
+        self._structural_cursor = 0
+        self._structural_events = []
+        if self.config.enable_structural_milestones:
+            self.structural_milestones = build_structural_milestones(
+                self.gt_locations,
+                resample_spacing_m=self.config.structural_resample_spacing_m,
+                turn_lookaround_m=self.config.structural_turn_lookaround_m,
+                turn_threshold_deg=self.config.structural_turn_threshold_deg,
+                post_turn_offset_m=self.config.structural_post_turn_offset_m,
+                min_spacing_m=self.config.structural_min_spacing_m,
+                max_spacing_m=self.config.structural_max_spacing_m,
+            )
+            validate_ordered_milestones(self.structural_milestones)
+            self._structural_prefix_cursor = ray.get(
+                self.sim.prefix_milestone_cursor.remote(
+                    self.structural_milestones,
+                    self.history_locations,
+                    self.config.structural_reach_radius_m,
+                    self.config.structural_goal_radius_m,
+                )
+            )
+            self._structural_cursor = self._structural_prefix_cursor
 
     def _get_initial_checkpoint(self):
         history_actions = self.config.history_actions
@@ -530,6 +611,7 @@ class VLNCEEnv:
         locations = ray.get(self.sim.get_locations.remote())
         self.history_locations = locations["locations"]
         gt_locations = locations["gt_locations"]
+        self.gt_locations = gt_locations
         if self.config.strict_replay_validation:
             # RBS prefixes are sampled policy trajectories, not prefixes of the
             # expert reference path.  They can therefore be longer than the
@@ -570,6 +652,8 @@ class VLNCEEnv:
         self._success = False
         self._gen_traj = []
         self._reward_list = []
+        self._structural_cursor = self._structural_prefix_cursor
+        self._structural_events = []
 
         ray.get(self.sim.load_state.remote(self.initial_state_id))
         self._recovery_checkpoints = {}
@@ -593,6 +677,8 @@ class VLNCEEnv:
         navigation_state = self._get_navigation_state(metrics)
         if navigation_state is not None:
             info["navigation_state"] = navigation_state
+        if self.config.enable_structural_milestones:
+            info["structural_milestones"] = self._structural_milestone_info()
         return self._history_renders, info
 
     def _record_local_checkpoint(self, state_id):
@@ -603,6 +689,8 @@ class VLNCEEnv:
             "reward_list": list(self._reward_list),
             "success": self._success,
             "save_as_video_raw": deepcopy(self._save_as_video_raw) if self.config.save_as_video else None,
+            "structural_cursor": int(self._structural_cursor),
+            "structural_events": deepcopy(self._structural_events),
         }
 
     def _save_recovery_checkpoint(self):
@@ -623,6 +711,12 @@ class VLNCEEnv:
         self._gen_traj = deepcopy(state["gen_traj"])
         self._reward_list = list(state["reward_list"])
         self._success = state["success"]
+        self._structural_cursor = int(
+            state.get("structural_cursor", self._structural_prefix_cursor)
+        )
+        self._structural_events = deepcopy(
+            state.get("structural_events", [])
+        )
         self._episode_start_time = time.time()
         if self.config.save_as_video:
             self._save_as_video_raw = deepcopy(state["save_as_video_raw"])
@@ -637,7 +731,71 @@ class VLNCEEnv:
         navigation_state = self._get_navigation_state(metrics)
         if navigation_state is not None:
             info["navigation_state"] = navigation_state
+        if self.config.enable_structural_milestones:
+            info["structural_milestones"] = self._structural_milestone_info()
         return info
+
+    def _structural_milestone_info(self, events_this_turn=None):
+        return {
+            "planner_version": PLANNER_VERSION,
+            "planned_count": int(len(self.structural_milestones)),
+            "prefix_completed_count": int(self._structural_prefix_cursor),
+            "completed_count": int(self._structural_cursor),
+            "next_index": int(self._structural_cursor),
+            "plan": deepcopy(self.structural_milestones),
+            "events": deepcopy(self._structural_events),
+            "events_this_turn": deepcopy(events_this_turn or []),
+        }
+
+    def _advance_structural_milestones(
+        self,
+        *,
+        metrics,
+        task_success,
+        action_count,
+    ):
+        if not self.config.enable_structural_milestones:
+            return []
+        events = []
+        decision_turn = len(self._gen_traj)
+        while self._structural_cursor < len(self.structural_milestones):
+            milestone = self.structural_milestones[self._structural_cursor]
+            milestone_type = str(milestone["type"])
+            distance = math.inf
+            if milestone_type == "correct_stop":
+                reached = bool(task_success)
+                if reached:
+                    distance = 0.0
+            elif milestone_type == "goal_entry":
+                reached = bool(metrics["orcale_success"])
+                distance = float(metrics["distance_to_goal"])
+            else:
+                distance = ray.get(
+                    self.sim.geodesic_distance_to.remote(
+                        milestone["position"]
+                    )
+                )
+                reached = (
+                    math.isfinite(float(distance))
+                    and float(distance)
+                    <= float(self.config.structural_reach_radius_m)
+                )
+            if not reached:
+                break
+            event = {
+                "milestone_index": int(milestone["milestone_index"]),
+                "type": milestone_type,
+                "route_s": float(milestone["route_s"]),
+                "decision_turn": int(decision_turn),
+                "env_local_turn": int(self._current_local_turn),
+                "env_local_step": int(self._current_local_step),
+                "action_count": int(action_count),
+                "geodesic_distance_m": float(distance),
+            }
+            self._structural_events.append(event)
+            events.append(event)
+            self._structural_cursor += 1
+        return events
 
     def step(self, response: str):
         self._current_local_turn += 1
@@ -785,6 +943,11 @@ class VLNCEEnv:
         distance_to_goal = metrics['distance_to_goal']
         orcale_success = metrics['orcale_success']
         navigation_state = self._get_navigation_state(metrics)
+        structural_events_this_turn = self._advance_structural_milestones(
+            metrics=metrics,
+            task_success=success,
+            action_count=len(rst.get("actions", [])),
+        )
         
         render_result = self._render()
         physical_state_signature = None
@@ -805,6 +968,9 @@ class VLNCEEnv:
             "env_local_step": int(self._current_local_step),
             "env_local_turn": int(self._current_local_turn),
             "physical_state_signature": physical_state_signature,
+            "structural_milestone_events": deepcopy(
+                structural_events_this_turn
+            ),
         })
         
         info = {
@@ -862,6 +1028,10 @@ class VLNCEEnv:
             info["state_id"] = None
         if navigation_state is not None:
             info["navigation_state"] = navigation_state
+        if self.config.enable_structural_milestones:
+            info["structural_milestones"] = self._structural_milestone_info(
+                structural_events_this_turn
+            )
                 
         if self.config.save_as_video:
             self._save_as_video_raw[-1]["response"] = response

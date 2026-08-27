@@ -56,6 +56,20 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _closed_loop_effective_margin(
+    *, margin: torch.Tensor, risk: torch.Tensor, max_gain_nats: float
+) -> torch.Tensor:
+    """Interpolate from tolerated drift to a bounded positive safe gain."""
+
+    if float(max_gain_nats) < 0.0:
+        raise ValueError("closed-loop max_gain_nats must be non-negative")
+    bounded_risk = risk.clamp(0.0, 1.0)
+    return (
+        (1.0 - bounded_risk) * margin
+        - bounded_risk * float(max_gain_nats)
+    )
+
+
 def _resolve_frontier_guard_global_activation(
     *, enabled_by_step: bool, meta_info: dict
 ) -> bool:
@@ -77,6 +91,70 @@ def _resolve_frontier_guard_global_activation(
             )
         value = value.detach().item()
     return bool(value)
+
+
+def _resolve_structural_gradient_global_activation(*, meta_info: dict) -> bool:
+    """Return one rank-synchronous lifecycle-structural control decision."""
+
+    key = "structural_gradient_global_active"
+    if key not in meta_info:
+        raise RuntimeError(
+            "structural gradient guard requires the pre-dispatch global "
+            "nonzero-structural flag"
+        )
+    value = meta_info[key]
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1:
+            raise RuntimeError("structural global activation flag must be scalar")
+        value = bool(value.item())
+    return bool(value)
+
+
+def _global_tensor_has_nonzero(value: torch.Tensor) -> bool:
+    """Return a rank-synchronous nonzero decision for sparse actor work.
+
+    FSDP ranks must execute the same forward/backward schedule.  A local
+    ``count_nonzero`` is therefore insufficient: one rank may have structural
+    credit in a micro-batch while another does not.  The MAX reduction makes
+    every rank retain that micro-batch whenever any rank needs it, while
+    allowing an exactly-zero micro-batch on every rank to skip an otherwise
+    expensive model pass without changing the resulting gradient.
+    """
+
+    local_active = bool(torch.count_nonzero(value.detach()).item())
+    if not (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        return local_active
+    active = torch.tensor(
+        int(local_active),
+        device=get_device_id(),
+        dtype=torch.int32,
+    )
+    torch.distributed.all_reduce(
+        active, op=torch.distributed.ReduceOp.MAX
+    )
+    return bool(active.item())
+
+
+def _global_flag_any(value: bool) -> bool:
+    """Synchronize a boolean OR without allowing rank-local guard choices."""
+
+    if not (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        return bool(value)
+    active = torch.tensor(
+        int(bool(value)),
+        device=get_device_id(),
+        dtype=torch.int32,
+    )
+    torch.distributed.all_reduce(
+        active, op=torch.distributed.ReduceOp.MAX
+    )
+    return bool(active.item())
 
 
 def _frontier_guard_tensor_keys(
@@ -394,6 +472,462 @@ class DataParallelPPOActor(BasePPOActor):
                 snapshot[name] = local_gradient.clone()
         return snapshot
 
+    def _backward_route_bottleneck_component(
+        self,
+        *,
+        micro_batches,
+        temperature: float,
+        cvar_fraction: float,
+        closed_loop_max_gain_nats: float,
+    ) -> dict[str, float]:
+        """Backpropagate critical-route drift after the GRPO graph is freed.
+
+        The loss unit is an environment action chunk, not an individual BPE
+        token.  We average token log-probability drift within each selected
+        chunk and apply CVaR only across those causal bottlenecks.  This avoids
+        both long-response token-count bias and cancellation by stable turns.
+        """
+
+        if not 0.0 < float(cvar_fraction) <= 1.0:
+            raise ValueError("route bottleneck cvar_fraction must be in (0, 1]")
+        if float(closed_loop_max_gain_nats) < 0.0:
+            raise ValueError(
+                "route bottleneck closed_loop_max_gain_nats must be non-negative"
+            )
+        active_forwards = 0
+        selected_chunks = 0
+        selected_tokens = 0
+        tail_chunks = 0
+        ref_sum = 0.0
+        current_sum = 0.0
+        drift_sum = 0.0
+        violation_sum = 0.0
+        lambda_sum = 0.0
+        loss_sum = 0.0
+        closed_loop_risk_sum = 0.0
+        effective_margin_sum = 0.0
+        anchor_id = -1
+
+        for item in micro_batches:
+            if isinstance(item, DataProto):
+                micro = {
+                    **item.batch.to(get_device_id()),
+                    **item.non_tensor_batch,
+                }
+            elif isinstance(item, dict):
+                micro = dict(item)
+                for key, value in micro.items():
+                    if isinstance(value, torch.Tensor):
+                        micro[key] = value.to(get_device_id())
+                    elif key in {
+                        "multi_modal_inputs",
+                        "pac_anchor_multi_modal_inputs",
+                    } and value is not None:
+                        converted = []
+                        for item_dict in value:
+                            if item_dict is None:
+                                converted.append(None)
+                            else:
+                                converted.append(
+                                    {
+                                        inner_key: (
+                                            inner_value.to(get_device_id())
+                                            if isinstance(inner_value, torch.Tensor)
+                                            else inner_value
+                                        )
+                                        for inner_key, inner_value in item_dict.items()
+                                    }
+                                )
+                        micro[key] = converted
+            else:
+                raise TypeError(
+                    "unsupported route-bottleneck micro-batch type: "
+                    f"{type(item)!r}"
+                )
+
+            present = micro["pac_anchor_present"].reshape(-1).to(torch.bool)
+            present_count = int(present.sum().item())
+            if present_count == 0:
+                continue
+            if present_count != 1:
+                raise RuntimeError(
+                    "route-bottleneck micro-batch requires exactly one active "
+                    f"anchor, observed={present_count}"
+                )
+            active_row = int(
+                torch.nonzero(present, as_tuple=False)[0].item()
+            )
+            anchor_mm = micro["pac_anchor_multi_modal_inputs"][active_row]
+            if anchor_mm is None:
+                raise RuntimeError(
+                    "active route-bottleneck anchor has no multimodal context"
+                )
+            anchor_micro_batch = {
+                "input_ids": micro["pac_anchor_input_ids"][
+                    active_row : active_row + 1
+                ],
+                "attention_mask": micro["pac_anchor_attention_mask"][
+                    active_row : active_row + 1
+                ],
+                "position_ids": micro["pac_anchor_position_ids"][
+                    active_row : active_row + 1
+                ],
+                "responses": micro["pac_anchor_responses"][
+                    active_row : active_row + 1
+                ],
+                "multi_modal_inputs": [anchor_mm],
+            }
+            _, current_log_prob = self._forward_micro_batch(
+                micro_batch=anchor_micro_batch,
+                temperature=temperature,
+                calculate_entropy=False,
+            )
+            ref_log_prob = micro["pac_anchor_ref_log_probs"][
+                active_row : active_row + 1
+            ].to(current_log_prob.dtype)
+            chunk_ids = micro["pac_anchor_chunk_ids"][active_row].to(
+                device=current_log_prob.device, dtype=torch.int64
+            )
+            unique_chunks = torch.unique(chunk_ids[chunk_ids >= 0], sorted=True)
+            if int(unique_chunks.numel()) <= 0:
+                raise RuntimeError(
+                    "active route-bottleneck anchor has no selected action chunk"
+                )
+            chunk_drifts = []
+            chunk_refs = []
+            chunk_currents = []
+            for chunk_id in unique_chunks:
+                chunk_mask = (chunk_ids == chunk_id).unsqueeze(0)
+                chunk_tokens = chunk_mask.sum()
+                if int(chunk_tokens.item()) <= 0:
+                    continue
+                chunk_ref = ref_log_prob[chunk_mask].mean()
+                chunk_current = current_log_prob[chunk_mask].mean()
+                chunk_refs.append(chunk_ref)
+                chunk_currents.append(chunk_current)
+                chunk_drifts.append(chunk_ref - chunk_current)
+                selected_tokens += int(chunk_tokens.item())
+            if not chunk_drifts:
+                raise RuntimeError(
+                    "route-bottleneck chunk map produced no protected tokens"
+                )
+            chunk_drift_tensor = torch.stack(chunk_drifts)
+            current_tail_chunks = max(
+                1,
+                int(math.ceil(float(cvar_fraction) * len(chunk_drifts))),
+            )
+            route_drift = torch.topk(
+                chunk_drift_tensor,
+                k=current_tail_chunks,
+                largest=True,
+            ).values.mean()
+            margin = micro["pac_anchor_margin"][active_row].reshape(-1)[0].to(
+                current_log_prob.dtype
+            )
+            dual_lambda = micro["pac_anchor_lambda"][active_row].reshape(-1)[0].to(
+                current_log_prob.dtype
+            )
+            closed_loop_risk = micro["pac_anchor_closed_loop_risk"][
+                active_row
+            ].reshape(-1)[0].to(current_log_prob.dtype).clamp(0.0, 1.0)
+            # Teacher forcing can look healthy even after sampled execution
+            # becomes unreliable. Interpolate from the ordinary tolerated
+            # drift at risk=0 to a bounded positive safe-action gain at
+            # risk=1. The exact projection below remains the safety boundary.
+            effective_margin = _closed_loop_effective_margin(
+                margin=margin,
+                risk=closed_loop_risk,
+                max_gain_nats=closed_loop_max_gain_nats,
+            )
+            violation = torch.relu(route_drift - effective_margin)
+            # Backward the unweighted constraint.  Its exact gradient is
+            # compared with the already-snapshotted GRPO gradient before the
+            # dual term is added, so conflict detection is not distorted by
+            # the current lambda value.
+            violation.backward()
+
+            active_forwards += 1
+            selected_chunks += len(chunk_drifts)
+            tail_chunks += current_tail_chunks
+            ref_sum += float(torch.stack(chunk_refs).mean().detach().item())
+            current_sum += float(
+                torch.stack(chunk_currents).mean().detach().item()
+            )
+            drift_sum += float(route_drift.detach().item())
+            violation_sum += float(violation.detach().item())
+            lambda_sum += float(dual_lambda.detach().item())
+            loss_sum += float((dual_lambda * violation).detach().item())
+            closed_loop_risk_sum += float(closed_loop_risk.detach().item())
+            effective_margin_sum += float(effective_margin.detach().item())
+            anchor_id = int(
+                micro["pac_anchor_id"][active_row].reshape(-1)[0].item()
+            )
+
+        if active_forwards <= 0:
+            raise RuntimeError(
+                "route-bottleneck gradient path was enabled without an active anchor"
+            )
+        if active_forwards != 1:
+            raise RuntimeError(
+                "each PPO mini-batch must evaluate exactly one rank-synchronous "
+                f"route anchor, observed={active_forwards}"
+            )
+        scale = 1.0 / float(active_forwards)
+        return {
+            "actor/pac_anchor_id": float(anchor_id),
+            "actor/pac_anchor_tokens": float(selected_tokens),
+            "actor/pac_anchor_tail_tokens": float(tail_chunks),
+            "actor/pac_anchor_ref_logp": ref_sum * scale,
+            "actor/pac_anchor_current_logp": current_sum * scale,
+            "actor/pac_anchor_drift": drift_sum * scale,
+            "actor/pac_anchor_violation": violation_sum * scale,
+            "actor/pac_anchor_lambda": lambda_sum * scale,
+            "actor/pac_anchor_loss": loss_sum * scale,
+            "actor/pac_route_closed_loop_risk": closed_loop_risk_sum * scale,
+            "actor/pac_route_effective_margin": effective_margin_sum * scale,
+            "actor/pac_route_closed_loop_max_gain_nats": float(
+                closed_loop_max_gain_nats
+            ),
+            "actor/pac_route_active_forwards": float(active_forwards),
+            "actor/pac_route_critical_chunks": float(selected_chunks),
+            "actor/pac_route_cvar_chunks": float(tail_chunks),
+        }
+
+    def _restore_or_project_route_gradients(
+        self,
+        *,
+        main_gradients: dict[str, torch.Tensor],
+        dual_lambda: float,
+        mode: str,
+        global_step: int,
+        apply_after_step: int,
+        epsilon: float,
+        min_retention_norm: float,
+        max_correction_ratio: float,
+        max_dual_update_ratio: float,
+        log_per_block: bool,
+    ) -> dict[str, float]:
+        """Apply a first-order no-regression constraint to the GRPO step.
+
+        For a conflicting update, ``g_main + alpha*g_ret`` is the minimum
+        correction whose dot product with the retention gradient is zero.
+        The adaptive dual term is then added.  If that exact correction would
+        exceed the configured trust ratio, the acquisition gradient is
+        dropped for this optimizer step and only the safe retention direction
+        remains; an unsafe clipped projection is never applied silently.
+        """
+
+        if mode not in {"diagnostic", "project"}:
+            raise ValueError("route gradient mode must be diagnostic or project")
+        if float(max_dual_update_ratio) < 0.0:
+            raise ValueError("route max_dual_update_ratio must be non-negative")
+        device = None
+        stream_elements = 1_048_576
+        bucket_stats: dict[str, torch.Tensor] = {}
+        retention_gradients: dict[str, torch.Tensor] = {}
+        for name, parameter in self.actor_module.named_parameters():
+            main = main_gradients.get(name)
+            if main is None:
+                continue
+            if parameter.grad is None:
+                raise RuntimeError(
+                    f"route retention backward produced no gradient for {name!r}"
+                )
+            retention = self._local_grad_tensor(parameter.grad)
+            if tuple(retention.shape) != tuple(main.shape):
+                raise RuntimeError(
+                    f"route gradient shard shape changed for {name!r}"
+                )
+            retention_gradients[name] = retention
+            if device is None:
+                device = retention.device
+            # Do not materialize model-sized FP32 copies of both gradients on
+            # GPU.  Stream host snapshot shards back in bounded chunks and
+            # immediately reduce each chunk to three scalars.
+            values = torch.zeros(3, device=device, dtype=torch.float64)
+            main_flat = main.detach().reshape(-1)
+            retention_flat = retention.detach().reshape(-1)
+            for start in range(0, int(main_flat.numel()), stream_elements):
+                end = min(start + stream_elements, int(main_flat.numel()))
+                main_chunk = main_flat[start:end].to(
+                    device=retention.device,
+                    dtype=torch.float32,
+                    non_blocking=False,
+                )
+                retention_chunk = retention_flat[start:end].to(
+                    dtype=torch.float32
+                )
+                values.add_(
+                    torch.stack(
+                        (
+                            torch.sum(main_chunk * retention_chunk),
+                            torch.sum(main_chunk.square()),
+                            torch.sum(retention_chunk.square()),
+                        )
+                    ).to(dtype=torch.float64)
+                )
+                del main_chunk, retention_chunk
+            bucket = self._ract_gradient_bucket(name)
+            if bucket not in bucket_stats:
+                bucket_stats[bucket] = torch.zeros(
+                    3, device=device, dtype=torch.float64
+                )
+            bucket_stats[bucket].add_(values)
+
+        if not bucket_stats:
+            raise RuntimeError("route gradient repair found no trainable gradients")
+        bucket_names = sorted(bucket_stats)
+        packed = torch.stack([bucket_stats[name] for name in bucket_names])
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+        dot, main_sq, retention_sq = [
+            float(value.item()) for value in packed.sum(dim=0)
+        ]
+        main_norm = math.sqrt(max(main_sq, 0.0))
+        retention_norm = math.sqrt(max(retention_sq, 0.0))
+        cosine = (
+            dot / max(main_norm * retention_norm, float(epsilon))
+            if main_norm > 0.0 and retention_norm > 0.0
+            else 0.0
+        )
+        raw_alpha = max(0.0, -dot / max(retention_sq, float(epsilon)))
+        correction_ratio = (
+            raw_alpha * retention_norm / max(main_norm, float(epsilon))
+            if main_norm > 0.0
+            else 0.0
+        )
+        finite = all(
+            math.isfinite(value)
+            for value in (
+                dot,
+                main_sq,
+                retention_sq,
+                cosine,
+                raw_alpha,
+                correction_ratio,
+                dual_lambda,
+            )
+        )
+        control_active = bool(
+            mode == "project"
+            and int(global_step) >= int(apply_after_step)
+            and retention_norm >= float(min_retention_norm)
+            and finite
+        )
+        conflict = bool(dot < 0.0)
+        should_project = bool(
+            control_active
+            and conflict
+            and correction_ratio <= float(max_correction_ratio)
+        )
+        should_fallback = bool(
+            control_active
+            and conflict
+            and correction_ratio > float(max_correction_ratio)
+        )
+        effective_dual_coefficient = float(dual_lambda)
+        if main_norm > 0.0 and retention_norm > 0.0:
+            effective_dual_coefficient = min(
+                effective_dual_coefficient,
+                float(max_dual_update_ratio)
+                * main_norm
+                / max(retention_norm, float(epsilon)),
+            )
+        dual_update_ratio = (
+            effective_dual_coefficient
+            * retention_norm
+            / max(main_norm, float(epsilon))
+            if main_norm > 0.0
+            else 0.0
+        )
+        if not control_active:
+            retention_coefficient = 0.0
+        elif should_project:
+            retention_coefficient = raw_alpha + effective_dual_coefficient
+        elif should_fallback:
+            retention_coefficient = effective_dual_coefficient
+        else:
+            retention_coefficient = effective_dual_coefficient
+
+        for name, parameter in self.actor_module.named_parameters():
+            main = main_gradients.get(name)
+            if main is None:
+                continue
+            retention = retention_gradients[name]
+            if should_fallback:
+                retention.mul_(retention_coefficient)
+            else:
+                retention_flat = retention.reshape(-1)
+                main_flat = main.reshape(-1)
+                if control_active:
+                    retention_flat.mul_(retention_coefficient)
+                for start in range(
+                    0, int(main_flat.numel()), stream_elements
+                ):
+                    end = min(
+                        start + stream_elements, int(main_flat.numel())
+                    )
+                    main_chunk = main_flat[start:end].to(
+                        device=retention.device,
+                        dtype=retention.dtype,
+                        non_blocking=False,
+                    )
+                    if control_active:
+                        retention_flat[start:end].add_(main_chunk)
+                    else:
+                        retention_flat[start:end].copy_(main_chunk)
+                    del main_chunk
+
+        if should_fallback:
+            post_dot = effective_dual_coefficient * retention_sq
+            final_sq = effective_dual_coefficient**2 * retention_sq
+        else:
+            post_dot = dot + retention_coefficient * retention_sq
+            final_sq = (
+                main_sq
+                + 2.0 * retention_coefficient * dot
+                + retention_coefficient * retention_coefficient * retention_sq
+            )
+        metrics = {
+            "actor/pac_route_grad_main_norm": main_norm,
+            "actor/pac_route_grad_retention_norm": retention_norm,
+            "actor/pac_route_grad_dot": dot,
+            "actor/pac_route_grad_cosine": cosine,
+            "actor/pac_route_grad_conflict": float(conflict),
+            "actor/pac_route_grad_raw_alpha": raw_alpha,
+            "actor/pac_route_grad_correction_ratio": correction_ratio,
+            "actor/pac_route_grad_projection_applied": float(should_project),
+            "actor/pac_route_grad_reference_fallback": float(should_fallback),
+            "actor/pac_route_grad_dual_lambda_raw": float(dual_lambda),
+            "actor/pac_route_grad_dual_coefficient": effective_dual_coefficient,
+            "actor/pac_route_grad_dual_update_ratio": dual_update_ratio,
+            "actor/pac_route_grad_retention_coefficient": retention_coefficient,
+            "actor/pac_route_grad_post_margin": post_dot,
+            "actor/pac_route_grad_final_norm": math.sqrt(max(final_sq, 0.0)),
+            "actor/pac_route_grad_finite": float(finite),
+            "actor/pac_route_grad_control_active": float(control_active),
+        }
+        if log_per_block:
+            for bucket_index, bucket in enumerate(bucket_names):
+                bucket_dot, bucket_main_sq, bucket_retention_sq = [
+                    float(value.item()) for value in packed[bucket_index]
+                ]
+                bucket_denom = math.sqrt(
+                    max(bucket_main_sq * bucket_retention_sq, 0.0)
+                )
+                metrics[f"actor/pac_route_grad_{bucket}_cosine"] = (
+                    bucket_dot / max(bucket_denom, float(epsilon))
+                    if bucket_denom > 0.0
+                    else 0.0
+                )
+                metrics[f"actor/pac_route_grad_{bucket}_main_norm"] = math.sqrt(
+                    max(bucket_main_sq, 0.0)
+                )
+                metrics[
+                    f"actor/pac_route_grad_{bucket}_retention_norm"
+                ] = math.sqrt(max(bucket_retention_sq, 0.0))
+        return metrics
+
     def _backward_ract_cf_component(
         self,
         *,
@@ -650,6 +1184,417 @@ class DataParallelPPOActor(BasePPOActor):
                 )
                 metrics[f"actor/ract_grad_{bucket}_cf_norm"] = math.sqrt(
                     max(bucket_cf_sq, 0.0)
+                )
+        return metrics
+
+    def _backward_structural_component(
+        self,
+        *,
+        micro_batches,
+        temperature: float,
+        multi_turn: bool,
+    ) -> dict[str, float]:
+        """Backward the exact lifecycle-structural PPO objective.
+
+        The ordinary actor pass uses only the official task advantages (plus
+        an optional historical Route-CVaR constraint).  This second sequential
+        pass uses only ``structural_segment_advantages``.  Keeping the two
+        objectives separate makes their parameter-gradient relationship exact
+        even under PPO clipping.
+        """
+
+        clip_ratio = self.config.clip_ratio
+        clip_ratio_low = (
+            self.config.clip_ratio_low
+            if self.config.clip_ratio_low is not None
+            else clip_ratio
+        )
+        clip_ratio_high = (
+            self.config.clip_ratio_high
+            if self.config.clip_ratio_high is not None
+            else clip_ratio
+        )
+        clip_ratio_c = self.config.get("clip_ratio_c", 3.0)
+        structural_loss_sum = 0.0
+        structural_tokens = 0.0
+        active_micro_batches = 0
+        skipped_micro_batches = 0
+
+        for item in micro_batches:
+            if isinstance(item, DataProto):
+                structural_source = item.batch[
+                    "structural_segment_advantages"
+                ]
+            elif isinstance(item, dict):
+                structural_source = item[
+                    "structural_segment_advantages"
+                ]
+            else:
+                raise TypeError(
+                    "unsupported structural-gradient micro-batch type: "
+                    f"{type(item)!r}"
+                )
+
+            # A zero-advantage structural micro-batch contributes exactly a
+            # zero gradient.  Skip its model pass only after a global MAX so
+            # every FSDP rank follows the identical collective schedule.
+            if not _global_tensor_has_nonzero(structural_source):
+                skipped_micro_batches += 1
+                continue
+            active_micro_batches += 1
+
+            if isinstance(item, DataProto):
+                micro = {
+                    **item.batch.to(get_device_id()),
+                    **item.non_tensor_batch,
+                }
+            elif isinstance(item, dict):
+                micro = dict(item)
+                for key, value in micro.items():
+                    if isinstance(value, torch.Tensor):
+                        micro[key] = value.to(get_device_id())
+                    elif key == "multi_modal_inputs" and value is not None:
+                        micro[key] = [
+                            {
+                                inner_key: (
+                                    inner_value.to(get_device_id())
+                                    if isinstance(inner_value, torch.Tensor)
+                                    else inner_value
+                                )
+                                for inner_key, inner_value in item_dict.items()
+                            }
+                            for item_dict in value
+                        ]
+
+            responses = micro["responses"]
+            response_length = responses.size(1)
+            action_or_attn_mask = (
+                micro["action_mask"]
+                if "action_mask" in micro
+                else micro["attention_mask"]
+            )
+            response_mask = (
+                micro["loss_mask"][:, -response_length:]
+                if multi_turn
+                else action_or_attn_mask[:, -response_length:]
+            ).to(torch.float32)
+            structural_advantages = micro[
+                "structural_segment_advantages"
+            ]
+            if structural_advantages.shape != response_mask.shape:
+                raise RuntimeError(
+                    "structural advantage/actor mask shape mismatch in actor"
+                )
+            if "replay_prefix_mask" in micro:
+                assert_no_replay_prefix_loss(
+                    response_mask,
+                    micro["replay_prefix_mask"][:, -response_length:],
+                    context="structural gradient policy loss",
+                )
+
+            _, log_prob = self._forward_micro_batch(
+                micro_batch=micro,
+                temperature=temperature,
+                calculate_entropy=False,
+            )
+            structural_loss, _, _, _ = compute_policy_loss(
+                old_log_prob=micro["old_log_probs"],
+                log_prob=log_prob,
+                advantages=structural_advantages,
+                response_mask=response_mask,
+                cliprange=clip_ratio,
+                cliprange_low=clip_ratio_low,
+                cliprange_high=clip_ratio_high,
+                clip_ratio_c=clip_ratio_c,
+                loss_agg_mode="token-mean",
+            )
+            (structural_loss / self.gradient_accumulation).backward()
+            structural_loss_sum += float(structural_loss.detach().item())
+            structural_tokens += float(
+                (
+                    response_mask.bool()
+                    & structural_advantages.ne(0)
+                ).sum().detach().item()
+            )
+
+        return {
+            "actor/structural_gradient_loss": (
+                structural_loss_sum / max(1, len(micro_batches))
+            ),
+            "actor/structural_gradient_tokens": structural_tokens,
+            "actor/structural_gradient_active_micro_batches": float(
+                active_micro_batches
+            ),
+            "actor/structural_gradient_skipped_micro_batches": float(
+                skipped_micro_batches
+            ),
+        }
+
+    def _restore_or_project_structural_gradients(
+        self,
+        *,
+        primary_gradients: dict[str, torch.Tensor],
+        mode: str,
+        epsilon: float,
+        min_primary_norm: float,
+        min_structural_norm: float,
+        max_structural_norm_ratio: float,
+        log_per_block: bool,
+        task_evidence_reliability: float = 1.0,
+        retention_constraint_active: bool = False,
+        independent_structural_norm_limit: float = 1.0,
+    ) -> dict[str, float]:
+        """Compose task/retention and lifecycle-structural gradients.
+
+        ``parameter.grad`` contains the lifecycle-structural gradient while
+        ``primary_gradients`` is the exact official task gradient plus any
+        active Route-CVaR loss. Historical ``project`` mode retains the strict
+        primary-relative norm cap. ``evidence_adaptive`` instead bounds the
+        auxiliary component by the optimizer's existing global trust radius
+        and removes only the task-evidence-reliable fraction of an opposing
+        component. A genuinely active retention violation restores the strict
+        half-space constraint. The primary/retention vector is never altered.
+        """
+
+        if mode not in {"diagnostic", "project", "evidence_adaptive"}:
+            raise ValueError(
+                "structural gradient mode must be diagnostic, project, or "
+                "evidence_adaptive"
+            )
+        if float(max_structural_norm_ratio) <= 0.0:
+            raise ValueError(
+                "structural max_structural_norm_ratio must be positive"
+            )
+        if not 0.0 <= float(task_evidence_reliability) <= 1.0:
+            raise ValueError(
+                "structural task_evidence_reliability must lie in [0, 1]"
+            )
+        if float(independent_structural_norm_limit) <= 0.0:
+            raise ValueError(
+                "structural independent norm limit must be positive"
+            )
+        device = None
+        stream_elements = 1_048_576
+        bucket_stats: dict[str, torch.Tensor] = {}
+        structural_gradients: dict[str, torch.Tensor] = {}
+        for name, parameter in self.actor_module.named_parameters():
+            primary = primary_gradients.get(name)
+            if primary is None:
+                # A parameter without a trusted primary gradient is outside
+                # the safety reference. Never allow an auxiliary-only update
+                # to bypass the projection simply because it is absent from
+                # the CPU snapshot.
+                if parameter.grad is not None:
+                    self._local_grad_tensor(parameter.grad).zero_()
+                continue
+            if parameter.grad is None:
+                raise RuntimeError(
+                    "structural backward produced no gradient for "
+                    f"{name!r}"
+                )
+            structural = self._local_grad_tensor(parameter.grad)
+            structural_gradients[name] = structural
+            if device is None:
+                device = structural.device
+            values = torch.zeros(3, device=device, dtype=torch.float64)
+            primary_flat = primary.detach().reshape(-1)
+            structural_flat = structural.detach().reshape(-1)
+            for start in range(0, int(primary_flat.numel()), stream_elements):
+                end = min(start + stream_elements, int(primary_flat.numel()))
+                primary_chunk = primary_flat[start:end].to(
+                    device=structural.device,
+                    dtype=torch.float32,
+                    non_blocking=False,
+                )
+                structural_chunk = structural_flat[start:end].to(
+                    dtype=torch.float32
+                )
+                values.add_(
+                    torch.stack(
+                        (
+                            torch.sum(primary_chunk * structural_chunk),
+                            torch.sum(primary_chunk.square()),
+                            torch.sum(structural_chunk.square()),
+                        )
+                    ).to(dtype=torch.float64)
+                )
+                del primary_chunk, structural_chunk
+            bucket = self._ract_gradient_bucket(name)
+            if bucket not in bucket_stats:
+                bucket_stats[bucket] = torch.zeros(
+                    3, device=device, dtype=torch.float64
+                )
+            bucket_stats[bucket].add_(values)
+
+        if not bucket_stats:
+            raise RuntimeError(
+                "structural gradient projection found no trainable gradients"
+            )
+        bucket_names = sorted(bucket_stats)
+        packed = torch.stack([bucket_stats[name] for name in bucket_names])
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(
+                packed, op=torch.distributed.ReduceOp.SUM
+            )
+        dot, primary_sq, structural_sq = [
+            float(value.item()) for value in packed.sum(dim=0)
+        ]
+        primary_norm = math.sqrt(max(primary_sq, 0.0))
+        structural_norm = math.sqrt(max(structural_sq, 0.0))
+        cosine = (
+            dot / max(primary_norm * structural_norm, float(epsilon))
+            if primary_norm > 0.0 and structural_norm > 0.0
+            else 0.0
+        )
+        if mode == "evidence_adaptive":
+            # Do not make useful late structural credit vanish merely because
+            # the success-only task gradient is locally zero. The actor's
+            # existing global grad clip is an independent trust radius and is
+            # applied once more to the final combined update before step().
+            norm_scale = min(
+                1.0,
+                float(independent_structural_norm_limit)
+                / max(structural_norm, float(epsilon)),
+            )
+        else:
+            norm_scale = min(
+                1.0,
+                float(max_structural_norm_ratio)
+                * primary_norm
+                / max(structural_norm, float(epsilon)),
+            )
+        scaled_dot = dot * norm_scale
+        full_projection_alpha = max(
+            0.0,
+            -scaled_dot / max(primary_sq, float(epsilon)),
+        )
+        projection_reliability = (
+            1.0
+            if bool(retention_constraint_active)
+            else float(task_evidence_reliability)
+        )
+        projection_alpha = (
+            full_projection_alpha * projection_reliability
+            if mode == "evidence_adaptive"
+            else full_projection_alpha
+        )
+        finite = all(
+            math.isfinite(value)
+            for value in (
+                dot,
+                primary_sq,
+                structural_sq,
+                cosine,
+                norm_scale,
+                full_projection_alpha,
+                projection_alpha,
+            )
+        )
+        primary_usable = bool(
+            finite
+            and primary_norm >= float(min_primary_norm)
+        )
+        structural_usable = bool(
+            finite and structural_norm >= float(min_structural_norm)
+        )
+        usable = bool(primary_usable and structural_usable)
+        should_project = bool(
+            usable
+            and mode in {"project", "evidence_adaptive"}
+            and scaled_dot < 0.0
+            and projection_alpha > 0.0
+        )
+
+        for name, parameter in self.actor_module.named_parameters():
+            primary = primary_gradients.get(name)
+            if primary is None:
+                continue
+            structural = structural_gradients[name]
+            primary_local = primary.to(
+                device=structural.device,
+                dtype=structural.dtype,
+                non_blocking=False,
+            )
+            if (
+                not finite
+                or not structural_usable
+                or (
+                    mode != "evidence_adaptive"
+                    and not primary_usable
+                )
+                or (
+                    mode == "evidence_adaptive"
+                    and retention_constraint_active
+                    and not primary_usable
+                )
+            ):
+                structural.copy_(primary_local)
+            else:
+                structural.mul_(norm_scale)
+                if should_project and primary_usable:
+                    structural.add_(primary_local, alpha=projection_alpha)
+                structural.add_(primary_local)
+
+        post_structural_primary_dot = (
+            scaled_dot
+            + (
+                projection_alpha * primary_sq
+                if should_project and primary_usable
+                else 0.0
+            )
+        )
+        final_primary_dot = primary_sq + post_structural_primary_dot
+        metrics = {
+            "actor/structural_grad_primary_norm": primary_norm,
+            "actor/structural_grad_structural_norm": structural_norm,
+            "actor/structural_grad_dot": dot,
+            "actor/structural_grad_cosine": cosine,
+            "actor/structural_grad_conflict": float(dot < 0.0),
+            "actor/structural_grad_norm_scale": norm_scale,
+            "actor/structural_grad_independent_norm_limit": float(
+                independent_structural_norm_limit
+            ),
+            "actor/structural_grad_task_evidence_reliability": float(
+                task_evidence_reliability
+            ),
+            "actor/structural_grad_retention_constraint_active": float(
+                retention_constraint_active
+            ),
+            "actor/structural_grad_projection_reliability": float(
+                projection_reliability
+            ),
+            "actor/structural_grad_full_projection_alpha": float(
+                full_projection_alpha
+            ),
+            "actor/structural_grad_projection_alpha": (
+                projection_alpha if should_project else 0.0
+            ),
+            "actor/structural_grad_projection_applied": float(
+                should_project
+            ),
+            "actor/structural_grad_usable": float(usable),
+            "actor/structural_grad_primary_usable": float(primary_usable),
+            "actor/structural_grad_structural_usable": float(
+                structural_usable
+            ),
+            "actor/structural_grad_post_structural_primary_dot": (
+                post_structural_primary_dot
+            ),
+            "actor/structural_grad_final_primary_dot": final_primary_dot,
+            "actor/structural_grad_finite": float(finite),
+        }
+        if log_per_block:
+            for bucket_index, bucket in enumerate(bucket_names):
+                bucket_dot, bucket_primary_sq, bucket_structural_sq = [
+                    float(value.item()) for value in packed[bucket_index]
+                ]
+                denom = math.sqrt(
+                    max(bucket_primary_sq * bucket_structural_sq, 0.0)
+                )
+                metrics[f"actor/structural_grad_{bucket}_cosine"] = (
+                    bucket_dot / max(denom, float(epsilon))
+                    if denom > 0.0
+                    else 0.0
                 )
         return metrics
 
@@ -1155,9 +2100,43 @@ class DataParallelPPOActor(BasePPOActor):
         frontier_guard_active = bool(
             frontier_guard_enabled and global_step >= frontier_guard_start_step
         )
-        if ract_gradient_enabled and frontier_guard_enabled:
+        structural_gradient_cfg = self.config.get(
+            "structural_gradient_guard", {}
+        )
+        structural_gradient_enabled = bool(
+            structural_gradient_cfg.get("enable", False)
+        )
+        structural_gradient_mode = str(
+            structural_gradient_cfg.get("mode", "project")
+        ).lower()
+        structural_task_evidence_reliability = 1.0
+        if (
+            structural_gradient_enabled
+            and structural_gradient_mode == "evidence_adaptive"
+        ):
+            key = "structural_task_evidence_reliability"
+            if key not in data.meta_info:
+                raise RuntimeError(
+                    "evidence-adaptive structural gradients require the "
+                    "pre-dispatch global task-evidence reliability"
+                )
+            structural_task_evidence_reliability = float(
+                data.meta_info[key]
+            )
+            if not 0.0 <= structural_task_evidence_reliability <= 1.0:
+                raise RuntimeError(
+                    "structural task-evidence reliability must lie in [0, 1]"
+                )
+        if sum(
+            int(flag)
+            for flag in (
+                ract_gradient_enabled,
+                frontier_guard_enabled,
+                structural_gradient_enabled,
+            )
+        ) > 1:
             raise ValueError(
-                "RACT gradient repair and frontier gradient guard are mutually "
+                "RACT, Frontier, and structural gradient guards are mutually "
                 "exclusive"
             )
         if ract_gradient_enabled:
@@ -1255,6 +2234,63 @@ class DataParallelPPOActor(BasePPOActor):
                     meta_info=data.meta_info,
                 )
             )
+        structural_gradient_active = False
+        if structural_gradient_enabled:
+            if structural_gradient_mode not in {
+                "diagnostic",
+                "project",
+                "evidence_adaptive",
+            }:
+                raise ValueError(
+                    "structural_gradient_guard.mode must be diagnostic, "
+                    "project, or evidence_adaptive"
+                )
+            required_structural = {
+                "task_trajectory_advantages",
+                "structural_segment_advantages",
+                "structural_task_information_weight",
+            }
+            missing = sorted(required_structural.difference(data.batch.keys()))
+            if missing:
+                raise RuntimeError(
+                    "structural gradient guard requires separated advantages: "
+                    f"{missing}"
+                )
+            if str(self.config.loss_agg_mode) != "token-mean":
+                raise ValueError(
+                    "structural gradient guard requires token-mean loss"
+                )
+            if str(self.config.policy_loss.get("loss_mode", "vanilla")) != "vanilla":
+                raise ValueError(
+                    "structural gradient guard requires vanilla PPO clipping"
+                )
+            if float(self.config.entropy_coeff) != 0.0 or bool(
+                self.config.use_kl_loss
+            ):
+                raise ValueError(
+                    "structural gradient guard isolates policy gradients only"
+                )
+            if bool(self.config.use_dynamic_bsz):
+                raise ValueError(
+                    "structural gradient guard requires fixed micro-batches"
+                )
+            if int(self.config.ppo_epochs) != 1:
+                raise ValueError(
+                    "structural gradient guard requires ppo_epochs=1"
+                )
+            if bool(
+                self.config.get("state_action_il_loss", {}).get(
+                    "enable", False
+                )
+            ):
+                raise ValueError(
+                    "structural gradient guard is incompatible with IL"
+                )
+            structural_gradient_active = (
+                _resolve_structural_gradient_global_activation(
+                    meta_info=data.meta_info
+                )
+            )
 
         select_keys = [
             "responses",
@@ -1269,6 +2305,14 @@ class DataParallelPPOActor(BasePPOActor):
             "ract_prefix_mask",
             "ract_cf_mask",
         ]
+        if structural_gradient_enabled:
+            select_keys.extend(
+                [
+                    "task_trajectory_advantages",
+                    "structural_segment_advantages",
+                    "structural_task_information_weight",
+                ]
+            )
         select_keys.extend(
             _frontier_guard_tensor_keys(
                 enabled=frontier_guard_enabled,
@@ -1277,6 +2321,47 @@ class DataParallelPPOActor(BasePPOActor):
         )
         pac_anchor_cfg = self.config.get("pac_anchor_loss", {})
         pac_anchor_enabled = bool(pac_anchor_cfg.get("enable", False))
+        pac_protection_mode = str(
+            pac_anchor_cfg.get("protection_mode", "route_token_cvar")
+        ).strip().lower()
+        if pac_protection_mode not in {
+            "route_token_cvar",
+            "route_bottleneck",
+        }:
+            raise ValueError(
+                "pac_anchor_loss.protection_mode must be route_token_cvar "
+                "or route_bottleneck"
+            )
+        route_bottleneck_enabled = bool(
+            pac_anchor_enabled and pac_protection_mode == "route_bottleneck"
+        )
+        if route_bottleneck_enabled:
+            route_mode = str(
+                pac_anchor_cfg.get("gradient_mode", "diagnostic")
+            ).lower()
+            if route_mode not in {"diagnostic", "project"}:
+                raise ValueError(
+                    "route-bottleneck gradient_mode must be diagnostic or project"
+                )
+            if str(self.config.loss_agg_mode) != "token-mean":
+                raise ValueError(
+                    "route-bottleneck gradient repair requires token-mean loss"
+                )
+            if bool(self.config.use_dynamic_bsz):
+                raise ValueError(
+                    "route-bottleneck gradient repair requires fixed micro-batches"
+                )
+            if int(self.config.ppo_epochs) != 1:
+                raise ValueError(
+                    "route-bottleneck gradient repair requires ppo_epochs=1"
+                )
+            if structural_gradient_enabled:
+                raise ValueError(
+                    "structural gradient guard currently requires the V6 "
+                    "route_token_cvar path, not route_bottleneck"
+                )
+        else:
+            route_mode = "diagnostic"
         pac_anchor_tensor_keys = [
             "pac_anchor_input_ids",
             "pac_anchor_attention_mask",
@@ -1289,6 +2374,14 @@ class DataParallelPPOActor(BasePPOActor):
             "pac_anchor_margin",
             "pac_anchor_id",
         ]
+        if route_bottleneck_enabled:
+            pac_anchor_tensor_keys.extend(
+                [
+                    "pac_anchor_chunk_ids",
+                    "pac_anchor_closed_loop_risk",
+                ]
+            )
+        present_count = 0
         if pac_anchor_enabled:
             missing = [key for key in pac_anchor_tensor_keys if key not in data.batch]
             if missing:
@@ -1335,6 +2428,67 @@ class DataParallelPPOActor(BasePPOActor):
         metrics = {}
         for epoch in range(self.config.ppo_epochs):
             for batch_idx, data in enumerate(dataloader):
+                # This is reset for every optimizer mini-batch. It becomes a
+                # rank-global strict veto only when the historical Route-CVaR
+                # constraint has an actual positive violation and gradient.
+                pac_retention_violation_local = False
+                if structural_gradient_enabled:
+                    mini_structural_source = (
+                        data.batch["structural_segment_advantages"]
+                        if isinstance(data, DataProto)
+                        else data["structural_segment_advantages"]
+                    )
+                    # The trainer-level flag covers the whole logical step,
+                    # while this actor may perform multiple optimizer
+                    # mini-batches. Never enter a structural backward for an
+                    # empty half-batch merely because another half was active.
+                    mini_batch_structural_active = bool(
+                        structural_gradient_active
+                        and _global_tensor_has_nonzero(
+                            mini_structural_source
+                        )
+                    )
+                else:
+                    mini_batch_structural_active = False
+                if structural_gradient_mode == "evidence_adaptive":
+                    task_information_source = (
+                        data.batch["structural_task_information_weight"]
+                        if isinstance(data, DataProto)
+                        else data["structural_task_information_weight"]
+                    )
+                    local_task_information = torch.sum(
+                        task_information_source.detach().to(
+                            device=get_device_id(), dtype=torch.float64
+                        )
+                    )
+                    if (
+                        torch.distributed.is_available()
+                        and torch.distributed.is_initialized()
+                    ):
+                        torch.distributed.all_reduce(
+                            local_task_information,
+                            op=torch.distributed.ReduceOp.SUM,
+                        )
+                    mini_batch_task_information = float(
+                        local_task_information.item()
+                    )
+                    if (
+                        not math.isfinite(mini_batch_task_information)
+                        or mini_batch_task_information < 0.0
+                    ):
+                        raise RuntimeError(
+                            "optimizer mini-batch task information must be "
+                            "finite and non-negative"
+                        )
+                    mini_batch_task_reliability = (
+                        mini_batch_task_information
+                        / (mini_batch_task_information + 1.0)
+                    )
+                else:
+                    mini_batch_task_information = 0.0
+                    mini_batch_task_reliability = (
+                        structural_task_evidence_reliability
+                    )
                 # split batch into micro_batches
                 mini_batch = data
                 if has_multi_modal_inputs:
@@ -1422,7 +2576,16 @@ class DataParallelPPOActor(BasePPOActor):
                         )
 
                     old_log_prob = data["old_log_probs"]
-                    advantages = data["advantages"]
+                    # Lifecycle structural credit is optimized in a second,
+                    # exact PPO pass below.  The primary pass must therefore
+                    # contain only the official task advantage (plus the
+                    # optional Route-CVaR constraint), never the already
+                    # combined convenience tensor.
+                    advantages = (
+                        data["task_trajectory_advantages"]
+                        if structural_gradient_enabled
+                        else data["advantages"]
+                    )
 
                     clip_ratio = self.config.clip_ratio
                     clip_ratio_low = (
@@ -1610,7 +2773,11 @@ class DataParallelPPOActor(BasePPOActor):
                         loss = policy_loss / self.gradient_accumulation
                     loss.backward()
 
-                    if pac_anchor_enabled and micro_present == 1:
+                    if (
+                        pac_anchor_enabled
+                        and not route_bottleneck_enabled
+                        and micro_present == 1
+                    ):
                         active_anchor_row = int(
                             torch.nonzero(
                                 data["pac_anchor_present"].reshape(-1),
@@ -1706,6 +2873,10 @@ class DataParallelPPOActor(BasePPOActor):
                         ).values.mean()
                         violation = torch.relu(drift - margin)
                         anchor_loss = dual_lambda * violation
+                        pac_retention_violation_local = bool(
+                            pac_retention_violation_local
+                            or float(violation.detach().item()) > 0.0
+                        )
                         # The anchor term is a separate constraint mean, not
                         # one ordinary rollout example.  It is evaluated once
                         # per PPO mini-batch and must therefore retain its full
@@ -1753,6 +2924,179 @@ class DataParallelPPOActor(BasePPOActor):
                             )
                         },
                     )
+
+                if structural_gradient_enabled:
+                    append_to_dict(
+                        metrics,
+                        {
+                            "actor/structural_gradient_active": float(
+                                mini_batch_structural_active
+                            )
+                        },
+                    )
+                    if mini_batch_structural_active:
+                        retention_constraint_active = (
+                            _global_flag_any(pac_retention_violation_local)
+                            if structural_gradient_mode
+                            == "evidence_adaptive"
+                            else False
+                        )
+                        snapshot_device = str(
+                            structural_gradient_cfg.get(
+                                "snapshot_device", "cpu"
+                            )
+                        ).lower()
+                        primary_gradients = self._snapshot_local_gradients(
+                            snapshot_device=snapshot_device
+                        )
+                        self.actor_optimizer.zero_grad()
+                        structural_metrics = (
+                            self._backward_structural_component(
+                                micro_batches=micro_batches,
+                                temperature=temperature,
+                                multi_turn=multi_turn,
+                            )
+                        )
+                        block_every = max(
+                            1,
+                            int(
+                                structural_gradient_cfg.get(
+                                    "per_block_every", 5
+                                )
+                            ),
+                        )
+                        repair_metrics = (
+                            self._restore_or_project_structural_gradients(
+                                primary_gradients=primary_gradients,
+                                mode=structural_gradient_mode,
+                                epsilon=float(
+                                    structural_gradient_cfg.get(
+                                        "epsilon", 1.0e-12
+                                    )
+                                ),
+                                min_primary_norm=float(
+                                    structural_gradient_cfg.get(
+                                        "min_primary_grad_norm", 1.0e-8
+                                    )
+                                ),
+                                min_structural_norm=float(
+                                    structural_gradient_cfg.get(
+                                        "min_structural_grad_norm", 1.0e-8
+                                    )
+                                ),
+                                max_structural_norm_ratio=float(
+                                    structural_gradient_cfg.get(
+                                        "max_structural_norm_ratio", 1.0
+                                    )
+                                ),
+                                task_evidence_reliability=(
+                                    mini_batch_task_reliability
+                                ),
+                                retention_constraint_active=(
+                                    retention_constraint_active
+                                ),
+                                independent_structural_norm_limit=float(
+                                    self.config.grad_clip
+                                ),
+                                log_per_block=(
+                                    global_step >= 0
+                                    and global_step % block_every == 0
+                                ),
+                            )
+                        )
+                        append_to_dict(metrics, structural_metrics)
+                        append_to_dict(metrics, repair_metrics)
+                        append_to_dict(
+                            metrics,
+                            {
+                                "actor/structural_grad_task_information": (
+                                    mini_batch_task_information
+                                ),
+                                "actor/structural_grad_global_batch_reliability": (
+                                    structural_task_evidence_reliability
+                                ),
+                            },
+                        )
+                        append_to_dict(
+                            metrics,
+                            {
+                                "actor/structural_grad_snapshot_cpu": float(
+                                    snapshot_device == "cpu"
+                                )
+                            },
+                        )
+                        del primary_gradients
+
+                if route_bottleneck_enabled and present_count > 0:
+                    snapshot_device = str(
+                        pac_anchor_cfg.get("snapshot_device", "cpu")
+                    ).lower()
+                    main_gradients = self._snapshot_local_gradients(
+                        snapshot_device=snapshot_device
+                    )
+                    self.actor_optimizer.zero_grad()
+                    route_metrics = self._backward_route_bottleneck_component(
+                        micro_batches=micro_batches,
+                        temperature=temperature,
+                        cvar_fraction=float(
+                            pac_anchor_cfg.get("critical_cvar_fraction", 0.50)
+                        ),
+                        closed_loop_max_gain_nats=float(
+                            pac_anchor_cfg.get(
+                                "closed_loop_max_gain_nats", 0.0
+                            )
+                        ),
+                    )
+                    block_every = max(
+                        1,
+                        int(pac_anchor_cfg.get("per_block_every", 5)),
+                    )
+                    route_repair_metrics = (
+                        self._restore_or_project_route_gradients(
+                            main_gradients=main_gradients,
+                            dual_lambda=float(
+                                route_metrics["actor/pac_anchor_lambda"]
+                            ),
+                            mode=route_mode,
+                            global_step=global_step,
+                            apply_after_step=int(
+                                pac_anchor_cfg.get("apply_after_step", 0)
+                            ),
+                            epsilon=float(
+                                pac_anchor_cfg.get("epsilon", 1.0e-12)
+                            ),
+                            min_retention_norm=float(
+                                pac_anchor_cfg.get(
+                                    "min_retention_grad_norm", 1.0e-8
+                                )
+                            ),
+                            max_correction_ratio=float(
+                                pac_anchor_cfg.get(
+                                    "max_correction_ratio", 1.0
+                                )
+                            ),
+                            max_dual_update_ratio=float(
+                                pac_anchor_cfg.get(
+                                    "max_dual_update_ratio", 1.0
+                                )
+                            ),
+                            log_per_block=(
+                                global_step >= 0
+                                and global_step % block_every == 0
+                            ),
+                        )
+                    )
+                    append_to_dict(metrics, route_metrics)
+                    append_to_dict(metrics, route_repair_metrics)
+                    append_to_dict(
+                        metrics,
+                        {
+                            "actor/pac_route_grad_snapshot_cpu": float(
+                                snapshot_device == "cpu"
+                            )
+                        },
+                    )
+                    del main_gradients
 
                 if ract_gradient_enabled:
                     snapshot_device = str(

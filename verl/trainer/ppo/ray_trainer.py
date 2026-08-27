@@ -78,8 +78,12 @@ from verl.trainer.ppo.causal_ract import (
     causal_ract_evidence_rows,
     compute_causal_ract_advantage,
 )
+from verl.trainer.ppo.structural_milestone import (
+    apply_structural_milestone_advantage,
+)
 from tools.rbs.length_frontier import LengthFrontierController
 from tools.rbs.pac_anchor import PACAnchorMemory
+from tools.rbs.route_bottleneck import RouteBottleneckMemory
 
 WorkerType = Type[Worker]
 
@@ -398,10 +402,23 @@ def _length_frontier_group_observations(
         )
     response_mask = batch.batch["response_mask"].float()
     advantages = batch.batch["advantages"].float()
+    task_advantages = batch.batch.get(
+        "task_trajectory_advantages", batch.batch["advantages"]
+    ).float()
+    structural_advantages = batch.batch.get("structural_segment_advantages")
+    if structural_advantages is not None:
+        structural_advantages = structural_advantages.float()
     token_rewards = batch.batch["token_level_rewards"].float()
-    if response_mask.shape != advantages.shape:
+    if response_mask.shape != advantages.shape or task_advantages.shape != advantages.shape:
         raise RuntimeError(
             "length frontier advantage/actor-mask shape mismatch"
+        )
+    if (
+        structural_advantages is not None
+        and structural_advantages.shape != advantages.shape
+    ):
+        raise RuntimeError(
+            "length frontier structural-advantage shape mismatch"
         )
 
     grouped = defaultdict(list)
@@ -498,6 +515,9 @@ def _length_frontier_group_observations(
             actor_tokens = 0.0
         g_acq = g_all if 0 < success_count < rollout_n else 0.0
         e_expand_numerator = 0.0
+        task_expand_numerator = 0.0
+        structural_expand_numerator = 0.0
+        frontier_acquisition_numerator = 0.0
         e_expand = 0.0
         if 0 < success_count < rollout_n:
             branch_successes = [
@@ -522,6 +542,33 @@ def _length_frontier_group_observations(
                 )
                 .sum()
                 .item()
+            )
+            task_expand_numerator = float(
+                (
+                    task_advantages[indices].clamp_min(0.0).square()
+                    * group_mask
+                    * success_mask
+                )
+                .sum()
+                .item()
+            )
+            if structural_advantages is not None:
+                # Structural credit on both successful and failed branches is
+                # useful acquisition evidence inside an accepted task-mixed
+                # group.  It shares the exact actor-advantage scale, so no
+                # hand-written task/structure weighting is introduced.
+                structural_expand_numerator = float(
+                    (
+                        structural_advantages[indices]
+                        .clamp_min(0.0)
+                        .square()
+                        * group_mask
+                    )
+                    .sum()
+                    .item()
+                )
+            frontier_acquisition_numerator = (
+                task_expand_numerator + structural_expand_numerator
             )
             e_expand = e_expand_numerator / actor_tokens
         reward_std = 0.0
@@ -554,6 +601,22 @@ def _length_frontier_group_observations(
             + len(info.get("replay_history_actions", []))
             for info in infos
         )
+        closed_loop_branches = []
+        if frontier_role == "moving_retention":
+            closed_loop_branches = [
+                {
+                    "task_success": bool(
+                        info.get("initial_normal_branch_task_success", False)
+                    ),
+                    "oracle_success": bool(
+                        info.get("initial_normal_branch_oracle_success", False)
+                    ),
+                    "trace": list(
+                        info.get("initial_normal_closed_loop_trace", []) or []
+                    ),
+                }
+                for info in infos
+            ]
         observations.append(
             {
                 "episode_id": episode_id,
@@ -564,6 +627,13 @@ def _length_frontier_group_observations(
                 "g_acq": g_acq,
                 "e_expand": e_expand,
                 "e_expand_numerator": e_expand_numerator,
+                "task_expand_numerator": task_expand_numerator,
+                "structural_expand_numerator": (
+                    structural_expand_numerator
+                ),
+                "frontier_acquisition_numerator": (
+                    frontier_acquisition_numerator
+                ),
                 "actor_tokens": actor_tokens,
                 "sampled_tokens": sampled_tokens,
                 "simulator_actions": discarded_actions + final_actions,
@@ -574,6 +644,7 @@ def _length_frontier_group_observations(
                     / max(1.0, discarded_actions + final_actions)
                 ),
                 "reward_std": max(0.0, reward_std),
+                "closed_loop_branches": closed_loop_branches,
             }
         )
     return observations
@@ -1403,6 +1474,21 @@ class RayPPOTrainer:
                         "uplift_deploy_probability", 0.80
                     )
                 ),
+                moving_structural_signal=bool(
+                    length_frontier_cfg.get(
+                        "moving_structural_signal", False
+                    )
+                ),
+                moving_challenger_gate=bool(
+                    length_frontier_cfg.get(
+                        "moving_challenger_gate", False
+                    )
+                ),
+                moving_task_primary_signal=bool(
+                    length_frontier_cfg.get(
+                        "moving_task_primary_signal", False
+                    )
+                ),
                 expected_bin_counts=(
                     None
                     if expected_counts is None
@@ -1455,7 +1541,23 @@ class RayPPOTrainer:
                     "size 1; anchor row placement must not be guessed for "
                     "sequence-parallel shards"
                 )
-            self.pac_anchor_memory = PACAnchorMemory(
+            protection_mode = str(
+                pac_anchor_cfg.get("protection_mode", "route_token_cvar")
+            ).strip().lower()
+            if protection_mode not in {
+                "route_token_cvar",
+                "route_bottleneck",
+            }:
+                raise RuntimeError(
+                    "algorithm.pac_anchor.protection_mode must be "
+                    "route_token_cvar or route_bottleneck"
+                )
+            memory_class = (
+                RouteBottleneckMemory
+                if protection_mode == "route_bottleneck"
+                else PACAnchorMemory
+            )
+            memory_kwargs = dict(
                 seed=int(pac_anchor_cfg.get("seed", self.config.data.seed)),
                 capacity=int(pac_anchor_cfg.get("capacity", 16)),
                 margin_nats=float(pac_anchor_cfg.get("margin_nats", 0.02)),
@@ -1486,8 +1588,31 @@ class RayPPOTrainer:
                     pac_anchor_cfg.get("bin_drift_ema_decay", 0.80)
                 ),
             )
+            if protection_mode == "route_bottleneck":
+                memory_kwargs.update(
+                    critical_chunks_per_route=int(
+                        pac_anchor_cfg.get("critical_chunks_per_route", 4)
+                    ),
+                    sentinel_period_steps=int(
+                        pac_anchor_cfg.get("sentinel_period_steps", 10)
+                    ),
+                    retention_cooldown_steps=int(
+                        pac_anchor_cfg.get("retention_cooldown_steps", 10)
+                    ),
+                    retention_risk_threshold=float(
+                        pac_anchor_cfg.get("retention_risk_threshold", 0.0)
+                    ),
+                    causal_min_sibling_votes=int(
+                        pac_anchor_cfg.get("causal_min_sibling_votes", 2)
+                    ),
+                    online_capacity=int(
+                        pac_anchor_cfg.get("online_capacity", 24)
+                    ),
+                )
+            self.pac_anchor_memory = memory_class(**memory_kwargs)
             print(
-                "[PAC Anchor] enabled: capacity="
+                "[PAC Anchor] enabled: mode="
+                f"{protection_mode}, capacity="
                 f"{self.pac_anchor_memory.capacity}, margin="
                 f"{self.pac_anchor_memory.margin_nats}, dual_init="
                 f"{self.pac_anchor_memory.dual_lambda}, max_context_tokens="
@@ -2226,6 +2351,28 @@ class RayPPOTrainer:
             )
             return
 
+        # Calibrate the first frozen sentinel against the exact resumed
+        # policy before any continuation update.  Without this pre-queue the
+        # first retention rollout would occur at step+2 and its "baseline"
+        # would already include one potentially forgetting optimizer step.
+        if (
+            isinstance(self.pac_anchor_memory, RouteBottleneckMemory)
+            and self.length_frontier_controller is not None
+            and self.length_frontier_controller.pending_retention_request
+            is None
+        ):
+            bootstrap_retention = self.pac_anchor_memory.next_retention_request(
+                step=self.global_steps
+            )
+            if bootstrap_retention is not None:
+                self.length_frontier_controller.set_retention_request(
+                    bootstrap_retention
+                )
+                print(
+                    "[Route Bottleneck] pre-update sentinel queued="
+                    + json.dumps(bootstrap_retention, sort_keys=True)
+                )
+
         # perform validation before training
         # currently, we only support validation using the reward_function.
         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
@@ -2897,6 +3044,120 @@ class RayPPOTrainer:
                                 multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                                 config=self.config.algorithm,
                             )
+                        structural_cfg = self.config.algorithm.get(
+                            "structural_milestone", {}
+                        )
+                        if bool(structural_cfg.get("enable", False)):
+                            if self.causal_ract_reward_scale is not None:
+                                raise RuntimeError(
+                                    "structural milestone advantage and Causal-RACT "
+                                    "cannot reinterpret the same token advantages"
+                                )
+                            structural_phase_report = None
+                            structural_phase_active = None
+                            structural_phase_scale = None
+                            if bool(
+                                structural_cfg.get(
+                                    "adaptive_phase_enable", False
+                                )
+                            ):
+                                if self.length_frontier_controller is None:
+                                    raise RuntimeError(
+                                        "adaptive structural phase requires the "
+                                        "checkpointable moving Frontier controller"
+                                    )
+                                if bool(
+                                    structural_cfg.get(
+                                        "lifecycle_enable", False
+                                    )
+                                ):
+                                    raise RuntimeError(
+                                        "adaptive V6-to-V9 phase and the retired "
+                                        "K-lifecycle objective are mutually exclusive"
+                                    )
+                                if bool(
+                                    self.config.actor_rollout_ref.actor.get(
+                                        "structural_gradient_guard", {}
+                                    ).get("enable", False)
+                                ):
+                                    raise RuntimeError(
+                                        "adaptive structural phase forbids the "
+                                        "two-pass structural gradient/projection path"
+                                    )
+                                adaptive_phase_mode = str(
+                                    structural_cfg.get(
+                                        "adaptive_phase_mode",
+                                        "maturity_balance",
+                                    )
+                                ).lower()
+                                if adaptive_phase_mode == "maturity_balance":
+                                    structural_phase_report = (
+                                        self.length_frontier_controller
+                                        .update_adaptive_structural_phase(
+                                            step=self.global_steps
+                                        )
+                                    )
+                                elif adaptive_phase_mode == "task_energy_deficit":
+                                    structural_phase_report = (
+                                        self.length_frontier_controller
+                                        .update_adaptive_structural_energy(
+                                            step=self.global_steps
+                                        )
+                                    )
+                                else:
+                                    raise RuntimeError(
+                                        "unsupported adaptive structural phase "
+                                        f"mode: {adaptive_phase_mode!r}"
+                                    )
+                                structural_phase_active = bool(
+                                    structural_phase_report["active"]
+                                )
+                                structural_phase_scale = float(
+                                    structural_phase_report.get(
+                                        "structural_scale",
+                                        1.0
+                                        if structural_phase_active
+                                        else 0.0,
+                                    )
+                                )
+                            (
+                                batch,
+                                structural_metrics,
+                                structural_evidence,
+                            ) = apply_structural_milestone_advantage(
+                                batch,
+                                structural_cfg,
+                                phase_active=structural_phase_active,
+                                phase_scale=structural_phase_scale,
+                                phase_report=structural_phase_report,
+                            )
+                            metrics.update(structural_metrics)
+                            structural_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "structural_milestone_evidence.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            with open(structural_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": int(self.global_steps),
+                                            "metrics": structural_metrics,
+                                            "groups": structural_evidence,
+                                            "adaptive_phase": (
+                                                structural_phase_report
+                                            ),
+                                        },
+                                        sort_keys=True,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
                         frontier_observations = []
                         if self.length_frontier_controller is not None:
                             frontier_observations = (
@@ -2916,6 +3177,59 @@ class RayPPOTrainer:
                                     groups=frontier_observations,
                                 )
                             )
+                            retention_outcomes = []
+                            if isinstance(
+                                self.pac_anchor_memory,
+                                RouteBottleneckMemory,
+                            ):
+                                retention_outcomes = (
+                                    self.pac_anchor_memory.observe_retention_groups(
+                                        step=self.global_steps,
+                                        groups=frontier_observations,
+                                    )
+                                )
+                                if retention_outcomes:
+                                    metrics.update(
+                                        {
+                                            "route_bottleneck/retention_groups": float(
+                                                len(retention_outcomes)
+                                            ),
+                                            "route_bottleneck/retention_success_rate": (
+                                                sum(
+                                                    float(row["success_count"])
+                                                    for row in retention_outcomes
+                                                )
+                                                / (4.0 * len(retention_outcomes))
+                                            ),
+                                            "route_bottleneck/retention_oracle_rate": (
+                                                sum(
+                                                    float(row["oracle_success_count"])
+                                                    for row in retention_outcomes
+                                                )
+                                                / (4.0 * len(retention_outcomes))
+                                            ),
+                                        }
+                                    )
+                                consolidation_signal = (
+                                    self.pac_anchor_memory.consolidation_signal()
+                                )
+                                self.length_frontier_controller.set_consolidation_signal(
+                                    consolidation_signal
+                                )
+                                metrics.update(
+                                    {
+                                        "route_bottleneck/learned_regression_probability": float(
+                                            consolidation_signal[
+                                                "learned_regression_probability"
+                                            ]
+                                        ),
+                                        "route_bottleneck/comparable_checks": float(
+                                            consolidation_signal[
+                                                "comparable_checks"
+                                            ]
+                                        ),
+                                    }
+                                )
                             metrics.update(
                                 {
                                     "length_frontier/window_B": frontier_report[
@@ -2955,6 +3269,57 @@ class RayPPOTrainer:
                                                 float(
                                                     row["sampled_tokens"]
                                                 )
+                                                for row in frontier_observations
+                                            ),
+                                        )
+                                    ),
+                                    "length_frontier/task_expand_per_sampled_token": (
+                                        sum(
+                                            float(
+                                                row[
+                                                    "task_expand_numerator"
+                                                ]
+                                            )
+                                            for row in frontier_observations
+                                        )
+                                        / max(
+                                            1.0,
+                                            sum(
+                                                float(row["sampled_tokens"])
+                                                for row in frontier_observations
+                                            ),
+                                        )
+                                    ),
+                                    "length_frontier/structural_expand_per_sampled_token": (
+                                        sum(
+                                            float(
+                                                row[
+                                                    "structural_expand_numerator"
+                                                ]
+                                            )
+                                            for row in frontier_observations
+                                        )
+                                        / max(
+                                            1.0,
+                                            sum(
+                                                float(row["sampled_tokens"])
+                                                for row in frontier_observations
+                                            ),
+                                        )
+                                    ),
+                                    "length_frontier/acquisition_per_sampled_token": (
+                                        sum(
+                                            float(
+                                                row[
+                                                    "frontier_acquisition_numerator"
+                                                ]
+                                            )
+                                            for row in frontier_observations
+                                        )
+                                        / max(
+                                            1.0,
+                                            sum(
+                                                float(row["sampled_tokens"])
                                                 for row in frontier_observations
                                             ),
                                         )
@@ -3132,6 +3497,82 @@ class RayPPOTrainer:
                                             ),
                                         }
                                     )
+                            moving_report = frontier_report.get(
+                                "moving_anchor"
+                            )
+                            if moving_report:
+                                metrics.update(
+                                    {
+                                        "length_frontier/moving_main_bin": float(
+                                            moving_report["frontier_level"]
+                                        ),
+                                        "length_frontier/moving_probe_bin": float(
+                                            moving_report["probe_bin"]
+                                        ),
+                                        "length_frontier/moving_probe_enabled": float(
+                                            moving_report["probe_enabled"]
+                                        ),
+                                        "length_frontier/moving_challenger_probability": float(
+                                            moving_report.get(
+                                                "challenger_probability", 0.0
+                                            )
+                                        ),
+                                        "length_frontier/moving_challenger_ratio": float(
+                                            moving_report.get(
+                                                "challenger_efficiency_ratio",
+                                                0.0,
+                                            )
+                                        ),
+                                        "length_frontier/moving_probe_realized_probability": float(
+                                            moving_report.get(
+                                                "probe_realized_probability",
+                                                0.0,
+                                            )
+                                        ),
+                                        "length_frontier/moving_probe_realized_ratio": float(
+                                            moving_report.get(
+                                                "probe_realized_efficiency_ratio",
+                                                0.0,
+                                            )
+                                        ),
+                                        "length_frontier/moving_probe_realized_safe": float(
+                                            moving_report.get(
+                                                "probe_realized_safe", True
+                                            )
+                                        ),
+                                    }
+                                )
+                                for row in moving_report["bins"]:
+                                    length_bin = int(row["length_bin"])
+                                    prefix = (
+                                        f"length_frontier/moving_B{length_bin}"
+                                    )
+                                    metrics.update(
+                                        {
+                                            f"{prefix}_reference_groups": float(
+                                                row["reference_group_count"]
+                                            ),
+                                            f"{prefix}_main_groups": float(
+                                                row["main_group_count"]
+                                            ),
+                                            f"{prefix}_probe_groups": float(
+                                                row["probe_group_count"]
+                                            ),
+                                            f"{prefix}_reference_efficiency": float(
+                                                row["joint_efficiency_mean"]
+                                            ),
+                                            f"{prefix}_main_efficiency": float(
+                                                row[
+                                                    "main_joint_efficiency_mean"
+                                                ]
+                                            ),
+                                            f"{prefix}_probe_efficiency": float(
+                                                row[
+                                                    "probe_joint_efficiency_mean"
+                                                ]
+                                            ),
+                                        }
+                                    )
                             frontier_log = os.path.join(
                                 self.config.trainer.default_local_dir,
                                 "length_frontier.jsonl",
@@ -3230,6 +3671,14 @@ class RayPPOTrainer:
                         frontier_guard_enabled = bool(
                             frontier_guard_cfg.get("enable", False)
                         )
+                        structural_gradient_cfg = (
+                            self.config.actor_rollout_ref.actor.get(
+                                "structural_gradient_guard", {}
+                            )
+                        )
+                        structural_gradient_enabled = bool(
+                            structural_gradient_cfg.get("enable", False)
+                        )
                         if frontier_guard_enabled:
                             if self.length_frontier_controller is None:
                                 raise RuntimeError(
@@ -3239,6 +3688,50 @@ class RayPPOTrainer:
                             metrics.update(
                                 _attach_frontier_gradient_guard_masks(batch)
                             )
+                        if structural_gradient_enabled:
+                            required_structural = {
+                                "task_trajectory_advantages",
+                                "structural_segment_advantages",
+                            }
+                            missing = sorted(
+                                required_structural.difference(batch.batch.keys())
+                            )
+                            if missing:
+                                raise RuntimeError(
+                                    "structural gradient guard requires lifecycle "
+                                    f"advantages before actor dispatch: {missing}"
+                                )
+                            # This decision is computed once on the full global
+                            # batch.  Every actor rank therefore executes the
+                            # same extra forward/backward and collectives even
+                            # if one local shard has no credited segment.
+                            structural_gradient_active = bool(
+                                torch.count_nonzero(
+                                    batch.batch[
+                                        "structural_segment_advantages"
+                                    ]
+                                ).item()
+                            )
+                            task_evidence_reliability = float(
+                                metrics.get(
+                                    "structural_milestone/task_evidence_reliability",
+                                    -1.0,
+                                )
+                            )
+                            if not 0.0 <= task_evidence_reliability <= 1.0:
+                                raise RuntimeError(
+                                    "structural task-evidence reliability must "
+                                    "be present and lie in [0, 1]"
+                                )
+                            batch.meta_info[
+                                "structural_gradient_global_active"
+                            ] = structural_gradient_active
+                            batch.meta_info[
+                                "structural_task_evidence_reliability"
+                            ] = task_evidence_reliability
+                            metrics[
+                                "structural_milestone/gradient_global_active"
+                            ] = float(structural_gradient_active)
                         # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
@@ -3269,6 +3762,35 @@ class RayPPOTrainer:
                                             "step": int(self.global_steps),
                                             "metrics": guard_metrics,
                                             "initial_groups": frontier_observations,
+                                        },
+                                        sort_keys=True,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                        if structural_gradient_enabled:
+                            structural_gradient_metrics = {
+                                key: float(value)
+                                for key, value in metrics.items()
+                                if key.startswith("actor/structural_grad")
+                                or key.startswith("structural_milestone/")
+                            }
+                            evidence_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "structural_gradient_evidence.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            with open(evidence_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": int(self.global_steps),
+                                            "metrics": structural_gradient_metrics,
                                         },
                                         sort_keys=True,
                                         allow_nan=False,
@@ -3353,9 +3875,43 @@ class RayPPOTrainer:
                                     ),
                                 }
                             )
+                            retention_request = None
+                            if isinstance(
+                                self.pac_anchor_memory,
+                                RouteBottleneckMemory,
+                            ):
+                                retention_request = (
+                                    self.pac_anchor_memory.next_retention_request(
+                                        step=self.global_steps
+                                    )
+                                )
+                                if retention_request is not None:
+                                    if self.length_frontier_controller is None:
+                                        raise RuntimeError(
+                                            "route-bottleneck retention requires "
+                                            "the checkpointable episode sampler"
+                                        )
+                                    self.length_frontier_controller.set_retention_request(
+                                        retention_request
+                                    )
+                                    metrics.update(
+                                        {
+                                            "route_bottleneck/requested": 1.0,
+                                            "route_bottleneck/request_risk": float(
+                                                retention_request["risk"]
+                                            ),
+                                        }
+                                    )
                             pac_log = os.path.join(
                                 self.config.trainer.default_local_dir,
-                                "pac_mechanism.jsonl",
+                                (
+                                    "route_bottleneck_mechanism.jsonl"
+                                    if isinstance(
+                                        self.pac_anchor_memory,
+                                        RouteBottleneckMemory,
+                                    )
+                                    else "pac_mechanism.jsonl"
+                                ),
                             )
                             with open(pac_log, "a") as handle:
                                 handle.write(
@@ -3369,6 +3925,20 @@ class RayPPOTrainer:
                                                 self.pac_anchor_memory.evidence_rows()
                                             ),
                                             "initial_groups": frontier_observations,
+                                            "retention_outcomes": (
+                                                retention_outcomes
+                                                if "retention_outcomes" in locals()
+                                                else []
+                                            ),
+                                            "next_retention_request": retention_request,
+                                            "consolidation_signal": (
+                                                self.pac_anchor_memory.consolidation_signal()
+                                                if isinstance(
+                                                    self.pac_anchor_memory,
+                                                    RouteBottleneckMemory,
+                                                )
+                                                else None
+                                            ),
                                         },
                                         sort_keys=True,
                                     )

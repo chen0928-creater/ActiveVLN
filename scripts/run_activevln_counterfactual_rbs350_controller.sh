@@ -26,13 +26,14 @@ TRAIN_SERVER_PORT=5001
 EVAL_VLLM_PORT=8003
 TRAIN_SERVER_URL=http://127.0.0.1:${TRAIN_SERVER_PORT}
 EVAL_API_BASE=http://127.0.0.1:${EVAL_VLLM_PORT}/v1
-TRAIN_SERVER_GPUS=0,1
-TRAINER_GPUS=2,3
-EVAL_HABITAT_GPUS=0,1
-EVAL_VLLM_GPUS=2,3
+TRAIN_SERVER_GPUS=${TRAIN_SERVER_GPUS:-0,1}
+TRAINER_GPUS=${TRAINER_GPUS:-2,3}
+EVAL_HABITAT_GPUS=${EVAL_HABITAT_GPUS:-${TRAIN_SERVER_GPUS}}
+EVAL_VLLM_GPUS=${EVAL_VLLM_GPUS:-${TRAINER_GPUS}}
 EVAL_CHUNKS=${EVAL_CHUNKS:-16}
 EVAL_MAX_ATTEMPTS=${EVAL_MAX_ATTEMPTS:-3}
 CONTROLLER_RESUME_FROM_PATH=${CONTROLLER_RESUME_FROM_PATH:-}
+PROTECTED_EXTERNAL_RESUME_PATH=${PROTECTED_EXTERNAL_RESUME_PATH:-}
 CONTROLLER_FINAL_STEP=${CONTROLLER_FINAL_STEP:-350}
 FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
 EVAL_EPISODES=${EVAL_EPISODES:-500}
@@ -45,6 +46,10 @@ FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
 FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
+STRUCTURAL_ADAPTIVE_PHASE_ENABLE=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE:-0}
+STRUCTURAL_ADAPTIVE_PHASE_MODE=${STRUCTURAL_ADAPTIVE_PHASE_MODE:-maturity_balance}
+STRUCTURAL_GRADIENT_GUARD_ENABLE=${STRUCTURAL_GRADIENT_GUARD_ENABLE:-0}
+PAC_PROTECTION_MODE=${PAC_PROTECTION_MODE:-route_token_cvar}
 SAVE_FREQ=${SAVE_FREQ:-50}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-8}
 MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-8}
@@ -390,6 +395,11 @@ current = {
         if step == 0
         else str(checkpoint_root / f"global_step_{step}" / "actor" / "huggingface")
     ),
+    "training_checkpoint": (
+        None
+        if step == 0
+        else str(checkpoint_root / f"global_step_{step}")
+    ),
     "metrics": metrics,
 }
 best = current if old is None or rank(current) > rank(old) else old
@@ -404,6 +414,8 @@ except FileNotFoundError:
     pass
 if int(best["step"]) == 0:
     temporary_link.symlink_to(initial_model)
+elif best.get("training_checkpoint"):
+    temporary_link.symlink_to(best["training_checkpoint"])
 else:
     temporary_link.symlink_to(f"global_step_{best['step']}")
 os.replace(temporary_link, link)
@@ -473,6 +485,7 @@ run_train_stage() {
   start_training_server "to${target}"
   export RAY_TMPDIR="${TRAIN_RAY_TMP}"
   CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
+  EXPECTED_TRAINER_GPUS="${TRAINER_GPUS}" \
   RUN_TAG="${RUN_TAG}" \
   EXPERIMENT_NAME="${EXPERIMENT_NAME}" \
   LOG_ROOT="${LOG_ROOT}" \
@@ -490,6 +503,7 @@ run_train_stage() {
   DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
   LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
   DUAL_STATE_COMPLETION_ENABLE="${DUAL_STATE_COMPLETION_ENABLE}" \
+  STRUCTURAL_ADAPTIVE_PHASE_MODE="${STRUCTURAL_ADAPTIVE_PHASE_MODE}" \
   COMPLETION_FRESH_AGE_MIN="${COMPLETION_FRESH_AGE_MIN:-1}" \
   COMPLETION_FRESH_AGE_MAX="${COMPLETION_FRESH_AGE_MAX:-3}" \
   bash scripts/run_activevln_counterfactual_rbs_grpo.sh
@@ -552,6 +566,7 @@ run_smoke() {
     # intervention as soon as a mixed reference exists.  The gradient guard is
     # therefore exercised even if every stochastic AMR retry happens to be 0/4.
     CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
+    EXPECTED_TRAINER_GPUS="${TRAINER_GPUS}" \
     RUN_TAG="${RUN_TAG}_smoke" \
     EXPERIMENT_NAME="${smoke_name}" \
     LOG_ROOT="${LOG_ROOT}" \
@@ -567,6 +582,7 @@ run_smoke() {
     DUAL_FRONTIER_ENABLE="${DUAL_FRONTIER_ENABLE}" \
     LENGTH_FRONTIER_MODE="${LENGTH_FRONTIER_MODE}" \
     DUAL_STATE_COMPLETION_ENABLE="${DUAL_STATE_COMPLETION_ENABLE}" \
+    STRUCTURAL_ADAPTIVE_PHASE_MODE="${STRUCTURAL_ADAPTIVE_PHASE_MODE}" \
     CONSTRAINED_MIN_GROUPS=$([[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]] && echo 1 || echo "${CONSTRAINED_MIN_GROUPS:-8}") \
     CONSTRAINED_MIN_MIXED_GROUPS=$([[ "${LENGTH_FRONTIER_MODE}" == "constrained_v4" ]] && echo 1 || echo "${CONSTRAINED_MIN_MIXED_GROUPS:-2}") \
     RBS_MIN_PROGRESS_M=0.0 \
@@ -658,6 +674,70 @@ print(
 )
 PY
     fi
+    if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" ]]; then
+      "${TRAIN_PYTHON}" - \
+        "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" \
+        "${smoke_dir}/checkpoints/structural_milestone_evidence.jsonl" \
+        "${smoke_dir}/checkpoints/structural_gradient_evidence.jsonl" \
+        "${STRUCTURAL_ADAPTIVE_PHASE_MODE}" <<'PY'
+import json
+import pathlib
+import sys
+
+import torch
+
+frontier_path = pathlib.Path(sys.argv[1])
+evidence_path = pathlib.Path(sys.argv[2])
+projection_path = pathlib.Path(sys.argv[3])
+mode = sys.argv[4]
+state = torch.load(frontier_path, map_location="cpu", weights_only=False)
+state_key = (
+    "adaptive_structural_energy_state"
+    if mode == "task_energy_deficit"
+    else "adaptive_structural_phase_state"
+)
+phase = state.get(state_key) or {}
+if phase.get("phase") != "acquire":
+    raise RuntimeError(f"adaptive smoke did not preserve V6 acquisition: {phase}")
+if projection_path.exists():
+    raise RuntimeError(
+        f"adaptive no-projection run unexpectedly wrote {projection_path}"
+    )
+if not evidence_path.is_file():
+    raise RuntimeError(f"adaptive structural evidence is missing: {evidence_path}")
+rows = [
+    json.loads(line)
+    for line in evidence_path.read_text().splitlines()
+    if line.strip()
+]
+if not rows:
+    raise RuntimeError("adaptive structural smoke produced no evidence rows")
+for row in rows:
+    metrics = row.get("metrics", {})
+    if metrics.get("structural_milestone/adaptive_phase_enabled") != 1.0:
+        raise RuntimeError(f"adaptive phase flag missing: {row}")
+    if metrics.get("structural_milestone/adaptive_phase_active") != 0.0:
+        raise RuntimeError(f"structural actor credit activated during smoke: {row}")
+    if metrics.get("structural_milestone/adaptive_phase_scale") != 0.0:
+        raise RuntimeError(f"nonzero early adaptive structural scale: {row}")
+    if metrics.get("structural_milestone/effective_lambda") != 0.0:
+        raise RuntimeError(f"nonzero early structural lambda: {row}")
+    if metrics.get("structural_milestone/applied_actor_tokens") != 0.0:
+        raise RuntimeError(f"early structural tokens entered actor loss: {row}")
+print(
+    "Adaptive V6 acquisition smoke exercised:",
+    json.dumps(
+        {
+            "rows": len(rows),
+            "phase": phase.get("phase"),
+            "mode": mode,
+            "projection_log": False,
+        },
+        sort_keys=True,
+    ),
+)
+PY
+    fi
     if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
       "${TRAIN_PYTHON}" - \
         "${smoke_dir}/checkpoints/frontier_gradient_evidence.jsonl" <<'PY'
@@ -699,6 +779,85 @@ print(
                 row["metrics"].get(
                     "actor/frontier_guard_grad_projection_applied", 0.0
                 ) > 0.0
+                for row in active
+            ),
+        },
+        sort_keys=True,
+    ),
+)
+PY
+    fi
+    if [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+      "${TRAIN_PYTHON}" - \
+        "${smoke_dir}/checkpoints/structural_gradient_evidence.jsonl" <<'PY'
+import json
+import math
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+if not path.is_file():
+    raise RuntimeError(f"structural gradient evidence is missing: {path}")
+rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+active = [
+    row for row in rows
+    if row.get("metrics", {}).get("actor/structural_gradient_active", 0.0) > 0.0
+]
+if not active:
+    raise RuntimeError("lifecycle structural gradient was never active in smoke")
+if not any(
+    row["metrics"].get("actor/structural_gradient_tokens", 0.0) > 0.0
+    for row in active
+):
+    raise RuntimeError("structural smoke produced no credited actor tokens")
+for row in active:
+    metrics = row["metrics"]
+    active_micro_batches = metrics.get(
+        "actor/structural_gradient_active_micro_batches"
+    )
+    skipped_micro_batches = metrics.get(
+        "actor/structural_gradient_skipped_micro_batches"
+    )
+    if active_micro_batches is None or skipped_micro_batches is None:
+        raise RuntimeError(
+            f"structural sparse-pass evidence is missing: {row}"
+        )
+    if active_micro_batches <= 0.0 or skipped_micro_batches < 0.0:
+        raise RuntimeError(
+            f"invalid structural sparse-pass counts: {row}"
+        )
+    if metrics.get("actor/structural_grad_finite") != 1.0:
+        raise RuntimeError(f"non-finite structural gradient evidence: {row}")
+    final_dot = metrics.get("actor/structural_grad_final_primary_dot")
+    if final_dot is not None and final_dot < -1.0e-6:
+        raise RuntimeError(
+            f"structural update opposes the primary gradient after repair: {row}"
+        )
+    for key, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"non-finite {key}: {value}")
+print(
+    "Lifecycle structural gradient smoke exercised:",
+    json.dumps(
+        {
+            "rows": len(rows),
+            "active_rows": len(active),
+            "projection_rows": sum(
+                row["metrics"].get(
+                    "actor/structural_grad_projection_applied", 0.0
+                ) > 0.0
+                for row in active
+            ),
+            "active_micro_batches": sum(
+                row["metrics"].get(
+                    "actor/structural_gradient_active_micro_batches", 0.0
+                )
+                for row in active
+            ),
+            "skipped_micro_batches": sum(
+                row["metrics"].get(
+                    "actor/structural_gradient_skipped_micro_batches", 0.0
+                )
                 for row in active
             ),
         },
@@ -776,8 +935,13 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
   resume=$(readlink -f "${CONTROLLER_RESUME_FROM_PATH}")
   expected_checkpoint_root=$(readlink -f "${CHECKPOINT_ROOT}")
   if [[ "$(dirname "${resume}")" != "${expected_checkpoint_root}" ]]; then
-    echo "Controller resume checkpoint must belong to ${expected_checkpoint_root}: ${resume}" >&2
-    exit 1
+    if [[ -z "${PROTECTED_EXTERNAL_RESUME_PATH}" ]] \
+      || [[ "${resume}" != "$(readlink -f "${PROTECTED_EXTERNAL_RESUME_PATH}")" ]] \
+      || [[ "${resume}" != /userdata/chenkq/* ]]; then
+      echo "Controller resume checkpoint must belong to ${expected_checkpoint_root}, or exactly match the protected external fork path: ${resume}" >&2
+      exit 1
+    fi
+    echo "Controller accepted protected external full-state fork: ${resume}"
   fi
   resume_step=${resume##*global_step_}
   if ! [[ "${resume_step}" =~ ^[0-9]+$ ]] \
@@ -891,8 +1055,29 @@ fi
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
       echo "optimizer_initialization=official_SFT_schedule"
     elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
-      echo "method=Reference-Gated Persistent Moving-Frontier GRPO with Stratified Route-CVaR v6.1"
-      echo "method_scope=always-on Main plus reference-only adjacent transition and age-gated five-bin behavioral retention"
+      if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" ]]; then
+        if [[ "${STRUCTURAL_ADAPTIVE_PHASE_MODE}" == "task_energy_deficit" ]]; then
+          echo "method=Task-Signal-Deficit Moving-Frontier Structural GRPO v14"
+          echo "method_scope=exact V6 acquisition followed by confidence-gated continuous V9 energy-complement credit; no parameter-gradient projection"
+        else
+          echo "method=Phase-Adaptive Moving-Frontier Structural GRPO v13"
+          echo "method_scope=exact V6 task acquisition followed by reference-gated exact V9 single-pass structural refinement; no parameter-gradient projection"
+        fi
+      elif [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+        echo "method=Task-Primary Capability-Lifecycle GRPO v11"
+        echo "method_scope=task-only moving acquisition frontier plus K-gated physical-action consolidation and exact auxiliary-only gradient projection"
+      elif [[ "${PAC_PROTECTION_MODE}" == "route_bottleneck" ]]; then
+        if [[ "${ROUTE_BOTTLENECK_VARIANT:-closed_loop_v7}" == "causal_consolidation_v8_auto" ]]; then
+          echo "method=Causal Consolidation Moving-Frontier GRPO v8-auto"
+          echo "method_scope=V6 acquisition plus exact-prefix causal anchors, current-policy closed-loop sentinels, learned consolidation gating, and regression-only gradient projection"
+        else
+          echo "method=Closed-Loop Route-Bottleneck Moving-Frontier GRPO v7"
+          echo "method_scope=V6 acquisition plus critical action-chunk CVaR, closed-loop training sentinels, and exact no-regression gradient projection"
+        fi
+      else
+        echo "method=Reference-Gated Persistent Moving-Frontier GRPO with Stratified Route-CVaR v6.1"
+        echo "method_scope=always-on Main plus reference-only adjacent transition and age-gated five-bin behavioral retention"
+      fi
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
       echo "pac_anchor_min_age_steps=${PAC_ANCHOR_MIN_AGE_STEPS:-5}"
       echo "pac_anchor_max_bin_check_gap_steps=${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}"
@@ -915,6 +1100,26 @@ fi
   echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
   echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
   echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
+  echo "structural_milestone_enable=${STRUCTURAL_MILESTONE_ENABLE:-0}"
+  echo "structural_adaptive_phase_enable=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}"
+  echo "structural_adaptive_phase_mode=${STRUCTURAL_ADAPTIVE_PHASE_MODE}"
+  echo "structural_lifecycle_enable=${STRUCTURAL_LIFECYCLE_ENABLE:-0}"
+  echo "structural_gradient_guard_enable=${STRUCTURAL_GRADIENT_GUARD_ENABLE}"
+  echo "structural_gradient_guard_mode=${STRUCTURAL_GRADIENT_GUARD_MODE:-project}"
+  echo "structural_gradient_max_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO:-1.0}"
+  echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL:-0}"
+  echo "pac_protection_mode=${PAC_PROTECTION_MODE}"
+  echo "route_bottleneck_variant=${ROUTE_BOTTLENECK_VARIANT:-closed_loop_v7}"
+  echo "pac_route_critical_chunks=${PAC_ROUTE_CRITICAL_CHUNKS:-4}"
+  echo "pac_route_sentinel_period=${PAC_ROUTE_SENTINEL_PERIOD:-10}"
+  echo "pac_route_retention_cooldown=${PAC_ROUTE_RETENTION_COOLDOWN:-10}"
+  echo "pac_route_gradient_mode=${PAC_ROUTE_GRADIENT_MODE:-diagnostic}"
+  echo "pac_route_gradient_apply_after_step=${PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP:-0}"
+  echo "pac_route_cvar_fraction=${PAC_ROUTE_CVAR_FRACTION:-0.50}"
+  echo "pac_route_closed_loop_max_gain_nats=${PAC_ROUTE_CLOSED_LOOP_MAX_GAIN_NATS:-0.0}"
+  echo "pac_route_max_correction_ratio=${PAC_ROUTE_MAX_CORRECTION_RATIO:-1.0}"
+  echo "pac_route_max_dual_update_ratio=${PAC_ROUTE_MAX_DUAL_UPDATE_RATIO:-1.0}"
+  echo "rollout_gpu_memory_utilization=${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.42}"
   echo "recovery_checkpoint_frequency=${SAVE_FREQ}"
   echo "max_actor_recovery_checkpoints=${MAX_ACTOR_CKPT_TO_KEEP}"
   echo "max_critic_recovery_checkpoints=${MAX_CRITIC_CKPT_TO_KEEP}"
@@ -937,8 +1142,8 @@ fi
   echo "official_eval_atomic_episode_results=true"
   echo "official_eval_requires_exact_fixed_id_set=true"
   echo "training_normal_budget=min(2*GT,120),turns=40,retries=2"
-  echo "training_gpus=2,3"
-  echo "training_habitat_gpus=0,1"
+  echo "training_gpus=${TRAINER_GPUS}"
+  echo "training_habitat_gpus=${TRAIN_SERVER_GPUS}"
   echo "model=${MODEL_PATH}"
   echo "train_parquet=${TRAIN_PARQUET}"
   echo "val_parquet=${VAL_PARQUET}"
@@ -957,17 +1162,35 @@ fi
     scripts/run_activevln_uplift_anchor_v5_350_controller.sh \
     UPLIFT_ANCHOR_V5_RUN_SPEC.md \
     scripts/run_activevln_moving_anchor_v6_350_controller.sh \
+    scripts/run_activevln_route_bottleneck_v7_400_controller.sh \
+    scripts/run_activevln_causal_consolidation_v8_400_controller.sh \
+    scripts/run_activevln_causal_consolidation_v8_smoke.sh \
+    scripts/run_activevln_structural_milestone_v9_400_controller.sh \
+    scripts/run_activevln_task_primary_lifecycle_v11_350_controller.sh \
+    scripts/run_activevln_evidence_adaptive_lifecycle_v12_350_controller.sh \
+    scripts/run_activevln_phase_adaptive_v13_350_controller.sh \
+    scripts/run_activevln_task_signal_deficit_v14_350_controller.sh \
     MOVING_ANCHOR_V6_RUN_SPEC.md \
+    ROUTE_BOTTLENECK_V7_RUN_SPEC.md \
+    CAUSAL_CONSOLIDATION_V8_RUN_SPEC.md \
+    STRUCTURAL_MILESTONE_V9_RUN_SPEC.md \
+    TASK_PRIMARY_LIFECYCLE_V11_RUN_SPEC.md \
+    EVIDENCE_ADAPTIVE_LIFECYCLE_V12_RUN_SPEC.md \
+    PHASE_ADAPTIVE_V13_RUN_SPEC.md \
+    TASK_SIGNAL_DEFICIT_V14_RUN_SPEC.md \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
     tools/rbs/analyze_constrained_v4.py \
     tools/rbs/pac_anchor.py \
+    tools/rbs/route_bottleneck.py \
     tools/rbs/build_stratified_eval_proxy.py \
     tools/rbs/migrate_progressive_frontier_v3.py \
     tools/rbs/summarize_official_eval.py \
     verl/workers/agent/parallel_env_vlnce.py \
     verl/workers/actor/dp_actor.py \
     verl/trainer/ppo/ray_trainer.py \
+    verl/trainer/ppo/structural_milestone.py \
+    vlnce_server/utils/structural_milestones.py \
     examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
     eval/vlnce/eval_vlnce.py \
     scripts/run_activevln_pac_rl350_intervention100.sh \
@@ -976,7 +1199,7 @@ fi
 } > "${MANIFEST_PATH}"
 
 nvidia-smi
-echo "CUDA_VISIBLE_DEVICES will be explicit per phase: server/eval Habitat=0,1; trainer/eval vLLM=2,3"
+echo "CUDA_VISIBLE_DEVICES will be explicit per phase: server/eval Habitat=${TRAIN_SERVER_GPUS}; trainer/eval vLLM=${TRAINER_GPUS}"
 df -h /userdata
 df -h /dev/shm
 ulimit -n

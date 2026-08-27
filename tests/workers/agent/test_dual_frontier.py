@@ -27,7 +27,15 @@ class _Dataset:
         self.dataframe = _Frame(extra_infos)
 
 
-def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
+def _make_controller(
+    tmp_path,
+    seed=7,
+    sampling_mode="global_v1",
+    *,
+    moving_structural_signal=False,
+    moving_challenger_gate=False,
+    moving_task_primary_signal=False,
+):
     lengths = [40, 45, 55, 65, 80]
     extra_infos = []
     raw_gt = {}
@@ -92,6 +100,9 @@ def _make_controller(tmp_path, seed=7, sampling_mode="global_v1"):
         ),
         controller_period=(10 if sampling_mode == "moving_anchor_v6" else 20),
         warmup_steps=(20 if sampling_mode == "moving_anchor_v6" else 20),
+        moving_structural_signal=moving_structural_signal,
+        moving_challenger_gate=moving_challenger_gate,
+        moving_task_primary_signal=moving_task_primary_signal,
         expected_bin_counts=None,
     )
 
@@ -318,7 +329,17 @@ def test_moving_anchor_v6_keeps_main_and_opens_only_supported_probe(tmp_path):
     assert actual_metadata == expected_metadata
 
 
-def _moving_observation(*, step, length_bin, success_count, role, numerator):
+def _moving_observation(
+    *,
+    step,
+    length_bin,
+    success_count,
+    role,
+    numerator,
+    frontier_numerator=None,
+):
+    if frontier_numerator is None:
+        frontier_numerator = numerator
     return {
         "step": int(step),
         "episode_id": int(step) * 1000 + int(length_bin),
@@ -327,9 +348,33 @@ def _moving_observation(*, step, length_bin, success_count, role, numerator):
         "frontier_role": str(role),
         "e_expand": float(numerator) / 100.0,
         "e_expand_numerator": float(numerator),
+        "task_expand_numerator": float(numerator),
+        "structural_expand_numerator": max(
+            0.0, float(frontier_numerator) - float(numerator)
+        ),
+        "frontier_acquisition_numerator": float(frontier_numerator),
         "sampled_tokens": 1000.0,
         "simulator_actions": 100.0,
     }
+
+
+def test_moving_task_primary_signal_cannot_self_promote_from_structure(tmp_path):
+    controller = _make_controller(
+        tmp_path,
+        seed=2026,
+        sampling_mode="moving_anchor_v6",
+        moving_task_primary_signal=True,
+    )
+    observation = _moving_observation(
+        step=1,
+        length_bin=2,
+        success_count=3,
+        role="moving_frontier_main",
+        numerator=7.0,
+        frontier_numerator=700.0,
+    )
+    assert controller._frontier_signal_numerator(observation) == 7.0
+    assert controller._progressive_config()["moving_task_primary_signal"] is True
 
 
 def test_moving_anchor_v6_ignores_directed_self_votes_and_moves_adjacent(tmp_path):
@@ -413,6 +458,123 @@ def test_moving_anchor_v6_rollback_uses_three_independent_windows(tmp_path):
     assert third["controller_move"] == "rollback_one_bin"
     assert third["frontier_level"] == 1
     assert third["rollback_counter"] == 0
+
+
+def test_moving_challenger_promotes_when_realized_probe_beats_main(tmp_path):
+    controller = _make_controller(
+        tmp_path,
+        seed=2026,
+        sampling_mode="moving_anchor_v6",
+        moving_structural_signal=True,
+        moving_challenger_gate=True,
+    )
+    controller.progressive_history.clear()
+    for offset in range(8):
+        controller.progressive_history.extend(
+            [
+                # Reference B1 is deliberately not mature (K=1), so the
+                # legacy task-tail rule alone cannot promote.
+                _moving_observation(
+                    step=offset,
+                    length_bin=1,
+                    success_count=1,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                    frontier_numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                    frontier_numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=1,
+                    success_count=2,
+                    role="moving_frontier_main",
+                    numerator=10.0,
+                    frontier_numerator=50.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=2,
+                    role="moving_frontier_probe",
+                    numerator=10.0,
+                    frontier_numerator=150.0,
+                ),
+            ]
+        )
+
+    first = controller._update_moving_anchor_controller(step=20)
+    assert not first["current_mature"]
+    assert first["challenger_dominates"]
+    assert first["probe_realized_safe"]
+    assert first["promotion_counter"] == 1
+
+    second = controller._update_moving_anchor_controller(step=30)
+    assert second["controller_move"] == "promote_one_bin"
+    assert second["frontier_level"] == 2
+
+
+def test_moving_challenger_closes_realized_bad_probe(tmp_path):
+    controller = _make_controller(
+        tmp_path,
+        seed=2026,
+        sampling_mode="moving_anchor_v6",
+        moving_structural_signal=True,
+        moving_challenger_gate=True,
+    )
+    controller.frontier_level = 2
+    controller.progressive_history.clear()
+    for offset in range(8):
+        controller.progressive_history.extend(
+            [
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=3,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                    frontier_numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=3,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                    frontier_numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=2,
+                    success_count=2,
+                    role="moving_frontier_main",
+                    numerator=10.0,
+                    frontier_numerator=100.0,
+                ),
+                _moving_observation(
+                    step=offset,
+                    length_bin=3,
+                    success_count=2,
+                    role="moving_frontier_probe",
+                    numerator=10.0,
+                    frontier_numerator=10.0,
+                ),
+            ]
+        )
+
+    report = controller._update_moving_anchor_controller(step=20)
+    assert report["next_learnable"]
+    assert report["probe_realized_evidence_ready"]
+    assert not report["probe_realized_safe"]
+    assert not report["probe_enabled"]
+    assert report["frontier_slots"] == 1
+    assert report["promotion_counter"] == 0
 
 
 def _block_bin_after_reference_coverage(controller, blocked_bin):

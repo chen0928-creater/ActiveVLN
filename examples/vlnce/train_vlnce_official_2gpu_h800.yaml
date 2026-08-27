@@ -94,15 +94,48 @@ data:
     # token-normalized bootstrap uplift clear these conservative thresholds.
     uplift_min_relative_gain: 0.05
     uplift_deploy_probability: 0.80
+    # V10 opt-in controls.  Historical V6/V9 runs remain unchanged unless
+    # both are enabled explicitly by their named experiment launcher.
+    moving_structural_signal: false
+    moving_challenger_gate: false
+    # V11 opt-in: moving-boundary decisions use official task-success
+    # advantage only. Structural consolidation cannot promote its own data.
+    moving_task_primary_signal: false
 
 algorithm:
   adv_estimator: grpo
   kl_ctrl:
     kl_coef: 0.0
+  # Opt-in BEACON-style dual-scale credit over ordered Habitat-verified VLN
+  # milestones.  The hard RMS ceiling is a safety guard, not a learned reward
+  # coefficient; with valid [0,1] milestone rewards lambda remains 1.
+  structural_milestone:
+    enable: false
+    # V13 opt-in: collect milestone diagnostics throughout training, but keep
+    # exact V6 task GRPO until recent Uniform/reference groups no longer show
+    # statistically reliable acquisition dominance. It then applies the
+    # proven V9 token-level structural credit in the same actor backward. No
+    # gradient snapshot, second pass, cosine gate, or projection is used.
+    adaptive_phase_enable: false
+    # V13 ablation: maturity_balance. V14 plateau controller:
+    # task_energy_deficit. Both use training reference groups only.
+    adaptive_phase_mode: maturity_balance
+    # Opt-in task-primary lifecycle semantics: K<=2 keeps pure task GRPO;
+    # K>=3 may refine Habitat action efficiency at success-discriminative
+    # milestones.  False preserves the historical V9/V10 objective exactly.
+    lifecycle_enable: false
+    gamma: 0.95
+    lambda: 1.0
+    min_completers: 2
+    max_segment_rms: 1.0
+    max_relative_rms: 1.0
   # PAC-GRPO is opt-in.  The formal baseline remains bit-for-bit unchanged
   # unless both this block and actor.pac_anchor_loss are enabled.
   pac_anchor:
     enable: false
+    # route_token_cvar preserves the historical V6 behavior.  The V7 fork
+    # explicitly selects route_bottleneck, so old runs are not reinterpreted.
+    protection_mode: route_token_cvar
     seed: ${data.seed}
     capacity: 16
     margin_nats: 0.02
@@ -122,6 +155,14 @@ algorithm:
     min_anchor_age_steps: 5
     max_bin_check_gap_steps: 5
     bin_drift_ema_decay: 0.80
+    # V7 route-bottleneck options.  They are inert unless protection_mode is
+    # route_bottleneck and actor.pac_anchor_loss selects the same mode.
+    critical_chunks_per_route: 4
+    sentinel_period_steps: 10
+    retention_cooldown_steps: 10
+    retention_risk_threshold: 0.0
+    causal_min_sibling_votes: 2
+    online_capacity: 24
   # Causal-RACT is opt-in and mutually exclusive with PAC/RBS/frontier.
   # A scale window is frozen while it is used; its raw returns only set the
   # next window's common prefix/CF normalization scale.
@@ -154,7 +195,24 @@ actor_rollout_ref:
     entropy_coeff: 0.0
     pac_anchor_loss:
       enable: false
+      protection_mode: route_token_cvar
       tail_fraction: 0.20
+      # V7 computes the guard in a second sequential forward/backward after
+      # the main GRPO graph is released, snapshots only local FSDP shards on
+      # CPU, and applies an exact first-order safety projection on conflict.
+      gradient_mode: diagnostic
+      snapshot_device: cpu
+      apply_after_step: 0
+      critical_cvar_fraction: 0.50
+      # Zero preserves older runs. Route-Bottleneck V7 opts into a bounded
+      # positive safe-action gain only after closed-loop failure evidence.
+      closed_loop_max_gain_nats: 0.0
+      epsilon: 1.0e-12
+      min_retention_grad_norm: 1.0e-8
+      max_correction_ratio: 1.0
+      # Bounds active repair separately from the exact minimum projection.
+      max_dual_update_ratio: 1.0
+      per_block_every: 5
     # Counterfactual Gradient Repair (CGR) first reconstructs the exact
     # prefix gradient as g_total-g_cf, logs global/per-block conflict, then
     # projects only the prefix component when it opposes the same-state CF
@@ -187,6 +245,21 @@ actor_rollout_ref:
       # In constrained mode this is a trust ratio: larger required repairs
       # discard intervention and use the capability-reference update only.
       max_correction_ratio: 0.10
+      per_block_every: 5
+    # Exact two-pass lifecycle guard.  The first pass is official task GRPO
+    # plus Route-CVaR; the second pass is structural-only. Historical project
+    # mode uses a strict primary half-space. Evidence-adaptive mode uses the
+    # global batch's effective task comparison information, restores strict
+    # protection on a real Route-CVaR violation, and bounds structural credit
+    # by the existing optimizer grad_clip rather than a vanishing task norm.
+    structural_gradient_guard:
+      enable: false
+      mode: project
+      snapshot_device: cpu
+      epsilon: 1.0e-12
+      min_primary_grad_norm: 1.0e-8
+      min_structural_grad_norm: 1.0e-8
+      max_structural_norm_ratio: 1.0
       per_block_every: 5
     ulysses_sequence_parallel_size: 1
     strategy: fsdp2
@@ -254,6 +327,16 @@ actor_rollout_ref:
         num_same_state_siblings: 1
         reachable_fraction: 0.5
         max_prebranch_turns: 6
+      structural_milestone:
+        enable: false
+        resample_spacing_m: 0.25
+        turn_lookaround_m: 0.75
+        turn_threshold_deg: 35.0
+        post_turn_offset_m: 0.625
+        min_spacing_m: 1.5
+        max_spacing_m: 4.0
+        reach_radius_m: 1.0
+        goal_radius_m: 3.0
       # Keep every non-official intervention off in the baseline.
       recovery_sampling:
         enable: false
