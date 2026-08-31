@@ -139,6 +139,14 @@ def apply_structural_milestone_advantage(
             )
 
     lifecycle_enable = bool(config.get("lifecycle_enable", False))
+    downstream_consistency_enable = bool(
+        config.get("downstream_consistency_enable", False)
+    )
+    terminal_bridge_enable = bool(config.get("terminal_bridge_enable", False))
+    if lifecycle_enable and (downstream_consistency_enable or terminal_bridge_enable):
+        raise ValueError(
+            "completion-aligned structural credit is mutually exclusive with lifecycle mode"
+        )
     gamma = _finite_float(config.get("gamma", 0.95), "gamma")
     if not 0.0 < gamma <= 1.0:
         raise ValueError("structural milestone gamma must be in (0, 1]")
@@ -259,6 +267,11 @@ def apply_structural_milestone_advantage(
     lifecycle_suppressed_segments = 0
     nondiscriminative_segments = 0
     terminal_bridge_segments = 0
+    terminal_bridge_groups = 0
+    terminal_bridge_actor_tokens = 0
+    downstream_gated_segments = 0
+    downstream_suppressed_segments = 0
+    downstream_scale_sum = 0.0
     completed_segments = 0
     segment_turn_lengths = []
     segment_action_lengths = []
@@ -276,6 +289,16 @@ def apply_structural_milestone_advantage(
             previous_turn = -1
             previous_action_step = 0
             for event in record["events"]:
+                if terminal_bridge_enable and event["type"] in {
+                    "goal_entry",
+                    "correct_stop",
+                }:
+                    # The terminal pair is trained below as one exact
+                    # entry-to-STOP comparison.  Keeping the two legacy
+                    # singleton objectives would double count arrival and
+                    # preserve the OSR-without-SR failure mode.
+                    goal_entry_counts += int(event["type"] == "goal_entry")
+                    continue
                 if lifecycle_enable and event["type"] == "goal_entry":
                     # Entering the 3m success region is not a completed task.
                     # Keep it as a diagnostic event, but do not create a
@@ -451,6 +474,29 @@ def apply_structural_milestone_advantage(
                     / len(completions)
                 )
                 completion_values = [None] * len(completions)
+            downstream_scale = 1.0
+            downstream_labels = []
+            if downstream_consistency_enable and not lifecycle_enable:
+                local_values = [float(row["mean_reward"]) for row in completions]
+                downstream_labels = [
+                    float(
+                        any(
+                            int(later["milestone_index"]) > int(milestone_index)
+                            for later in row["record"]["events"]
+                        )
+                    )
+                    for row in completions
+                ]
+                if len(set(downstream_labels)) >= 2 and len(set(local_values)) >= 2:
+                    local = np.asarray(local_values, dtype=np.float64)
+                    labels = np.asarray(downstream_labels, dtype=np.float64)
+                    correlation = float(np.corrcoef(local, labels)[0, 1])
+                    downstream_scale = max(0.0, min(1.0, correlation))
+                else:
+                    downstream_scale = 0.0
+                downstream_gated_segments += 1
+                downstream_scale_sum += downstream_scale
+                downstream_suppressed_segments += int(downstream_scale == 0.0)
             comparable_segments += 1
             for completion, lifecycle_value in zip(
                 completions, completion_values
@@ -466,7 +512,7 @@ def apply_structural_milestone_advantage(
                     value = (
                         lifecycle_value
                         if lifecycle_enable
-                        else shaped_reward - baseline
+                        else (shaped_reward - baseline) * downstream_scale
                     )
                     segment_sum[row_index, start:end] += float(value)
                     segment_count[row_index, start:end] += 1.0
@@ -492,6 +538,8 @@ def apply_structural_milestone_advantage(
                     ),
                     "success_completion_rate": success_completion_rate,
                     "failure_completion_rate": failure_completion_rate,
+                    "downstream_consistency_scale": downstream_scale,
+                    "downstream_completion_labels": downstream_labels,
                     "branches": [
                         {
                             "row_index": int(row["record"]["row_index"]),
@@ -511,6 +559,63 @@ def apply_structural_milestone_advantage(
                     ],
                 }
             )
+
+        if terminal_bridge_enable and not any(record["is_rbs"] for record in records):
+            entrants = []
+            for record in records:
+                goal_events = [
+                    event for event in record["events"] if event["type"] == "goal_entry"
+                ]
+                if goal_events and record["spans"]:
+                    entrants.append((record, int(goal_events[0]["turn"])))
+            successful_entrants = sum(record["task_success"] for record, _ in entrants)
+            if (
+                len(entrants) >= 2
+                and 0 < successful_entrants < len(entrants)
+            ):
+                terminal_bridge_groups += 1
+                terminal_bridge_segments += 1
+                success_baseline = successful_entrants / float(len(entrants))
+                bridge_rows = []
+                for record, entry_turn in entrants:
+                    row_index = int(record["row_index"])
+                    value = float(record["task_success"]) - success_baseline
+                    first_token = int(record["spans"][entry_turn]["start"])
+                    last_token = int(record["spans"][-1]["end"])
+                    if last_token <= first_token:
+                        raise RuntimeError("terminal bridge has an empty actor suffix")
+                    branch_tokens = 0
+                    for span in record["spans"][entry_turn:]:
+                        start, end = int(span["start"]), int(span["end"])
+                        segment_sum[row_index, start:end] += value
+                        segment_count[row_index, start:end] += 1.0
+                        branch_tokens += end - start
+                    terminal_bridge_actor_tokens += branch_tokens
+                    bridge_rows.append(
+                        {
+                            "row_index": row_index,
+                            "task_success": bool(record["task_success"]),
+                            "entry_turn": entry_turn,
+                            "actor_token_start": first_token,
+                            "actor_token_end": last_token,
+                            "bridge_value": value,
+                        }
+                    )
+                group_evidence["terminal_bridge"] = {
+                    "trained": True,
+                    "entrant_branches": len(entrants),
+                    "successful_entrants": successful_entrants,
+                    "failed_entrants": len(entrants) - successful_entrants,
+                    "prefix_masked": True,
+                    "branches": bridge_rows,
+                }
+            else:
+                group_evidence["terminal_bridge"] = {
+                    "trained": False,
+                    "entrant_branches": len(entrants),
+                    "successful_entrants": successful_entrants,
+                    "reason": "requires_mixed_success_among_at_least_two_entrants",
+                }
         evidence_rows.append(group_evidence)
 
     segment_advantage = torch.where(
@@ -720,6 +825,24 @@ def apply_structural_milestone_advantage(
         ),
         "structural_milestone/terminal_bridge_segments": float(
             terminal_bridge_segments
+        ),
+        "structural_milestone/terminal_bridge_groups": float(
+            terminal_bridge_groups
+        ),
+        "structural_milestone/terminal_bridge_actor_tokens": float(
+            terminal_bridge_actor_tokens
+        ),
+        "structural_milestone/downstream_consistency_enabled": float(
+            downstream_consistency_enable
+        ),
+        "structural_milestone/downstream_gated_segments": float(
+            downstream_gated_segments
+        ),
+        "structural_milestone/downstream_suppressed_segments": float(
+            downstream_suppressed_segments
+        ),
+        "structural_milestone/downstream_mean_scale": float(
+            downstream_scale_sum / max(1, downstream_gated_segments)
         ),
         "structural_milestone/mean_segment_turns": float(
             np.mean(segment_turn_lengths) if segment_turn_lengths else 0.0

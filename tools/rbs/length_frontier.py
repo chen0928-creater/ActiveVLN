@@ -107,6 +107,7 @@ class LengthFrontierController:
     constrained_schema_version = "activevln.length_frontier.constrained_v4"
     uplift_schema_version = "activevln.length_frontier.uplift_anchor_v5"
     moving_anchor_schema_version = "activevln.length_frontier.moving_anchor_v6_1"
+    marginal_moving_schema_version = "activevln.length_frontier.completion_aligned_v15"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -166,6 +167,7 @@ class LengthFrontierController:
         moving_structural_signal: bool = False,
         moving_challenger_gate: bool = False,
         moving_task_primary_signal: bool = False,
+        moving_marginal_gate: bool = False,
         expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
     ) -> None:
         if int(batch_size) != 8:
@@ -212,6 +214,7 @@ class LengthFrontierController:
         )
         self.direction_mc_samples = int(direction_mc_samples)
         self.sampling_mode = str(sampling_mode).strip().lower()
+        self.moving_marginal_gate = bool(moving_marginal_gate)
         if self.sampling_mode not in {
             "global_v1",
             "local_v2",
@@ -282,13 +285,13 @@ class LengthFrontierController:
                 "budget and no legacy exploration slot"
             )
         if self.sampling_mode == "moving_anchor_v6" and (
-            self.min_frontier_slots != 1
+            self.min_frontier_slots != (0 if self.moving_marginal_gate else 1)
             or self.max_frontier_slots != 2
             or self.exploration_slots != 0
         ):
             raise ValueError(
-                "moving_anchor_v6 requires one persistent Main slot, at most "
-                "one evidence-gated Probe slot, and no legacy exploration slot"
+                "moving_anchor_v6 requires min slots=0 only with the marginal "
+                "gate (otherwise 1), max slots=2, and no exploration slot"
             )
         self.progressive_history_steps = int(progressive_history_steps)
         self.progressive_min_groups = int(progressive_min_groups)
@@ -367,6 +370,7 @@ class LengthFrontierController:
             self.moving_structural_signal
             or self.moving_challenger_gate
             or self.moving_task_primary_signal
+            or self.moving_marginal_gate
         ) and self.sampling_mode != "moving_anchor_v6":
             raise ValueError(
                 "moving structural/challenger controls require "
@@ -576,7 +580,7 @@ class LengthFrontierController:
             # prior, not an estimate made from the validation set. The online
             # controller may move it only one adjacent bin at a time.
             self.frontier_level = 1
-            self.frontier_slots = 1
+            self.frontier_slots = 0 if self.moving_marginal_gate else 1
             self.progressive_last_report = {
                 "step": 0,
                 "frontier_level": 1,
@@ -584,8 +588,14 @@ class LengthFrontierController:
                 "probe_bin": 2,
                 "probe_name": LENGTH_BIN_NAMES[2],
                 "probe_enabled": False,
-                "frontier_slots": 1,
-                "decision": "frozen_B1_training_log_prior",
+                "frontier_slots": self.frontier_slots,
+                "intervention_bins": [],
+                "trial_bins": [],
+                "decision": (
+                    "marginal_gate_cold_start_uniform"
+                    if self.moving_marginal_gate
+                    else "frozen_B1_training_log_prior"
+                ),
                 "controller_move": "none",
                 "bins": [],
             }
@@ -701,9 +711,13 @@ class LengthFrontierController:
                         "successful_positive_advantage_squared_per_"
                         "simulator_action_and_sampled_token"
                     ),
-                    "layout": "7_uniform+1_persistent_main_or_6_uniform+main+probe",
+                    "layout": (
+                        "8_uniform_or_0_to_2_same_bin_uplift_gated_interventions"
+                        if self.moving_marginal_gate
+                        else "7_uniform+1_persistent_main_or_6_uniform+main+probe"
+                    ),
                     "initial_frontier_bin": 1,
-                    "main_never_disabled": True,
+                    "main_never_disabled": not self.moving_marginal_gate,
                     "adjacent_moves_only": True,
                     "transition_rows": "reference_only",
                     "transition_rule": "current_mature_and_next_learnable",
@@ -714,10 +728,24 @@ class LengthFrontierController:
                     "promotion_windows": self.progressive_promotion_windows,
                     "rollback_windows": self.progressive_rollback_windows,
                     "cooldown_steps": self.progressive_cooldown_steps,
-                    "min_frontier_slots": 1,
+                    "min_frontier_slots": 0 if self.moving_marginal_gate else 1,
                     "max_frontier_slots": 2,
                 }
             )
+            if self.moving_marginal_gate:
+                config.update(
+                    {
+                        "moving_marginal_gate": True,
+                        "marginal_reference": "same_length_bin_uniform",
+                        "marginal_costs": ["simulator_actions", "sampled_tokens"],
+                        "marginal_rule": (
+                            "immediate_and_delayed_reference_sim_lcb_gt_0_"
+                            "and_token_lcb_ge_0"
+                        ),
+                        "evidence_collection": "balanced_randomized_trial",
+                        "missing_evidence_is_safe": False,
+                    }
+                )
             # Omit disabled V10 keys so historical V6/V9 checkpoints retain
             # byte-for-byte configuration compatibility on resume.
             if (
@@ -2056,6 +2084,239 @@ class LengthFrontierController:
             )
         return rows
 
+    def _update_marginal_moving_controller(self, *, step: int) -> dict[str, Any]:
+        """Deploy zero to two directed slots only after same-bin uplift.
+
+        Admission uses only randomized trial rows versus natural Uniform rows
+        from the same raw-GT length bucket.  Old Main/Probe rows remain useful
+        diagnostics but cannot vote themselves into the new controller.  When
+        evidence is missing, one balanced trial slot is collected; missing
+        evidence is never interpreted as a safe intervention.
+        """
+
+        current = int(self.frontier_level if self.frontier_level is not None else 1)
+        candidates = [current]
+        if current < 4:
+            candidates.append(current + 1)
+        reference_by_bin = {length_bin: [] for length_bin in candidates}
+        trial_by_bin = {length_bin: [] for length_bin in candidates}
+        for observation in self.progressive_history:
+            length_bin = int(observation["length_bin"])
+            if length_bin not in reference_by_bin:
+                continue
+            role = str(observation.get("frontier_role", ""))
+            if role == "moving_frontier_trial":
+                trial_by_bin[length_bin].append(observation)
+            elif self._is_moving_reference_role(role):
+                reference_by_bin[length_bin].append(observation)
+
+        def values(rows: Sequence[Mapping[str, Any]], cost: str) -> list[float]:
+            return [
+                self._frontier_signal_numerator(row)
+                / max(1.0, float(row.get(cost, 0.0)))
+                for row in rows
+            ]
+
+        history = list(self.progressive_history)
+
+        def delayed_reference_values(
+            length_bin: int, role: str, cost: str
+        ) -> list[float]:
+            """Reference K improvement after an arm, per arm cost.
+
+            The outcome is deliberately measured on later natural Uniform
+            groups rather than on the selected batch itself.  A preceding
+            reference window removes the bucket's local capability level.
+            Trial and control rows are compared within the same bucket and
+            rolling policy window.
+            """
+
+            output = []
+            horizon = self.controller_period
+            for arm in history:
+                if int(arm["length_bin"]) != int(length_bin):
+                    continue
+                arm_role = str(arm.get("frontier_role", ""))
+                if role == "trial" and arm_role != "moving_frontier_trial":
+                    continue
+                if role == "control" and not self._is_moving_reference_role(arm_role):
+                    continue
+                arm_step = int(arm.get("step", -1))
+                before = [
+                    row
+                    for row in history
+                    if int(row["length_bin"]) == int(length_bin)
+                    and self._is_moving_reference_role(row.get("frontier_role", ""))
+                    and arm_step - horizon <= int(row.get("step", -1)) < arm_step
+                ]
+                after = [
+                    row
+                    for row in history
+                    if int(row["length_bin"]) == int(length_bin)
+                    and self._is_moving_reference_role(row.get("frontier_role", ""))
+                    and arm_step < int(row.get("step", -1)) <= arm_step + horizon
+                ]
+                if not before or not after:
+                    continue
+                before_success = sum(float(row["success_count"]) / 4.0 for row in before) / len(before)
+                after_success = sum(float(row["success_count"]) / 4.0 for row in after) / len(after)
+                output.append(
+                    (after_success - before_success)
+                    / max(1.0, float(arm.get(cost, 0.0)))
+                )
+            return output
+
+        rows = []
+        eligible = []
+        under_evidenced = []
+        for length_bin in candidates:
+            reference = reference_by_bin[length_bin]
+            trials = trial_by_bin[length_bin]
+            trial_mixed = sum(
+                0 < int(row.get("success_count", 0)) < 4 for row in trials
+            )
+            sim_lcb, sim_ucb, sim_probability = self._bootstrap_uplift(
+                values(trials, "simulator_actions"),
+                values(reference, "simulator_actions"),
+            )
+            token_lcb, token_ucb, token_probability = self._bootstrap_uplift(
+                values(trials, "sampled_tokens"),
+                values(reference, "sampled_tokens"),
+            )
+            delayed_trial_sim = delayed_reference_values(
+                length_bin, "trial", "simulator_actions"
+            )
+            delayed_control_sim = delayed_reference_values(
+                length_bin, "control", "simulator_actions"
+            )
+            delayed_trial_token = delayed_reference_values(
+                length_bin, "trial", "sampled_tokens"
+            )
+            delayed_control_token = delayed_reference_values(
+                length_bin, "control", "sampled_tokens"
+            )
+            delayed_sim_lcb, delayed_sim_ucb, delayed_sim_probability = self._bootstrap_uplift(
+                delayed_trial_sim, delayed_control_sim
+            )
+            delayed_token_lcb, delayed_token_ucb, delayed_token_probability = self._bootstrap_uplift(
+                delayed_trial_token, delayed_control_token
+            )
+            evidence_ready = bool(
+                len(trials) >= self.constrained_min_groups
+                and len(reference) >= self.constrained_min_groups
+                and trial_mixed >= self.constrained_min_mixed_groups
+            )
+            delayed_evidence_ready = bool(
+                len(delayed_trial_sim) >= self.constrained_min_groups
+                and len(delayed_control_sim) >= self.constrained_min_groups
+            )
+            positive = bool(
+                evidence_ready
+                and delayed_evidence_ready
+                and sim_lcb > 0.0
+                and token_lcb >= 0.0
+                and delayed_sim_lcb > 0.0
+                and delayed_token_lcb >= 0.0
+            )
+            row = {
+                "length_bin": length_bin,
+                "name": LENGTH_BIN_NAMES[length_bin],
+                # Compatibility diagnostics consumed by the common trainer.
+                # They never vote in the marginal gate.
+                "reference_group_count": len(reference),
+                "main_group_count": 0,
+                "probe_group_count": 0,
+                "joint_efficiency_mean": sum(
+                    math.sqrt(max(0.0, sim_value * token_value))
+                    for sim_value, token_value in zip(
+                        values(reference, "simulator_actions"),
+                        values(reference, "sampled_tokens"),
+                    )
+                ) / max(1, len(reference)),
+                "main_joint_efficiency_mean": 0.0,
+                "probe_joint_efficiency_mean": 0.0,
+                "trial_groups": len(trials),
+                "trial_mixed_groups": trial_mixed,
+                "same_bin_reference_groups": len(reference),
+                "evidence_ready": evidence_ready,
+                "delayed_reference_evidence_ready": delayed_evidence_ready,
+                "sim_uplift_lcb": sim_lcb,
+                "sim_uplift_ucb": sim_ucb,
+                "sim_gain_probability": sim_probability,
+                "token_uplift_lcb": token_lcb,
+                "token_uplift_ucb": token_ucb,
+                "token_gain_probability": token_probability,
+                "delayed_trial_groups": len(delayed_trial_sim),
+                "delayed_control_groups": len(delayed_control_sim),
+                "delayed_sim_uplift_lcb": delayed_sim_lcb,
+                "delayed_sim_uplift_ucb": delayed_sim_ucb,
+                "delayed_sim_gain_probability": delayed_sim_probability,
+                "delayed_token_uplift_lcb": delayed_token_lcb,
+                "delayed_token_uplift_ucb": delayed_token_ucb,
+                "delayed_token_gain_probability": delayed_token_probability,
+                "eligible": positive,
+            }
+            rows.append(row)
+            if positive:
+                eligible.append(row)
+            elif not evidence_ready or not delayed_evidence_ready:
+                under_evidenced.append(length_bin)
+
+        eligible.sort(
+            key=lambda row: (
+                min(float(row["sim_uplift_lcb"]), float(row["token_uplift_lcb"])),
+                -int(row["length_bin"]),
+            ),
+            reverse=True,
+        )
+        intervention_bins = [
+            int(row["length_bin"]) for row in eligible[: self.max_frontier_slots]
+        ]
+        # Balanced deterministic randomization is keyed only by optimizer step;
+        # it survives resume exactly and gives both candidate bins controls in
+        # the same short policy window.  Once both arms are measured, failed
+        # arms are sampled only once per controller period for drift checks.
+        remaining = [value for value in candidates if value not in intervention_bins]
+        if under_evidenced:
+            trial_bins = [under_evidenced[int(step) % len(under_evidenced)]]
+        elif remaining and int(step) % self.controller_period == 0:
+            trial_bins = [remaining[(int(step) // self.controller_period) % len(remaining)]]
+        else:
+            trial_bins = []
+        self.frontier_slots = len(intervention_bins)
+        report = {
+            "step": int(step),
+            "marginal_gate": True,
+            "frontier_level": current,
+            "frontier_name": LENGTH_BIN_NAMES[current],
+            "probe_bin": min(4, current + 1),
+            "probe_name": LENGTH_BIN_NAMES[min(4, current + 1)],
+            "probe_enabled": min(4, current + 1) in intervention_bins,
+            "challenger_probability": 0.0,
+            "challenger_efficiency_ratio": 0.0,
+            "probe_realized_probability": 0.0,
+            "probe_realized_efficiency_ratio": 0.0,
+            "probe_realized_safe": bool(
+                min(4, current + 1) in intervention_bins
+            ),
+            "intervention_bins": intervention_bins,
+            "trial_bins": trial_bins,
+            "under_evidenced_bins": under_evidenced,
+            "frontier_slots": self.frontier_slots,
+            "missing_evidence_is_safe": False,
+            "decision": (
+                "deploy_same_bin_positive_multi_cost_uplift"
+                if intervention_bins
+                else "uniform_with_randomized_evidence_trial"
+                if trial_bins
+                else "uniform_only_no_positive_marginal_uplift"
+            ),
+            "controller_move": "none",
+            "bins": rows,
+        }
+        self.progressive_last_report = json.loads(json.dumps(report))
+        return report
+
     def _update_moving_anchor_controller(self, *, step: int) -> dict[str, Any]:
         """Track an adjacent learnable boundary without self-voting.
 
@@ -2068,6 +2329,8 @@ class LengthFrontierController:
         """
 
         step = int(step)
+        if self.moving_marginal_gate:
+            return self._update_marginal_moving_controller(step=step)
         stats = self._moving_anchor_bin_statistics()
         current = int(self.frontier_level if self.frontier_level is not None else 1)
 
@@ -3452,6 +3715,8 @@ class LengthFrontierController:
         )
         actual_main: int | None = None
         actual_probe: int | None = None
+        actual_trial: int | None = None
+        trial_bin: int | None = None
         actual_retention_episode: int | None = None
         actual_retention_bin: int | None = None
 
@@ -3596,8 +3861,71 @@ class LengthFrontierController:
                     ),
                 )
 
-            retention_request = self.pending_retention_request
-            if retention_request is not None:
+            if self.moving_marginal_gate:
+                planned_interventions = [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "intervention_bins", []
+                    )
+                ]
+                under_evidenced = [
+                    int(value)
+                    for value in self.progressive_last_report.get(
+                        "under_evidenced_bins", []
+                    )
+                    if int(value) not in planned_interventions
+                ]
+                actual_interventions = []
+                for planned_bin in planned_interventions[:2]:
+                    actual = choose_from_bins(
+                        moving_fallbacks(planned_bin),
+                        "moving_frontier_marginal",
+                        required=False,
+                    )
+                    if actual is not None:
+                        actual_interventions.append(int(actual))
+                actual_trial = None
+                trial_bin = None
+                remaining_capacity = 2 - len(actual_interventions)
+                if remaining_capacity > 0 and under_evidenced:
+                    trial_bin = under_evidenced[int(step) % len(under_evidenced)]
+                elif remaining_capacity > 0 and int(step) % self.controller_period == 0:
+                    remaining = [
+                        value
+                        for value in (
+                            int(self.frontier_level),
+                            min(4, int(self.frontier_level) + 1),
+                        )
+                        if value not in planned_interventions
+                    ]
+                    if remaining:
+                        trial_bin = remaining[
+                            (int(step) // self.controller_period) % len(remaining)
+                        ]
+                if trial_bin is not None:
+                    actual_trial = choose_from_bins(
+                        moving_fallbacks(trial_bin),
+                        "moving_frontier_trial",
+                        required=False,
+                    )
+                while len(selected) < self.batch_size:
+                    choose_from_bins(
+                        self._choose_uniform_bin(bin_counts),
+                        "moving_reference_uniform",
+                    )
+                self.frontier_slots = len(actual_interventions)
+                chosen = list(actual_interventions)
+                if actual_trial is not None:
+                    chosen.append(int(actual_trial))
+                allocation = tuple(chosen.count(length_bin) for length_bin in range(5))
+                planned_main = int(self.frontier_level)
+                actual_main = None
+                actual_probe = None
+                actual_retention_bin = None
+                actual_retention_episode = None
+            else:
+                retention_request = self.pending_retention_request
+            if not self.moving_marginal_gate and retention_request is not None:
                 requested_episode = int(retention_request["episode_id"])
                 actual_retention_bin = choose_specific_episode(
                     requested_episode, "moving_retention"
@@ -3618,13 +3946,14 @@ class LengthFrontierController:
                     )
                     self.pending_retention_request = None
 
-            planned_main = int(self.frontier_level)
-            actual_main = choose_from_bins(
-                moving_fallbacks(planned_main),
-                "moving_frontier_main",
-            )
-            actual_probe = None
-            if self.frontier_slots == 2 and actual_retention_episode is None:
+            if not self.moving_marginal_gate:
+                planned_main = int(self.frontier_level)
+                actual_main = choose_from_bins(
+                    moving_fallbacks(planned_main),
+                    "moving_frontier_main",
+                )
+                actual_probe = None
+            if not self.moving_marginal_gate and self.frontier_slots == 2 and actual_retention_episode is None:
                 planned_probe = int(self.progressive_last_report["probe_bin"])
                 probe_order = [
                     value
@@ -3637,19 +3966,20 @@ class LengthFrontierController:
                 )
                 if actual_probe is None:
                     raise RuntimeError("moving_anchor_v6 failed to allocate Probe")
-            while len(selected) < self.batch_size:
+            while not self.moving_marginal_gate and len(selected) < self.batch_size:
                 choose_from_bins(
                     self._choose_uniform_bin(bin_counts),
                     "moving_reference_uniform",
                 )
-            chosen = [int(actual_main)]
-            if actual_probe is not None:
-                chosen.append(int(actual_probe))
-            if actual_retention_bin is not None:
-                chosen.append(int(actual_retention_bin))
-            allocation = tuple(
-                chosen.count(length_bin) for length_bin in range(5)
-            )
+            if not self.moving_marginal_gate:
+                chosen = [int(actual_main)]
+                if actual_probe is not None:
+                    chosen.append(int(actual_probe))
+                if actual_retention_bin is not None:
+                    chosen.append(int(actual_retention_bin))
+                allocation = tuple(
+                    chosen.count(length_bin) for length_bin in range(5)
+                )
         elif self.sampling_mode == "uplift_anchor_v5":
             planned_interventions = (
                 []
@@ -4038,9 +4368,12 @@ class LengthFrontierController:
                 ),
             }
         elif self.sampling_mode == "moving_anchor_v6":
-            actual_slots = 1 + int(actual_probe is not None) + int(
-                actual_retention_episode is not None
-            )
+            if self.moving_marginal_gate:
+                actual_slots = len(actual_interventions) + int(actual_trial is not None)
+            else:
+                actual_slots = 1 + int(actual_probe is not None) + int(
+                    actual_retention_episode is not None
+                )
             metadata["moving_anchor"] = {
                 "planned_main_bin": planned_main,
                 "actual_main_bin": (
@@ -4054,6 +4387,11 @@ class LengthFrontierController:
                 "actual_probe_bin": (
                     None if actual_probe is None else int(actual_probe)
                 ),
+                "marginal_gate": bool(self.moving_marginal_gate),
+                "planned_intervention_bins": list(planned_interventions),
+                "actual_intervention_bins": list(actual_interventions),
+                "planned_trial_bin": trial_bin,
+                "actual_trial_bin": actual_trial,
                 "frontier_slots": 0 if step <= self.warmup_steps else actual_slots,
                 "reference_slots": (
                     self.batch_size
@@ -4115,6 +4453,10 @@ class LengthFrontierController:
             ),
         }
         self.consolidation_signal_state = normalized
+        if self.moving_marginal_gate:
+            # V15 does not let the legacy null regression signal silently
+            # create slots; its only deployment authority is same-bin uplift.
+            return
         if self.sampling_mode != "moving_anchor_v6" or self.progressive_last_report is None:
             return
         retained_fraction = 1.0 - min(
@@ -4363,9 +4705,9 @@ class LengthFrontierController:
                 self.control_history.append(json.loads(json.dumps(report)))
             else:
                 report["moving_anchor"] = self.progressive_last_report
-            # The acquisition Main is an invariant, not an optional gate.
-            if self.frontier_slots not in {1, 2}:
-                raise RuntimeError("moving_anchor_v6 lost its persistent Main slot")
+            allowed_slots = {0, 1, 2} if self.moving_marginal_gate else {1, 2}
+            if self.frontier_slots not in allowed_slots:
+                raise RuntimeError("moving_anchor_v6 has invalid intervention slots")
             report["frontier_slots"] = self.frontier_slots
             return report
         if self.sampling_mode == "pac_v1":
@@ -4500,7 +4842,11 @@ class LengthFrontierController:
     def state_dict(self) -> dict[str, Any]:
         return {
             "schema_version": (
-                self.moving_anchor_schema_version
+                (
+                    self.marginal_moving_schema_version
+                    if self.moving_marginal_gate
+                    else self.moving_anchor_schema_version
+                )
                 if self.sampling_mode == "moving_anchor_v6"
                 else (
                     self.uplift_schema_version
@@ -4595,6 +4941,7 @@ class LengthFrontierController:
             self.constrained_schema_version,
             self.uplift_schema_version,
             self.moving_anchor_schema_version,
+            self.marginal_moving_schema_version,
             self.local_schema_version,
             self.legacy_schema_version,
         }:
@@ -4609,6 +4956,7 @@ class LengthFrontierController:
             self.constrained_schema_version,
             self.uplift_schema_version,
             self.moving_anchor_schema_version,
+            self.marginal_moving_schema_version,
             self.local_schema_version,
         } and saved_mode != self.sampling_mode:
             raise RuntimeError(
@@ -4660,9 +5008,10 @@ class LengthFrontierController:
             raise RuntimeError(
                 f"{self.sampling_mode} state must contain exactly two frontier slots"
             )
-        if self.sampling_mode == "moving_anchor_v6" and self.frontier_slots not in {1, 2}:
+        moving_allowed_slots = {0, 1, 2} if self.moving_marginal_gate else {1, 2}
+        if self.sampling_mode == "moving_anchor_v6" and self.frontier_slots not in moving_allowed_slots:
             raise RuntimeError(
-                "moving_anchor_v6 state must retain one Main and at most one Probe"
+                "moving_anchor_v6 state has invalid intervention slot count"
             )
         self.bin_visit_counts = [
             int(value) for value in state["bin_visit_counts"]

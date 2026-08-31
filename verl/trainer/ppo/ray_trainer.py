@@ -1489,6 +1489,9 @@ class RayPPOTrainer:
                         "moving_task_primary_signal", False
                     )
                 ),
+                moving_marginal_gate=bool(
+                    length_frontier_cfg.get("moving_marginal_gate", False)
+                ),
                 expected_bin_counts=(
                     None
                     if expected_counts is None

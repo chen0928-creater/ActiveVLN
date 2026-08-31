@@ -101,6 +101,9 @@ data:
     # V11 opt-in: moving-boundary decisions use official task-success
     # advantage only. Structural consolidation cannot promote its own data.
     moving_task_primary_signal: false
+    # V15: zero-to-two deployment. Directed rows must beat same-bin Uniform
+    # under both simulator-action and sampled-token bootstrap LCBs.
+    moving_marginal_gate: false
 
 algorithm:
   adv_estimator: grpo
@@ -124,6 +127,11 @@ algorithm:
     # K>=3 may refine Habitat action efficiency at success-discriminative
     # milestones.  False preserves the historical V9/V10 objective exactly.
     lifecycle_enable: false
+    # V15 keeps V9 segment credit only when local efficiency agrees with
+    # reaching the next ordered milestone, and adds an on-policy post-entry
+    # success/failure bridge without simulator resampling.
+    downstream_consistency_enable: false
+    terminal_bridge_enable: false
     gamma: 0.95
     lambda: 1.0
     min_completers: 2

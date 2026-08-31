@@ -75,6 +75,8 @@ STRUCTURAL_MILESTONE_ENABLE=${STRUCTURAL_MILESTONE_ENABLE:-0}
 STRUCTURAL_ADAPTIVE_PHASE_ENABLE=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE:-0}
 STRUCTURAL_ADAPTIVE_PHASE_MODE=${STRUCTURAL_ADAPTIVE_PHASE_MODE:-maturity_balance}
 STRUCTURAL_LIFECYCLE_ENABLE=${STRUCTURAL_LIFECYCLE_ENABLE:-0}
+STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE=${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE:-0}
+STRUCTURAL_TERMINAL_BRIDGE_ENABLE=${STRUCTURAL_TERMINAL_BRIDGE_ENABLE:-0}
 STRUCTURAL_MAX_RELATIVE_RMS=${STRUCTURAL_MAX_RELATIVE_RMS:-1.0}
 STRUCTURAL_GRADIENT_GUARD_ENABLE=${STRUCTURAL_GRADIENT_GUARD_ENABLE:-0}
 STRUCTURAL_GRADIENT_GUARD_MODE=${STRUCTURAL_GRADIENT_GUARD_MODE:-project}
@@ -82,6 +84,7 @@ STRUCTURAL_GRADIENT_MAX_NORM_RATIO=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO:-1.0}
 MOVING_STRUCTURAL_SIGNAL=${MOVING_STRUCTURAL_SIGNAL:-0}
 MOVING_CHALLENGER_GATE=${MOVING_CHALLENGER_GATE:-0}
 MOVING_TASK_PRIMARY_SIGNAL=${MOVING_TASK_PRIMARY_SIGNAL:-0}
+MOVING_MARGINAL_GATE=${MOVING_MARGINAL_GATE:-0}
 # Activation offload is an execution-only memory safety switch.  It does not
 # alter rollout sampling, rewards, losses, batch composition, or optimizer
 # semantics; it only stores checkpointed activations on host between uses.
@@ -113,6 +116,8 @@ for structural_flag in \
   STRUCTURAL_MILESTONE_ENABLE \
   STRUCTURAL_ADAPTIVE_PHASE_ENABLE \
   STRUCTURAL_LIFECYCLE_ENABLE \
+  STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE \
+  STRUCTURAL_TERMINAL_BRIDGE_ENABLE \
   STRUCTURAL_GRADIENT_GUARD_ENABLE; do
   structural_value=${!structural_flag}
   if [[ "${structural_value}" != "0" && "${structural_value}" != "1" ]]; then
@@ -147,6 +152,13 @@ if [[ "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" \
   echo "STRUCTURAL_LIFECYCLE_ENABLE requires structural milestones." >&2
   exit 2
 fi
+if [[ ( "${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE}" == "1" \
+     || "${STRUCTURAL_TERMINAL_BRIDGE_ENABLE}" == "1" ) \
+   && ( "${STRUCTURAL_MILESTONE_ENABLE}" != "1" \
+     || "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" ) ]]; then
+  echo "Completion-aligned structural credit requires non-lifecycle structural milestones." >&2
+  exit 2
+fi
 if [[ "${STRUCTURAL_LIFECYCLE_ENABLE}" == "1" \
    && "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" != "1" ]]; then
   echo "Lifecycle structural milestones require the exact structural gradient guard." >&2
@@ -173,12 +185,22 @@ for moving_flag in \
   MOVING_STRUCTURAL_SIGNAL \
   MOVING_CHALLENGER_GATE \
   MOVING_TASK_PRIMARY_SIGNAL; do
+  
   moving_value=${!moving_flag}
   if [[ "${moving_value}" != "0" && "${moving_value}" != "1" ]]; then
     echo "${moving_flag} must be 0 or 1." >&2
     exit 2
   fi
 done
+if [[ "${MOVING_MARGINAL_GATE}" != "0" && "${MOVING_MARGINAL_GATE}" != "1" ]]; then
+  echo "MOVING_MARGINAL_GATE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${MOVING_MARGINAL_GATE}" == "1" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
+  echo "MOVING_MARGINAL_GATE requires moving_anchor_v6." >&2
+  exit 2
+fi
 if [[ "${MOVING_STRUCTURAL_SIGNAL}" == "1" \
    && ( "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" \
      || "${STRUCTURAL_MILESTONE_ENABLE}" != "1" ) ]]; then
@@ -398,8 +420,17 @@ else
   fi
 fi
 if [[ -e "${LOG_FILE}" ]]; then
-  echo "Refusing to overwrite log: ${LOG_FILE}" >&2
-  exit 1
+  if [[ "${RESUME_RETRY_LOG:-0}" == "1" && -n "${RESUME_FROM_PATH}" ]]; then
+    LOG_FILE=${LOG_FILE%.log}_retry_$(date -u +%Y%m%dT%H%M%SZ).log
+    if [[ -e "${LOG_FILE}" ]]; then
+      echo "Refusing existing timestamped retry log: ${LOG_FILE}" >&2
+      exit 1
+    fi
+    echo "Preserving the previous failed resume log; retry log=${LOG_FILE}"
+  else
+    echo "Refusing to overwrite log: ${LOG_FILE}" >&2
+    exit 1
+  fi
 fi
 
 nvidia-smi
@@ -459,12 +490,15 @@ echo "structural_milestone_enable=${STRUCTURAL_MILESTONE_ENABLE}"
 echo "structural_adaptive_phase_enable=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}"
 echo "structural_adaptive_phase_mode=${STRUCTURAL_ADAPTIVE_PHASE_MODE}"
 echo "structural_lifecycle_enable=${STRUCTURAL_LIFECYCLE_ENABLE}"
+echo "structural_downstream_consistency_enable=${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE}"
+echo "structural_terminal_bridge_enable=${STRUCTURAL_TERMINAL_BRIDGE_ENABLE}"
 echo "structural_gradient_guard_enable=${STRUCTURAL_GRADIENT_GUARD_ENABLE}"
 echo "structural_gradient_guard_mode=${STRUCTURAL_GRADIENT_GUARD_MODE}"
 echo "structural_gradient_max_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO}"
 echo "moving_structural_signal=${MOVING_STRUCTURAL_SIGNAL}"
 echo "moving_challenger_gate=${MOVING_CHALLENGER_GATE}"
 echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL}"
+echo "moving_marginal_gate=${MOVING_MARGINAL_GATE}"
 
 DUAL_FRONTIER_OVERRIDES=()
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
@@ -489,7 +523,7 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     LENGTH_FRONTIER_WARMUP_STEPS=20
   fi
   if [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
-    LENGTH_FRONTIER_MIN_SLOTS=1
+    LENGTH_FRONTIER_MIN_SLOTS=$([[ ${MOVING_MARGINAL_GATE} == 1 ]] && echo 0 || echo 1)
     LENGTH_FRONTIER_MAX_SLOTS=2
     LENGTH_FRONTIER_EXPLORATION_SLOTS=0
     LENGTH_FRONTIER_WARMUP_STEPS=${LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE:-20}
@@ -535,6 +569,7 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.moving_structural_signal=$([[ ${MOVING_STRUCTURAL_SIGNAL} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_challenger_gate=$([[ ${MOVING_CHALLENGER_GATE} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_task_primary_signal=$([[ ${MOVING_TASK_PRIMARY_SIGNAL} == 1 ]] && echo true || echo false)"
+    "data.length_frontier.moving_marginal_gate=$([[ ${MOVING_MARGINAL_GATE} == 1 ]] && echo true || echo false)"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -655,6 +690,8 @@ fi
   "algorithm.structural_milestone.adaptive_phase_enable=$([[ ${STRUCTURAL_ADAPTIVE_PHASE_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.adaptive_phase_mode=${STRUCTURAL_ADAPTIVE_PHASE_MODE}" \
   "algorithm.structural_milestone.lifecycle_enable=$([[ ${STRUCTURAL_LIFECYCLE_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.structural_milestone.downstream_consistency_enable=$([[ ${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.structural_milestone.terminal_bridge_enable=$([[ ${STRUCTURAL_TERMINAL_BRIDGE_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.max_relative_rms=${STRUCTURAL_MAX_RELATIVE_RMS}" \
   "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 ]] && echo true || echo false)" \
   "${DUAL_FRONTIER_OVERRIDES[@]}" \

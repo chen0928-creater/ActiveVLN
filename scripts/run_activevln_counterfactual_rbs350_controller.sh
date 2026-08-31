@@ -1108,6 +1108,9 @@ fi
   echo "structural_gradient_guard_mode=${STRUCTURAL_GRADIENT_GUARD_MODE:-project}"
   echo "structural_gradient_max_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO:-1.0}"
   echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL:-0}"
+  echo "moving_marginal_gate=${MOVING_MARGINAL_GATE:-0}"
+  echo "structural_downstream_consistency_enable=${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE:-0}"
+  echo "structural_terminal_bridge_enable=${STRUCTURAL_TERMINAL_BRIDGE_ENABLE:-0}"
   echo "pac_protection_mode=${PAC_PROTECTION_MODE}"
   echo "route_bottleneck_variant=${ROUTE_BOTTLENECK_VARIANT:-closed_loop_v7}"
   echo "pac_route_critical_chunks=${PAC_ROUTE_CRITICAL_CHUNKS:-4}"
@@ -1170,6 +1173,7 @@ fi
     scripts/run_activevln_evidence_adaptive_lifecycle_v12_350_controller.sh \
     scripts/run_activevln_phase_adaptive_v13_350_controller.sh \
     scripts/run_activevln_task_signal_deficit_v14_350_controller.sh \
+    scripts/run_activevln_completion_aligned_v15_from300_350_controller.sh \
     MOVING_ANCHOR_V6_RUN_SPEC.md \
     ROUTE_BOTTLENECK_V7_RUN_SPEC.md \
     CAUSAL_CONSOLIDATION_V8_RUN_SPEC.md \
@@ -1178,6 +1182,7 @@ fi
     EVIDENCE_ADAPTIVE_LIFECYCLE_V12_RUN_SPEC.md \
     PHASE_ADAPTIVE_V13_RUN_SPEC.md \
     TASK_SIGNAL_DEFICIT_V14_RUN_SPEC.md \
+    COMPLETION_ALIGNED_V15_RUN_SPEC.md \
     tools/rbs/common.py \
     tools/rbs/length_frontier.py \
     tools/rbs/analyze_constrained_v4.py \
@@ -1185,6 +1190,7 @@ fi
     tools/rbs/route_bottleneck.py \
     tools/rbs/build_stratified_eval_proxy.py \
     tools/rbs/migrate_progressive_frontier_v3.py \
+    tools/rbs/rebase_completion_aligned_v15.py \
     tools/rbs/summarize_official_eval.py \
     verl/workers/agent/parallel_env_vlnce.py \
     verl/workers/actor/dp_actor.py \
