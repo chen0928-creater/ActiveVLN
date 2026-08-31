@@ -49,6 +49,11 @@ class VLNCEEnvConfig:
     # Structural milestone credit is training-only supervision.  It changes
     # neither the policy prompt nor official evaluation behavior.
     enable_structural_milestones: bool = False
+    # V16 records goal-entry and successful-STOP as an independent terminal
+    # edge.  Otherwise an alternate valid route can reach the goal while an
+    # unmatched GT-route waypoint keeps the ordered milestone cursor blocked.
+    # This is opt-in so historical V9/V15 runs retain byte-for-byte metadata.
+    structural_independent_terminal_edges: bool = False
     structural_resample_spacing_m: float = 0.25
     structural_turn_lookaround_m: float = 0.75
     structural_turn_threshold_deg: float = 35.0

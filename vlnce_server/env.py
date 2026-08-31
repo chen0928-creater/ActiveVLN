@@ -366,6 +366,15 @@ class Simulator:
             self.env.sim.geodesic_distance(current_position, target_position)
         )
 
+    def geodesic_distance_between(self, source_position, target_position):
+        """Query a historical position without mutating simulator state."""
+
+        return float(
+            self.env.sim.geodesic_distance(
+                source_position, target_position
+            )
+        )
+
     def prefix_milestone_cursor(
         self,
         milestones,
@@ -508,6 +517,8 @@ class VLNCEEnv:
         self._structural_prefix_cursor = 0
         self._structural_cursor = 0
         self._structural_events = []
+        self._structural_terminal_prefix_entry = False
+        self._structural_terminal_events = []
         if self.config.enable_structural_milestones:
             self.structural_milestones = build_structural_milestones(
                 self.gt_locations,
@@ -528,6 +539,29 @@ class VLNCEEnv:
                 )
             )
             self._structural_cursor = self._structural_prefix_cursor
+            if self.config.structural_independent_terminal_edges:
+                goal_target = np.asarray(
+                    self.structural_milestones[-1]["position"],
+                    dtype=np.float64,
+                )
+                history_positions = np.asarray(
+                    self.history_locations, dtype=np.float64
+                )
+                for history_position in history_positions:
+                    if float(np.linalg.norm(history_position - goal_target)) > float(
+                        self.config.structural_goal_radius_m
+                    ):
+                        continue
+                    distance = ray.get(
+                        self.sim.geodesic_distance_between.remote(
+                            history_position.tolist(), goal_target.tolist()
+                        )
+                    )
+                    if math.isfinite(float(distance)) and float(distance) <= float(
+                        self.config.structural_goal_radius_m
+                    ):
+                        self._structural_terminal_prefix_entry = True
+                        break
 
     def _get_initial_checkpoint(self):
         history_actions = self.config.history_actions
@@ -654,6 +688,7 @@ class VLNCEEnv:
         self._reward_list = []
         self._structural_cursor = self._structural_prefix_cursor
         self._structural_events = []
+        self._structural_terminal_events = []
 
         ray.get(self.sim.load_state.remote(self.initial_state_id))
         self._recovery_checkpoints = {}
@@ -691,6 +726,9 @@ class VLNCEEnv:
             "save_as_video_raw": deepcopy(self._save_as_video_raw) if self.config.save_as_video else None,
             "structural_cursor": int(self._structural_cursor),
             "structural_events": deepcopy(self._structural_events),
+            "structural_terminal_events": deepcopy(
+                self._structural_terminal_events
+            ),
         }
 
     def _save_recovery_checkpoint(self):
@@ -716,6 +754,9 @@ class VLNCEEnv:
         )
         self._structural_events = deepcopy(
             state.get("structural_events", [])
+        )
+        self._structural_terminal_events = deepcopy(
+            state.get("structural_terminal_events", [])
         )
         self._episode_start_time = time.time()
         if self.config.save_as_video:
@@ -744,8 +785,75 @@ class VLNCEEnv:
             "next_index": int(self._structural_cursor),
             "plan": deepcopy(self.structural_milestones),
             "events": deepcopy(self._structural_events),
+            "independent_terminal_edges": bool(
+                self.config.structural_independent_terminal_edges
+            ),
+            "terminal_prefix_goal_entry": bool(
+                self._structural_terminal_prefix_entry
+            ),
+            "terminal_events": deepcopy(self._structural_terminal_events),
             "events_this_turn": deepcopy(events_this_turn or []),
         }
+
+    def _advance_independent_terminal_edges(
+        self,
+        *,
+        metrics,
+        task_success,
+        action_count,
+    ):
+        """Record the terminal capability independently of the GT cursor.
+
+        A valid policy may reach the destination by a route that never enters
+        the radius of an intermediate GT polyline waypoint.  Terminal events
+        therefore live in a separate ordered list and cannot unblock, skip,
+        or otherwise reinterpret the historical route-milestone cursor.
+        """
+
+        if not self.config.structural_independent_terminal_edges:
+            return []
+        existing_types = {
+            str(event.get("type", ""))
+            for event in self._structural_terminal_events
+        }
+        decision_turn = len(self._gen_traj)
+        output = []
+
+        def append_terminal(milestone_type, distance):
+            milestone = next(
+                row
+                for row in self.structural_milestones
+                if str(row["type"]) == milestone_type
+            )
+            event = {
+                "milestone_index": int(milestone["milestone_index"]),
+                "type": milestone_type,
+                "route_s": float(milestone["route_s"]),
+                "decision_turn": int(decision_turn),
+                "env_local_turn": int(self._current_local_turn),
+                "env_local_step": int(self._current_local_step),
+                "action_count": int(action_count),
+                "geodesic_distance_m": float(distance),
+            }
+            self._structural_terminal_events.append(event)
+            output.append(event)
+            existing_types.add(milestone_type)
+
+        if (
+            "goal_entry" not in existing_types
+            and bool(metrics["orcale_success"])
+        ):
+            append_terminal("goal_entry", metrics["distance_to_goal"])
+        if "correct_stop" not in existing_types and bool(task_success):
+            # Habitat success implies a valid goal entry, but keep this
+            # fail-closed in case a future metric implementation changes.
+            if (
+                "goal_entry" not in existing_types
+                and not self._structural_terminal_prefix_entry
+            ):
+                append_terminal("goal_entry", metrics["distance_to_goal"])
+            append_terminal("correct_stop", 0.0)
+        return output
 
     def _advance_structural_milestones(
         self,
@@ -756,11 +864,24 @@ class VLNCEEnv:
     ):
         if not self.config.enable_structural_milestones:
             return []
+        terminal_events = self._advance_independent_terminal_edges(
+            metrics=metrics,
+            task_success=task_success,
+            action_count=action_count,
+        )
         events = []
         decision_turn = len(self._gen_traj)
         while self._structural_cursor < len(self.structural_milestones):
             milestone = self.structural_milestones[self._structural_cursor]
             milestone_type = str(milestone["type"])
+            if (
+                self.config.structural_independent_terminal_edges
+                and milestone_type in {"goal_entry", "correct_stop"}
+            ):
+                # Terminal progress is deliberately not allowed to mutate the
+                # ordered GT-route cursor.  The independent event list above
+                # is the sole V16 source for the terminal edge.
+                break
             distance = math.inf
             if milestone_type == "correct_stop":
                 reached = bool(task_success)
@@ -795,7 +916,7 @@ class VLNCEEnv:
             self._structural_events.append(event)
             events.append(event)
             self._structural_cursor += 1
-        return events
+        return events + terminal_events
 
     def step(self, response: str):
         self._current_local_turn += 1

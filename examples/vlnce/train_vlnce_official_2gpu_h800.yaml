@@ -104,6 +104,10 @@ data:
     # V15: zero-to-two deployment. Directed rows must beat same-bin Uniform
     # under both simulator-action and sampled-token bootstrap LCBs.
     moving_marginal_gate: false
+    # V16: choose at most two candidate length strata from the lagged
+    # capability-flow residual model.  Candidate selection never deploys an
+    # arm; the existing same-bin multi-cost uplift gate remains authoritative.
+    moving_residual_flow_gate: false
 
 algorithm:
   adv_estimator: grpo
@@ -137,6 +141,17 @@ algorithm:
     min_completers: 2
     max_segment_rms: 1.0
     max_relative_rms: 1.0
+  # V16 unified R->T->S model.  This block is mutually exclusive with legacy
+  # structural_milestone credit and never reads validation metrics.
+  risk_set_flow:
+    enable: false
+    lambda: 1.0
+    max_absolute_rms: 1.0
+    max_relative_rms: 1.0
+    decay: 0.85
+    decay_period: 20
+    prior_information: 1.0
+    allow_bootstrap_on_missing_state: false
   # PAC-GRPO is opt-in.  The formal baseline remains bit-for-bit unchanged
   # unless both this block and actor.pac_anchor_loss are enabled.
   pac_anchor:
@@ -326,6 +341,10 @@ actor_rollout_ref:
       warmup_ratio: 0.0
       enable_dynamic_sampling: true
       max_sample_attempts: 2
+      # Roles listed here are committed before rollout and must keep their
+      # first fixed-G group even when it is homogeneous. The empty default
+      # preserves the historical official baseline exactly.
+      dynamic_sampling_fixed_g4_roles: []
       random_drop: false
       experiment_name: ${trainer.experiment_name}
       causal_ract:
@@ -337,6 +356,7 @@ actor_rollout_ref:
         max_prebranch_turns: 6
       structural_milestone:
         enable: false
+        independent_terminal_edges: false
         resample_spacing_m: 0.25
         turn_lookaround_m: 0.75
         turn_threshold_deg: 35.0

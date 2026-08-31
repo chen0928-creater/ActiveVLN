@@ -3104,6 +3104,28 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         str(prompts[group_idx].non_tensor_batch.get("frontier_role", "uniform"))
         for group_idx in range(batch_size)
     ]
+    dynamic_sampling_fixed_g4_roles = {
+        str(role)
+        for role in list(
+            config.agent.get("dynamic_sampling_fixed_g4_roles", []) or []
+        )
+    }
+    unknown_fixed_g4_roles = dynamic_sampling_fixed_g4_roles.difference(
+        set(initial_frontier_roles)
+        | {"moving_frontier_trial", "moving_frontier_marginal"}
+    )
+    if unknown_fixed_g4_roles:
+        raise ValueError(
+            "dynamic_sampling_fixed_g4_roles contains unsupported roles: "
+            f"{sorted(unknown_fixed_g4_roles)}"
+        )
+    fixed_g4_group_tensor = torch.tensor(
+        [
+            role in dynamic_sampling_fixed_g4_roles
+            for role in initial_frontier_roles
+        ],
+        dtype=torch.bool,
+    )
     initial_closed_loop_trace_list = [
         (
             _closed_loop_decision_trace(
@@ -4466,6 +4488,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             groups_need_resample = torch.where(
                 (group_success_count < 1)
                 & (group_recovery_accepted_count < 1)
+                & (~fixed_g4_group_tensor)
             )[0]
             if len(groups_need_resample) <= 0:
                 break
@@ -5237,6 +5260,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             "initial_normal_frontier_role": initial_frontier_roles[
                 initial_group_idx
             ],
+            "precommitted_fixed_g4": bool(
+                initial_frontier_roles[initial_group_idx]
+                in dynamic_sampling_fixed_g4_roles
+            ),
             "initial_normal_scene_id": initial_scene_ids[
                 initial_group_idx
             ],
@@ -6188,6 +6215,11 @@ class ParallelVlnceEnv:
                     ),
                     enable_structural_milestones=bool(
                         structural_cfg.get("enable", False)
+                    ),
+                    structural_independent_terminal_edges=bool(
+                        structural_cfg.get(
+                            "independent_terminal_edges", False
+                        )
                     ),
                     structural_resample_spacing_m=float(
                         structural_cfg.get("resample_spacing_m", 0.25)

@@ -108,6 +108,7 @@ class LengthFrontierController:
     uplift_schema_version = "activevln.length_frontier.uplift_anchor_v5"
     moving_anchor_schema_version = "activevln.length_frontier.moving_anchor_v6_1"
     marginal_moving_schema_version = "activevln.length_frontier.completion_aligned_v15"
+    residual_flow_schema_version = "activevln.length_frontier.residual_flow_v16"
     local_schema_version = "activevln.length_frontier.v2"
     legacy_schema_version = "activevln.length_frontier.v1"
 
@@ -168,6 +169,7 @@ class LengthFrontierController:
         moving_challenger_gate: bool = False,
         moving_task_primary_signal: bool = False,
         moving_marginal_gate: bool = False,
+        moving_residual_flow_gate: bool = False,
         expected_bin_counts: Sequence[int] | None = EXPECTED_R2R_4000_BIN_COUNTS,
     ) -> None:
         if int(batch_size) != 8:
@@ -215,6 +217,12 @@ class LengthFrontierController:
         self.direction_mc_samples = int(direction_mc_samples)
         self.sampling_mode = str(sampling_mode).strip().lower()
         self.moving_marginal_gate = bool(moving_marginal_gate)
+        self.moving_residual_flow_gate = bool(moving_residual_flow_gate)
+        if self.moving_residual_flow_gate and not self.moving_marginal_gate:
+            raise ValueError(
+                "residual-flow candidate selection requires the marginal "
+                "deployment gate"
+            )
         if self.sampling_mode not in {
             "global_v1",
             "local_v2",
@@ -559,6 +567,10 @@ class LengthFrontierController:
         self.last_control_step = 0
         self.last_sample: dict[str, Any] | None = None
         self.control_history: list[dict[str, Any]] = []
+        # V16 capability-flow evidence is produced after one optimizer batch
+        # and may affect only a future sample_batch call.  Keeping the latest
+        # report in sampler state makes that temporal firewall resumable.
+        self.residual_flow_signal: dict[str, Any] | None = None
         # Keep controller/bootstrap randomness independent from the episode
         # queue RNG. A controller update must not silently alter within-bin
         # episode order.
@@ -746,6 +758,18 @@ class LengthFrontierController:
                         "missing_evidence_is_safe": False,
                     }
                 )
+                if self.moving_residual_flow_gate:
+                    config.update(
+                        {
+                            "moving_residual_flow_gate": True,
+                            "candidate_source": (
+                                "lagged_uniform_risk_set_residual_model"
+                            ),
+                            "randomized_trial_probability": 0.5,
+                            "max_randomized_trial_slots": 1,
+                            "actor_group_size": 4,
+                        }
+                    )
             # Omit disabled V10 keys so historical V6/V9 checkpoints retain
             # byte-for-byte configuration compatibility on resume.
             if (
@@ -2098,6 +2122,26 @@ class LengthFrontierController:
         candidates = [current]
         if current < 4:
             candidates.append(current + 1)
+        if self.moving_residual_flow_gate and self.residual_flow_signal is not None:
+            residual_bins = [
+                row
+                for row in self.residual_flow_signal.get("bins", [])
+                if int(row.get("edge_count", 0)) > 0
+            ]
+            residual_bins.sort(
+                key=lambda row: (
+                    float(row.get("residual_priority", 0.0)),
+                    int(row.get("length_bin", -1)),
+                ),
+                reverse=True,
+            )
+            ranked = [
+                int(row["length_bin"])
+                for row in residual_bins
+                if float(row.get("residual_priority", 0.0)) > 0.0
+            ]
+            if ranked:
+                candidates = ranked[:2]
         reference_by_bin = {length_bin: [] for length_bin in candidates}
         trial_by_bin = {length_bin: [] for length_bin in candidates}
         for observation in self.progressive_history:
@@ -2287,6 +2331,8 @@ class LengthFrontierController:
         report = {
             "step": int(step),
             "marginal_gate": True,
+            "residual_flow_gate": bool(self.moving_residual_flow_gate),
+            "candidate_bins": list(candidates),
             "frontier_level": current,
             "frontier_name": LENGTH_BIN_NAMES[current],
             "probe_bin": min(4, current + 1),
@@ -3887,9 +3933,18 @@ class LengthFrontierController:
                 actual_trial = None
                 trial_bin = None
                 remaining_capacity = 2 - len(actual_interventions)
-                if remaining_capacity > 0 and under_evidenced:
+                # A training trial is committed before rollout and sampled
+                # with a checkpointed Bernoulli(0.5).  Its own first outcomes
+                # can never decide whether the fixed-G4 group enters actor
+                # loss, and there is at most one trial slot in a block.
+                trial_coin = bool(self.probe_rng.random() < 0.5)
+                if remaining_capacity > 0 and under_evidenced and trial_coin:
                     trial_bin = under_evidenced[int(step) % len(under_evidenced)]
-                elif remaining_capacity > 0 and int(step) % self.controller_period == 0:
+                elif (
+                    remaining_capacity > 0
+                    and trial_coin
+                    and int(step) % self.controller_period == 0
+                ):
                     remaining = [
                         value
                         for value in (
@@ -4392,6 +4447,9 @@ class LengthFrontierController:
                 "actual_intervention_bins": list(actual_interventions),
                 "planned_trial_bin": trial_bin,
                 "actual_trial_bin": actual_trial,
+                "randomized_trial_probability": (
+                    0.5 if self.moving_marginal_gate else 0.0
+                ),
                 "frontier_slots": 0 if step <= self.warmup_steps else actual_slots,
                 "reference_slots": (
                     self.batch_size
@@ -4438,6 +4496,37 @@ class LengthFrontierController:
             normalized["risk"]
         ) >= float(self.pending_retention_request.get("risk", 0.0)):
             self.pending_retention_request = normalized
+
+    def set_residual_flow_signal(self, signal: Mapping[str, Any]) -> None:
+        """Install lagged Uniform/reference capability evidence for V16.
+
+        The trainer calls this only after the current actor batch and flow
+        credit have already been frozen.  ``sample_batch`` therefore consumes
+        it no earlier than the next optimizer step.
+        """
+
+        if not self.moving_residual_flow_gate:
+            return
+        signal = json.loads(json.dumps(dict(signal)))
+        if not bool(signal.get("temporal_firewall", False)):
+            raise RuntimeError(
+                "residual-flow sampler signal lacks temporal-firewall proof"
+            )
+        if int(signal.get("actor_group_size", -1)) != 4:
+            raise RuntimeError("residual-flow sampler requires fixed actor G=4")
+        bins = list(signal.get("bins") or [])
+        if len(bins) != 5 or {
+            int(row.get("length_bin", -1)) for row in bins
+        } != set(range(5)):
+            raise RuntimeError("residual-flow signal must contain B0--B4")
+        if self.last_sample is not None and int(signal.get("step", -1)) != int(
+            self.last_sample.get("step", -2)
+        ):
+            raise RuntimeError(
+                "residual-flow signal/sample step mismatch: "
+                f"{signal.get('step')} != {self.last_sample.get('step')}"
+            )
+        self.residual_flow_signal = signal
 
     def set_consolidation_signal(self, signal: Mapping[str, Any]) -> None:
         """Apply training-only retention evidence to Probe/promotion safety."""
@@ -4843,7 +4932,9 @@ class LengthFrontierController:
         return {
             "schema_version": (
                 (
-                    self.marginal_moving_schema_version
+                    self.residual_flow_schema_version
+                    if self.moving_residual_flow_gate
+                    else self.marginal_moving_schema_version
                     if self.moving_marginal_gate
                     else self.moving_anchor_schema_version
                 )
@@ -4930,6 +5021,11 @@ class LengthFrontierController:
             "adaptive_structural_energy_state": json.loads(
                 json.dumps(self.adaptive_structural_energy_state)
             ),
+            "residual_flow_signal": (
+                None
+                if self.residual_flow_signal is None
+                else json.loads(json.dumps(self.residual_flow_signal))
+            ),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -4942,6 +5038,7 @@ class LengthFrontierController:
             self.uplift_schema_version,
             self.moving_anchor_schema_version,
             self.marginal_moving_schema_version,
+            self.residual_flow_schema_version,
             self.local_schema_version,
             self.legacy_schema_version,
         }:
@@ -4957,6 +5054,7 @@ class LengthFrontierController:
             self.uplift_schema_version,
             self.moving_anchor_schema_version,
             self.marginal_moving_schema_version,
+            self.residual_flow_schema_version,
             self.local_schema_version,
         } and saved_mode != self.sampling_mode:
             raise RuntimeError(
@@ -5036,6 +5134,12 @@ class LengthFrontierController:
         self.last_control_step = int(state["last_control_step"])
         self.last_sample = state["last_sample"]
         self.control_history = list(state["control_history"])
+        restored_residual_flow = state.get("residual_flow_signal")
+        self.residual_flow_signal = (
+            None
+            if restored_residual_flow is None
+            else json.loads(json.dumps(restored_residual_flow))
+        )
         pending_retention = state.get("pending_retention_request")
         self.pending_retention_request = (
             None

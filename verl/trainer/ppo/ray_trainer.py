@@ -81,6 +81,7 @@ from verl.trainer.ppo.causal_ract import (
 from verl.trainer.ppo.structural_milestone import (
     apply_structural_milestone_advantage,
 )
+from verl.trainer.ppo.risk_set_flow import RiskSetFlowController
 from tools.rbs.length_frontier import LengthFrontierController
 from tools.rbs.pac_anchor import PACAnchorMemory
 from tools.rbs.route_bottleneck import RouteBottleneckMemory
@@ -405,7 +406,12 @@ def _length_frontier_group_observations(
     task_advantages = batch.batch.get(
         "task_trajectory_advantages", batch.batch["advantages"]
     ).float()
-    structural_advantages = batch.batch.get("structural_segment_advantages")
+    # Structural credit is an optional legacy objective.  TensorDict.get()
+    # raises when no default is supplied, so V16 (which deliberately disables
+    # that objective) must explicitly request the absent-value fallback.
+    structural_advantages = batch.batch.get(
+        "structural_segment_advantages", None
+    )
     if structural_advantages is not None:
         structural_advantages = structural_advantages.float()
     token_rewards = batch.batch["token_level_rewards"].float()
@@ -1492,6 +1498,11 @@ class RayPPOTrainer:
                 moving_marginal_gate=bool(
                     length_frontier_cfg.get("moving_marginal_gate", False)
                 ),
+                moving_residual_flow_gate=bool(
+                    length_frontier_cfg.get(
+                        "moving_residual_flow_gate", False
+                    )
+                ),
                 expected_bin_counts=(
                     None
                     if expected_counts is None
@@ -1502,6 +1513,47 @@ class RayPPOTrainer:
                 "[Length Frontier] enabled: mode="
                 f"{self.length_frontier_controller.sampling_mode}, raw GT bins="
                 f"{[len(v) for v in self.length_frontier_controller.indices_by_bin]}"
+            )
+
+        self.risk_set_flow_controller = None
+        risk_set_flow_cfg = self.config.algorithm.get("risk_set_flow", {})
+        if bool(risk_set_flow_cfg.get("enable", False)):
+            if int(self.config.actor_rollout_ref.rollout.n) != 4:
+                raise RuntimeError("V16 risk-set flow requires fixed actor G=4")
+            structural_agent_cfg = self.config.actor_rollout_ref.rollout.agent.get(
+                "structural_milestone", {}
+            )
+            if not bool(structural_agent_cfg.get("enable", False)):
+                raise RuntimeError(
+                    "V16 risk-set flow requires rollout structural milestones"
+                )
+            if not bool(
+                structural_agent_cfg.get("independent_terminal_edges", False)
+            ):
+                raise RuntimeError(
+                    "V16 risk-set flow requires independent terminal edges"
+                )
+            if bool(
+                self.config.algorithm.get("structural_milestone", {}).get(
+                    "enable", False
+                )
+            ):
+                raise RuntimeError(
+                    "risk-set flow and legacy structural milestone credit are "
+                    "mutually exclusive"
+                )
+            self.risk_set_flow_controller = RiskSetFlowController(
+                decay=float(risk_set_flow_cfg.get("decay", 0.85)),
+                decay_period=int(
+                    risk_set_flow_cfg.get("decay_period", 20)
+                ),
+                prior_information=float(
+                    risk_set_flow_cfg.get("prior_information", 1.0)
+                ),
+            )
+            print(
+                "[Risk-set Flow] enabled: lagged reference evidence, "
+                "independent terminal edge, fixed actor G=4"
             )
 
         self.pac_anchor_memory = None
@@ -2088,6 +2140,19 @@ class RayPPOTrainer:
                 os.fsync(handle.fileno())
             os.replace(temporary_frontier_path, frontier_path)
 
+        if self.risk_set_flow_controller is not None:
+            flow_path = os.path.join(
+                local_global_step_folder, "risk_set_flow.pt"
+            )
+            temporary_flow_path = f"{flow_path}.tmp"
+            torch.save(
+                self.risk_set_flow_controller.state_dict(),
+                temporary_flow_path,
+            )
+            with open(temporary_flow_path, "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temporary_flow_path, flow_path)
+
         if self.pac_anchor_memory is not None:
             pac_anchor_path = os.path.join(
                 local_global_step_folder, "pac_anchor.pt"
@@ -2245,6 +2310,32 @@ class RayPPOTrainer:
                 "[Length Frontier] restored algorithm state from "
                 f"{frontier_path}"
             )
+        if self.risk_set_flow_controller is not None:
+            flow_path = os.path.join(
+                global_step_folder, "risk_set_flow.pt"
+            )
+            if os.path.isfile(flow_path):
+                self.risk_set_flow_controller.load_state_dict(
+                    torch.load(flow_path, weights_only=False)
+                )
+                print(
+                    "[Risk-set Flow] restored algorithm state from "
+                    f"{flow_path}"
+                )
+            elif not bool(
+                self.config.algorithm.get("risk_set_flow", {}).get(
+                    "allow_bootstrap_on_missing_state", False
+                )
+            ):
+                raise RuntimeError(
+                    "risk-set-flow resume checkpoint lacks algorithm state: "
+                    f"{flow_path}"
+                )
+            else:
+                print(
+                    "[Risk-set Flow] bootstrapping the first V16 fork from "
+                    f"a pre-V16 checkpoint: {global_step_folder}"
+                )
         if self.pac_anchor_memory is not None:
             pac_anchor_path = os.path.join(
                 global_step_folder, "pac_anchor.pt"
@@ -3047,6 +3138,50 @@ class RayPPOTrainer:
                                 multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                                 config=self.config.algorithm,
                             )
+                        risk_set_flow_cfg = self.config.algorithm.get(
+                            "risk_set_flow", {}
+                        )
+                        if self.risk_set_flow_controller is not None:
+                            (
+                                batch,
+                                flow_metrics,
+                                flow_evidence,
+                                residual_report,
+                            ) = self.risk_set_flow_controller.apply(
+                                batch,
+                                risk_set_flow_cfg,
+                                step=self.global_steps,
+                            )
+                            metrics.update(flow_metrics)
+                            if self.length_frontier_controller is not None:
+                                self.length_frontier_controller.set_residual_flow_signal(
+                                    residual_report
+                                )
+                            flow_log = os.path.join(
+                                self.config.trainer.default_local_dir,
+                                "risk_set_flow_evidence.jsonl",
+                            )
+                            os.makedirs(
+                                self.config.trainer.default_local_dir,
+                                exist_ok=True,
+                            )
+                            with open(flow_log, "a") as handle:
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step": int(self.global_steps),
+                                            "metrics": flow_metrics,
+                                            "groups": flow_evidence,
+                                            "residual": residual_report,
+                                        },
+                                        sort_keys=True,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                                handle.flush()
+                                os.fsync(handle.fileno())
+
                         structural_cfg = self.config.algorithm.get(
                             "structural_milestone", {}
                         )

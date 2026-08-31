@@ -50,6 +50,9 @@ STRUCTURAL_ADAPTIVE_PHASE_ENABLE=${STRUCTURAL_ADAPTIVE_PHASE_ENABLE:-0}
 STRUCTURAL_ADAPTIVE_PHASE_MODE=${STRUCTURAL_ADAPTIVE_PHASE_MODE:-maturity_balance}
 STRUCTURAL_GRADIENT_GUARD_ENABLE=${STRUCTURAL_GRADIENT_GUARD_ENABLE:-0}
 PAC_PROTECTION_MODE=${PAC_PROTECTION_MODE:-route_token_cvar}
+PAC_ANCHOR_ENABLE=${PAC_ANCHOR_ENABLE:-1}
+RISK_SET_FLOW_ENABLE=${RISK_SET_FLOW_ENABLE:-0}
+RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
 SAVE_FREQ=${SAVE_FREQ:-50}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-8}
 MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-8}
@@ -540,20 +543,27 @@ run_smoke() {
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/extra_state_world_size_2_rank_1.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/actor/huggingface/config.json" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" ]] \
-      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
-      && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]] \
-      && { [[ "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
+      && { [[ "${RBS_TRAINING_ENABLE}" != "1" ]] \
+        || { [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
+          && [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]]; }; } \
+      && { [[ "${PAC_ANCHOR_ENABLE}" != "1" ]] \
+        || [[ "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
             && "${LENGTH_FRONTIER_MODE}" != "uplift_anchor_v5" \
             && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]] \
-        || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; }; then
+        || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; } \
+      && { [[ "${RISK_SET_FLOW_ENABLE}" != "1" ]] \
+        || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/risk_set_flow.pt" ]]; }; then
       reuse_complete_smoke=1
       echo "Revalidating complete smoke artifact after a post-run gate failure: ${smoke_dir}"
     # A deliberately stopped four-step preflight is resumable. Reusing it also
     # verifies restoration of model/optimizer/dataloader/frontier/AMR state.
     elif [[ -f "${smoke_dir}/checkpoints/global_step_4/data.pt" ]] \
       && [[ -f "${smoke_dir}/checkpoints/global_step_4/length_frontier.pt" ]] \
-      && [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank0.pt" ]] \
-      && [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank1.pt" ]]; then
+      && { [[ "${RBS_TRAINING_ENABLE}" != "1" ]] \
+        || { [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank0.pt" ]] \
+          && [[ -f "${smoke_dir}/checkpoints/global_step_4/method_state/amr_rank1.pt" ]]; }; } \
+      && { [[ "${RISK_SET_FLOW_ENABLE}" != "1" ]] \
+        || [[ -f "${smoke_dir}/checkpoints/global_step_4/risk_set_flow.pt" ]]; }; then
       smoke_resume=${smoke_dir}/checkpoints/global_step_4
       echo "Resuming dual-frontier smoke from exact step-4 preflight: ${smoke_resume}"
     fi
@@ -606,30 +616,35 @@ run_smoke() {
     fi
   fi
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
-    if ! grep -aqE '(\[AMR\]|\[Dual-State AMR\]) result .*K=[0-4]/4' "${smoke_log}"; then
-      echo "Smoke did not exercise a delayed four-new AMR group." >&2
-      exit 1
+    if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+      if ! grep -aqE '(\[AMR\]|\[Dual-State AMR\]) result .*K=[0-4]/4' "${smoke_log}"; then
+        echo "Smoke did not exercise a delayed four-new AMR group." >&2
+        exit 1
+      fi
+      "${TRAIN_PYTHON}" tools/rbs/validate_amr_smoke.py \
+        --rollout "${smoke_dir}/checkpoints/rollout.jsonl" \
+        --queue navigation \
+        --rollout-n 4
     fi
-    "${TRAIN_PYTHON}" tools/rbs/validate_amr_smoke.py \
-      --rollout "${smoke_dir}/checkpoints/rollout.jsonl" \
-      --queue navigation \
-      --rollout-n 4
     if [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" ]] \
-      || [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
-      || [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]]; then
+      || { [[ "${RBS_TRAINING_ENABLE}" == "1" ]] \
+        && { [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank0.pt" ]] \
+          || [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/method_state/amr_rank1.pt" ]]; }; }; then
       echo "Smoke checkpoint lacks resumable dual-frontier state." >&2
       exit 1
     fi
-    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+       && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
        || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
        || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) ]] \
       && [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" ]]; then
       echo "PAC smoke checkpoint lacks anchor-memory state." >&2
       exit 1
     fi
-    if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+       && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
        || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
-       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
+       || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) ]]; then
       "${TRAIN_PYTHON}" - \
         "${smoke_dir}/checkpoints/global_step_${smoke_target}/pac_anchor.pt" \
         "${smoke_dir}/checkpoints/pac_mechanism.jsonl" <<'PY'
@@ -668,6 +683,72 @@ print(
             "constraint_forwards": state["total_constraint_forwards"],
             "nonzero_updates": state["total_constraint_updates"],
             "mechanism_rows": len(rows),
+        },
+        sort_keys=True,
+    ),
+)
+PY
+    fi
+    if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+      if [[ ! -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/risk_set_flow.pt" ]] \
+        || [[ ! -s "${smoke_dir}/checkpoints/risk_set_flow_evidence.jsonl" ]]; then
+        echo "V16 smoke lacks resumable risk-set-flow state/evidence." >&2
+        exit 1
+      fi
+      "${TRAIN_PYTHON}" - \
+        "${smoke_dir}/checkpoints/global_step_${smoke_target}/risk_set_flow.pt" \
+        "${smoke_dir}/checkpoints/risk_set_flow_evidence.jsonl" \
+        "${smoke_target}" <<'PY'
+import json
+import pathlib
+import sys
+
+import torch
+
+state_path = pathlib.Path(sys.argv[1])
+evidence_path = pathlib.Path(sys.argv[2])
+target = int(sys.argv[3])
+state = torch.load(state_path, map_location="cpu", weights_only=False)
+if state.get("schema_version") != "activevln.risk_set_flow.v1":
+    raise RuntimeError(f"unexpected risk-set-flow schema: {state.get('schema_version')}")
+if int(state.get("last_applied_step", -1)) != target:
+    raise RuntimeError(
+        f"risk-set-flow state stopped at {state.get('last_applied_step')}, expected {target}"
+    )
+if not state.get("stats"):
+    raise RuntimeError("risk-set-flow smoke collected no reference statistics")
+rows = [
+    json.loads(line)
+    for line in evidence_path.read_text().splitlines()
+    if line.strip()
+]
+if len(rows) != target or not all(
+    row.get("residual", {}).get("temporal_firewall") is True
+    and int(row.get("residual", {}).get("actor_group_size", -1)) == 4
+    for row in rows
+):
+    raise RuntimeError("risk-set-flow smoke violated temporal-firewall/fixed-G4 evidence")
+trials = [
+    group
+    for row in rows
+    for group in row.get("groups", [])
+    if group.get("frontier_role") == "moving_frontier_trial"
+]
+if not trials:
+    raise RuntimeError("V16 smoke never exercised a precommitted randomized trial")
+if not all(
+    group.get("actor_signal", {}).get("precommitted_fixed_g4") is True
+    and int(group.get("actor_signal", {}).get("dynamic_resample_rounds", -1)) == 0
+    for group in trials
+):
+    raise RuntimeError("V16 smoke trial was outcome-selected or dynamically replaced")
+print(
+    "V16 risk-set smoke exercised:",
+    json.dumps(
+        {
+            "steps": len(rows),
+            "reference_edges": len(state["stats"]),
+            "precommitted_trials": len(trials),
         },
         sort_keys=True,
     ),
@@ -966,20 +1047,30 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
     fi
   done
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
-    for path in \
-      "${resume}/length_frontier.pt" \
-      "${resume}/method_state/amr_rank0.pt" \
-      "${resume}/method_state/amr_rank1.pt"; do
+    resume_method_paths=("${resume}/length_frontier.pt")
+    if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+      resume_method_paths+=(
+        "${resume}/method_state/amr_rank0.pt"
+        "${resume}/method_state/amr_rank1.pt"
+      )
+    fi
+    for path in "${resume_method_paths[@]}"; do
       if [[ ! -f "${path}" ]]; then
         echo "Controller resume method state is incomplete: ${path}" >&2
         exit 1
       fi
     done
-    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+       && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
        || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
        || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
        && ! -f "${resume}/pac_anchor.pt" ]]; then
       echo "Controller PAC resume state is incomplete: ${resume}/pac_anchor.pt" >&2
+      exit 1
+    fi
+    if [[ "${RISK_SET_FLOW_ENABLE}" == "1" \
+       && ! -f "${resume}/risk_set_flow.pt" ]]; then
+      echo "Controller V16 resume state is incomplete: ${resume}/risk_set_flow.pt" >&2
       exit 1
     fi
   fi
@@ -1055,7 +1146,14 @@ fi
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
       echo "optimizer_initialization=official_SFT_schedule"
     elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
-      if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" ]]; then
+      if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+        echo "method=Residual Capability-Flow GRPO v16"
+        echo "method_scope=lagged risk-set flow credit plus residual-guided precommitted fixed-G4 randomized trials and conservative same-bin deployment"
+        echo "capability_model=P(R),P(T|R),P(S|R,T)"
+        echo "terminal_edge=independent_goal_entry_to_correct_stop"
+        echo "gradient_projection=disabled"
+        echo "pac_anchor_actor=disabled"
+      elif [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" ]]; then
         if [[ "${STRUCTURAL_ADAPTIVE_PHASE_MODE}" == "task_energy_deficit" ]]; then
           echo "method=Task-Signal-Deficit Moving-Frontier Structural GRPO v14"
           echo "method_scope=exact V6 acquisition followed by confidence-gated continuous V9 energy-complement credit; no parameter-gradient projection"
@@ -1078,10 +1176,12 @@ fi
         echo "method=Reference-Gated Persistent Moving-Frontier GRPO with Stratified Route-CVaR v6.1"
         echo "method_scope=always-on Main plus reference-only adjacent transition and age-gated five-bin behavioral retention"
       fi
-      echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
-      echo "pac_anchor_min_age_steps=${PAC_ANCHOR_MIN_AGE_STEPS:-5}"
-      echo "pac_anchor_max_bin_check_gap_steps=${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}"
-      echo "pac_anchor_bin_drift_ema_decay=${PAC_ANCHOR_BIN_DRIFT_EMA_DECAY:-0.80}"
+      if [[ "${PAC_ANCHOR_ENABLE}" == "1" ]]; then
+        echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
+        echo "pac_anchor_min_age_steps=${PAC_ANCHOR_MIN_AGE_STEPS:-5}"
+        echo "pac_anchor_max_bin_check_gap_steps=${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}"
+        echo "pac_anchor_bin_drift_ema_decay=${PAC_ANCHOR_BIN_DRIFT_EMA_DECAY:-0.80}"
+      fi
       echo "optimizer_initialization=official_SFT_schedule"
     else
       echo "method=Length-Calibrated Dual-Frontier GRPO"
@@ -1158,6 +1258,8 @@ fi
   sha256sum \
     scripts/run_activevln_counterfactual_rbs_grpo.sh \
     scripts/run_activevln_counterfactual_rbs350_controller.sh \
+    scripts/run_activevln_residual_flow_v16_350_controller.sh \
+    RESIDUAL_CAPABILITY_FLOW_V16_RUN_SPEC.md \
     scripts/run_activevln_length_dual_frontier_gradient350_controller.sh \
     LENGTH_DUAL_FRONTIER_GRADIENT_GUARD_RUN_SPEC.md \
     scripts/run_activevln_constrained_v4_350_controller.sh \
@@ -1196,6 +1298,7 @@ fi
     verl/workers/actor/dp_actor.py \
     verl/trainer/ppo/ray_trainer.py \
     verl/trainer/ppo/structural_milestone.py \
+    verl/trainer/ppo/risk_set_flow.py \
     vlnce_server/utils/structural_milestones.py \
     examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
     eval/vlnce/eval_vlnce.py \

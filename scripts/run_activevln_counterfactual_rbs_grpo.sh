@@ -59,6 +59,7 @@ FRONTIER_GRADIENT_GUARD_START_STEP=${FRONTIER_GRADIENT_GUARD_START_STEP:-21}
 FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP:-21}
 FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO:-1.0}
 PAC_PROTECTION_MODE=${PAC_PROTECTION_MODE:-route_token_cvar}
+PAC_ANCHOR_ENABLE=${PAC_ANCHOR_ENABLE:-1}
 PAC_ROUTE_CRITICAL_CHUNKS=${PAC_ROUTE_CRITICAL_CHUNKS:-4}
 PAC_ROUTE_SENTINEL_PERIOD=${PAC_ROUTE_SENTINEL_PERIOD:-10}
 PAC_ROUTE_RETENTION_COOLDOWN=${PAC_ROUTE_RETENTION_COOLDOWN:-10}
@@ -85,6 +86,10 @@ MOVING_STRUCTURAL_SIGNAL=${MOVING_STRUCTURAL_SIGNAL:-0}
 MOVING_CHALLENGER_GATE=${MOVING_CHALLENGER_GATE:-0}
 MOVING_TASK_PRIMARY_SIGNAL=${MOVING_TASK_PRIMARY_SIGNAL:-0}
 MOVING_MARGINAL_GATE=${MOVING_MARGINAL_GATE:-0}
+MOVING_RESIDUAL_FLOW_GATE=${MOVING_RESIDUAL_FLOW_GATE:-0}
+RISK_SET_FLOW_ENABLE=${RISK_SET_FLOW_ENABLE:-0}
+STRUCTURAL_INDEPENDENT_TERMINAL_EDGES=${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES:-0}
+RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
 # Activation offload is an execution-only memory safety switch.  It does not
 # alter rollout sampling, rewards, losses, batch composition, or optimizer
 # semantics; it only stores checkpointed activations on host between uses.
@@ -118,13 +123,49 @@ for structural_flag in \
   STRUCTURAL_LIFECYCLE_ENABLE \
   STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE \
   STRUCTURAL_TERMINAL_BRIDGE_ENABLE \
-  STRUCTURAL_GRADIENT_GUARD_ENABLE; do
+  STRUCTURAL_GRADIENT_GUARD_ENABLE \
+  RISK_SET_FLOW_ENABLE \
+  STRUCTURAL_INDEPENDENT_TERMINAL_EDGES; do
   structural_value=${!structural_flag}
   if [[ "${structural_value}" != "0" && "${structural_value}" != "1" ]]; then
     echo "${structural_flag} must be 0 or 1." >&2
     exit 2
   fi
 done
+if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+  if [[ "${STRUCTURAL_MILESTONE_ENABLE}" == "1" \
+     || "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
+    echo "Risk-set flow is mutually exclusive with legacy structural credit/gradient paths." >&2
+    exit 2
+  fi
+  if [[ "${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES}" != "1" ]]; then
+    echo "Risk-set flow requires independent terminal edges." >&2
+    exit 2
+  fi
+  if [[ "${DUAL_FRONTIER_ENABLE}" != "1" \
+     || "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" \
+     || "${MOVING_MARGINAL_GATE}" != "1" \
+     || "${MOVING_RESIDUAL_FLOW_GATE}" != "1" ]]; then
+    echo "V16 requires moving_anchor_v6 + marginal gate + residual-flow candidate gate." >&2
+    exit 2
+  fi
+  if [[ "${PAC_ANCHOR_ENABLE}" != "0" ]]; then
+    echo "V16 keeps Route-CVaR/PAC diagnostic-only and disables its actor path." >&2
+    exit 2
+  fi
+  if [[ "${RBS_TRAINING_ENABLE}" != "0" ]]; then
+    echo "V16 first run disables legacy outcome-triggered AMR/RBS actor replacement." >&2
+    exit 2
+  fi
+fi
+if [[ "${PAC_ANCHOR_ENABLE}" != "0" && "${PAC_ANCHOR_ENABLE}" != "1" ]]; then
+  echo "PAC_ANCHOR_ENABLE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${RBS_TRAINING_ENABLE}" != "0" && "${RBS_TRAINING_ENABLE}" != "1" ]]; then
+  echo "RBS_TRAINING_ENABLE must be 0 or 1." >&2
+  exit 2
+fi
 if [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE}" == "1" \
    && "${STRUCTURAL_MILESTONE_ENABLE}" != "1" ]]; then
   echo "STRUCTURAL_ADAPTIVE_PHASE_ENABLE requires structural milestones." >&2
@@ -184,7 +225,9 @@ fi
 for moving_flag in \
   MOVING_STRUCTURAL_SIGNAL \
   MOVING_CHALLENGER_GATE \
-  MOVING_TASK_PRIMARY_SIGNAL; do
+  MOVING_TASK_PRIMARY_SIGNAL \
+  MOVING_MARGINAL_GATE \
+  MOVING_RESIDUAL_FLOW_GATE; do
   
   moving_value=${!moving_flag}
   if [[ "${moving_value}" != "0" && "${moving_value}" != "1" ]]; then
@@ -325,28 +368,37 @@ if [[ -n "${RESUME_FROM_PATH}" ]]; then
     fi
   done
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
-    for method_file in \
-      "${RESUME_FROM_PATH}/length_frontier.pt" \
-      "${RESUME_FROM_PATH}/method_state/amr_rank0.pt" \
-      "${RESUME_FROM_PATH}/method_state/amr_rank1.pt"; do
+    method_files=("${RESUME_FROM_PATH}/length_frontier.pt")
+    if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+      method_files+=(
+        "${RESUME_FROM_PATH}/method_state/amr_rank0.pt"
+        "${RESUME_FROM_PATH}/method_state/amr_rank1.pt"
+      )
+    fi
+    if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+      method_files+=("${RESUME_FROM_PATH}/risk_set_flow.pt")
+    fi
+    for method_file in "${method_files[@]}"; do
       if [[ ! -f "${method_file}" ]]; then
         echo "Incomplete dual-frontier resume state: ${method_file}" >&2
         exit 1
       fi
     done
-    if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+    if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+       && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
        || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
        || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
        && ! -f "${RESUME_FROM_PATH}/pac_anchor.pt" ]]; then
       echo "Incomplete PAC resume state: ${RESUME_FROM_PATH}/pac_anchor.pt" >&2
       exit 1
     fi
-    mkdir -p "${METHOD_STATE_DIR}"
-    "${PYTHON}" - \
-      "${RESUME_FROM_PATH}/method_state" \
-      "${METHOD_STATE_DIR}" \
-      "${DUAL_STATE_COMPLETION_ENABLE}" \
-      "${RESUME_STEP:-${RESUME_FROM_PATH##*global_step_}}" <<'PY'
+    if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+      mkdir -p "${METHOD_STATE_DIR}"
+      "${PYTHON}" - \
+        "${RESUME_FROM_PATH}/method_state" \
+        "${METHOD_STATE_DIR}" \
+        "${DUAL_STATE_COMPLETION_ENABLE}" \
+        "${RESUME_STEP:-${RESUME_FROM_PATH##*global_step_}}" <<'PY'
 import os
 import pathlib
 import shutil
@@ -383,6 +435,7 @@ print(
     f"completion_initialized_empty={completion_enabled and len(names) == 2}"
 )
 PY
+    fi
   fi
   RESUME_STEP=${RESUME_FROM_PATH##*global_step_}
   if ! [[ "${RESUME_STEP}" =~ ^[0-9]+$ ]] \
@@ -439,7 +492,12 @@ df -h /userdata
 df -h /dev/shm
 ulimit -n
 
-if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+  echo "method=Residual Capability-Flow GRPO v16"
+  echo "sampling=residual-guided, precommitted fixed-G4 trial, conservative same-bin deployment"
+  echo "credit=lagged risk-set downstream-gap flow; independent terminal edge"
+  echo "legacy_rbs_amr_actor=disabled"
+elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "method=Length-Calibrated Dual-Frontier GRPO"
   echo "outer=raw-GT five-bin Direction-Aware Length Frontier"
   echo "inner=Adaptive Maturation 4-new suffix; max one first-retry replacement"
@@ -455,7 +513,10 @@ else
   echo "optimizer_initialization=fresh_for_this_training_schedule"
 fi
 echo "official_normal_budget=min(2*GT,120),turns=40,retries=2"
-if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
+if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+  echo "actor_group=fixed G4; trial/deployed intervention never outcome-resampled"
+  echo "screening=lagged passive Uniform/reference evidence"
+elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "AMR_group=4 current-policy new suffixes; no historical anchor"
   echo "AMR_replaces=max one first-retry slot globally; AMR_0of4 returns current initial episode to official second retry"
 else
@@ -478,6 +539,7 @@ echo "frontier_gradient_guard_start_step=${FRONTIER_GRADIENT_GUARD_START_STEP}"
 echo "frontier_gradient_guard_apply_after_step=${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}"
 echo "frontier_gradient_guard_max_correction_ratio=${FRONTIER_GRADIENT_GUARD_MAX_CORRECTION_RATIO}"
 echo "pac_protection_mode=${PAC_PROTECTION_MODE}"
+echo "pac_anchor_enable=${PAC_ANCHOR_ENABLE}"
 echo "pac_route_gradient_mode=${PAC_ROUTE_GRADIENT_MODE}"
 echo "pac_route_gradient_apply_after_step=${PAC_ROUTE_GRADIENT_APPLY_AFTER_STEP}"
 echo "pac_route_cvar_fraction=${PAC_ROUTE_CVAR_FRACTION}"
@@ -499,6 +561,10 @@ echo "moving_structural_signal=${MOVING_STRUCTURAL_SIGNAL}"
 echo "moving_challenger_gate=${MOVING_CHALLENGER_GATE}"
 echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL}"
 echo "moving_marginal_gate=${MOVING_MARGINAL_GATE}"
+echo "moving_residual_flow_gate=${MOVING_RESIDUAL_FLOW_GATE}"
+echo "risk_set_flow_enable=${RISK_SET_FLOW_ENABLE}"
+echo "structural_independent_terminal_edges=${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES}"
+echo "rbs_training_enable=${RBS_TRAINING_ENABLE}"
 
 DUAL_FRONTIER_OVERRIDES=()
 if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
@@ -570,6 +636,7 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.moving_challenger_gate=$([[ ${MOVING_CHALLENGER_GATE} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_task_primary_signal=$([[ ${MOVING_TASK_PRIMARY_SIGNAL} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_marginal_gate=$([[ ${MOVING_MARGINAL_GATE} == 1 ]] && echo true || echo false)"
+    "data.length_frontier.moving_residual_flow_gate=$([[ ${MOVING_RESIDUAL_FLOW_GATE} == 1 ]] && echo true || echo false)"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -586,9 +653,10 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_actions=4"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.completion.min_remaining_turns=2"
   )
-  if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+  if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+     && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
      || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
-     || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
+     || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) ]]; then
     DUAL_FRONTIER_OVERRIDES+=(
       "algorithm.pac_anchor.enable=true"
       "algorithm.pac_anchor.protection_mode=${PAC_PROTECTION_MODE}"
@@ -669,17 +737,18 @@ fi
   "actor_rollout_ref.rollout.agent.base_url=${SERVER_URL}" \
   "actor_rollout_ref.rollout.agent.enable_dynamic_sampling=true" \
   "actor_rollout_ref.rollout.agent.max_sample_attempts=2" \
+  "actor_rollout_ref.rollout.agent.dynamic_sampling_fixed_g4_roles=$([[ ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo '[moving_frontier_trial,moving_frontier_marginal]' || echo '[]')" \
   "actor_rollout_ref.rollout.agent.enable_fallback=false" \
   "actor_rollout_ref.rollout.agent.unmask_gt_actions=false" \
   "actor_rollout_ref.rollout.agent.recovery_sampling.enable=false" \
-  "actor_rollout_ref.rollout.agent.rbs.enable=true" \
-  "actor_rollout_ref.rollout.agent.rbs.collect_trace=true" \
+  "actor_rollout_ref.rollout.agent.rbs.enable=$([[ ${RBS_TRAINING_ENABLE} == 1 ]] && echo true || echo false)" \
+  "actor_rollout_ref.rollout.agent.rbs.collect_trace=$([[ ${RBS_TRAINING_ENABLE} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.agent.rbs.strict_replay_validation=true" \
   "actor_rollout_ref.rollout.agent.rbs.require_success_group=true" \
   "actor_rollout_ref.rollout.agent.rbs.mask_zero_success_groups=false" \
   "actor_rollout_ref.rollout.agent.rbs.mining.enable=false" \
-  "actor_rollout_ref.rollout.agent.rbs.online.enable=true" \
-  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.enable=true" \
+  "actor_rollout_ref.rollout.agent.rbs.online.enable=$([[ ${RBS_TRAINING_ENABLE} == 1 ]] && echo true || echo false)" \
+  "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.enable=$([[ ${RBS_TRAINING_ENABLE} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.min_progress_m=${RBS_MIN_PROGRESS_M}" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.success_distance=${RBS_SUCCESS_DISTANCE}" \
   "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.near_best_tolerance_m=${RBS_NEAR_BEST_TOLERANCE_M}" \
@@ -693,7 +762,10 @@ fi
   "algorithm.structural_milestone.downstream_consistency_enable=$([[ ${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.terminal_bridge_enable=$([[ ${STRUCTURAL_TERMINAL_BRIDGE_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.max_relative_rms=${STRUCTURAL_MAX_RELATIVE_RMS}" \
-  "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.risk_set_flow.enable=$([[ ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.risk_set_flow.allow_bootstrap_on_missing_state=$([[ ${RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE:-0} == 1 ]] && echo true || echo false)" \
+  "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 || ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
+  "actor_rollout_ref.rollout.agent.structural_milestone.independent_terminal_edges=$([[ ${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES} == 1 ]] && echo true || echo false)" \
   "${DUAL_FRONTIER_OVERRIDES[@]}" \
   "${FRONTIER_GRADIENT_OVERRIDES[@]}" \
   "${STRUCTURAL_GRADIENT_OVERRIDES[@]}" \
