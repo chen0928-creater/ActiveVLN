@@ -528,7 +528,23 @@ run_smoke() {
     # the current rank also contain a 0/4 target make one exact trigger step
     # data-dependent. Six steps provide two mature-rank opportunities.
     smoke_target=6
+    if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+      # The production V16 controller has a ten-step evidence window.  Its
+      # first decision is made after step 10 and can only affect a later
+      # precommitted actor group.  A six-step smoke can validate the flow loss
+      # but can never exercise that sampler path, so its old trial gate was
+      # logically impossible.  Step 12 is the first deterministic seeded
+      # opportunity that covers both sides without changing production
+      # controller hyperparameters.
+      smoke_target=12
+    fi
     smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
+    if [[ ! -f "${smoke_log}" \
+       && "${RISK_SET_FLOW_ENABLE}" == "1" \
+       && "${smoke_target}" == "12" \
+       && -f "${smoke_dir}/train_resume_step6_to12.log" ]]; then
+      smoke_log=${smoke_dir}/train_resume_step6_to12.log
+    fi
     # A smoke may finish training and then be stopped by a post-run evidence
     # gate.  Revalidate that complete immutable artifact instead of spending
     # another GPU run merely to obtain a different stochastic AMR outcome.
@@ -555,6 +571,15 @@ run_smoke() {
         || [[ -f "${smoke_dir}/checkpoints/global_step_${smoke_target}/risk_set_flow.pt" ]]; }; then
       reuse_complete_smoke=1
       echo "Revalidating complete smoke artifact after a post-run gate failure: ${smoke_dir}"
+    # A complete six-step V16 flow-loss preflight predates the sampler-control
+    # boundary.  Resume it rather than repeating those expensive updates.
+    elif [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]] \
+      && [[ "${smoke_target}" == "12" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_6/data.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_6/length_frontier.pt" ]] \
+      && [[ -f "${smoke_dir}/checkpoints/global_step_6/risk_set_flow.pt" ]]; then
+      smoke_resume=${smoke_dir}/checkpoints/global_step_6
+      echo "Resuming V16 smoke from exact step-6 flow checkpoint: ${smoke_resume}"
     # A deliberately stopped four-step preflight is resumable. Reusing it also
     # verifies restoration of model/optimizer/dataloader/frontier/AMR state.
     elif [[ -f "${smoke_dir}/checkpoints/global_step_4/data.pt" ]] \
@@ -612,7 +637,9 @@ run_smoke() {
     stop_training_server
     smoke_log=${smoke_dir}/train_step0_to${smoke_target}.log
     if [[ -n "${smoke_resume}" ]]; then
-      smoke_log=${smoke_dir}/train_resume_step4_to${smoke_target}.log
+      local smoke_resume_step
+      smoke_resume_step=${smoke_resume##*/global_step_}
+      smoke_log=${smoke_dir}/train_resume_step${smoke_resume_step}_to${smoke_target}.log
     fi
   fi
   if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
@@ -709,7 +736,7 @@ state_path = pathlib.Path(sys.argv[1])
 evidence_path = pathlib.Path(sys.argv[2])
 target = int(sys.argv[3])
 state = torch.load(state_path, map_location="cpu", weights_only=False)
-if state.get("schema_version") != "activevln.risk_set_flow.v1":
+if state.get("schema_version") != "activevln.risk_set_flow.group_conditional_v2":
     raise RuntimeError(f"unexpected risk-set-flow schema: {state.get('schema_version')}")
 if int(state.get("last_applied_step", -1)) != target:
     raise RuntimeError(
@@ -725,9 +752,13 @@ rows = [
 if len(rows) != target or not all(
     row.get("residual", {}).get("temporal_firewall") is True
     and int(row.get("residual", {}).get("actor_group_size", -1)) == 4
+    and row.get("metrics", {}).get("risk_set_flow/history_sampling_only") == 1.0
+    and row.get("metrics", {}).get("risk_set_flow/group_conditional_credit") == 1.0
     for row in rows
 ):
-    raise RuntimeError("risk-set-flow smoke violated temporal-firewall/fixed-G4 evidence")
+    raise RuntimeError(
+        "risk-set-flow smoke violated history/actor separation or fixed-G4 evidence"
+    )
 trials = [
     group
     for row in rows
@@ -994,6 +1025,10 @@ mkdir -p \
   "${TRAIN_RAY_TMP}" \
   "${SMOKE_RAY_TMP}" \
   "${EVAL_RAY_TMP}"
+# An exit-status file describes only a finished controller.  Remove a stale
+# value before the new run publishes its first live phase, otherwise external
+# monitors can falsely report that an active retry has already failed.
+rm -f -- "${RUN_DIR}/controller_exit_status.txt"
 
 for path in \
   "${TRAIN_PYTHON}" \
@@ -1124,6 +1159,54 @@ else:
     print(f"fixed official subset IDs: {path} ({len(ids)} unique episodes)")
 PY
 
+# A controller may be interrupted after the immutable step-0 evaluation but
+# before the first training stage starts.  Re-running the expensive smoke and
+# the same 613 episodes adds no evidence.  Because this controller can only
+# write step0 metrics after run_smoke has passed, the complete, mutually
+# consistent step0 artifacts are a durable pre-training recovery boundary.
+preflight_recovered=0
+if [[ -z "${resume}" \
+   && -f "${EVAL_RUN_ROOT}/step0/metrics.json" \
+   && -f "${CHECKPOINT_ROOT}/best_official500.json" \
+   && -L "${CHECKPOINT_ROOT}/best_checkpoint" ]]; then
+  "${TRAIN_PYTHON}" - \
+    "${EVAL_RUN_ROOT}/step0/metrics.json" \
+    "${CHECKPOINT_ROOT}/best_official500.json" \
+    "${EPISODE_IDS}" \
+    "${MODEL_PATH}" \
+    "${EVAL_EPISODES}" <<'PY'
+import json
+import pathlib
+import sys
+
+metrics_path = pathlib.Path(sys.argv[1])
+best_path = pathlib.Path(sys.argv[2])
+episode_ids_path = pathlib.Path(sys.argv[3])
+model_path = pathlib.Path(sys.argv[4]).resolve()
+expected_episodes = int(sys.argv[5])
+metrics = json.loads(metrics_path.read_text())
+best = json.loads(best_path.read_text())
+episode_ids = json.loads(episode_ids_path.read_text())
+if int(metrics.get("episodes", -1)) != expected_episodes:
+    raise RuntimeError(
+        f"step0 recovery episode count mismatch: {metrics.get('episodes')}"
+    )
+if len(episode_ids) != expected_episodes or len(set(episode_ids)) != expected_episodes:
+    raise RuntimeError("step0 recovery episode IDs are incomplete or duplicated")
+if int(best.get("step", -1)) != 0:
+    raise RuntimeError(f"step0 recovery best-state mismatch: {best.get('step')}")
+if pathlib.Path(best.get("checkpoint", "")).resolve() != model_path:
+    raise RuntimeError("step0 recovery points at a different input model")
+if best.get("metrics") != metrics:
+    raise RuntimeError("step0 recovery metrics and best-state record differ")
+print(
+    f"validated completed step0 preflight recovery: "
+    f"episodes={expected_episodes}, sr={metrics['sr']:.6f}"
+)
+PY
+  preflight_recovered=1
+fi
+
 MANIFEST_PATH=${RUN_DIR}/run_manifest.txt
 if [[ -n "${resume}" ]]; then
   MANIFEST_PATH=${RUN_DIR}/controller_resume_step${resume_step}_$(date -u +%Y%m%dT%H%M%SZ).txt
@@ -1147,9 +1230,10 @@ fi
       echo "optimizer_initialization=official_SFT_schedule"
     elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
       if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
-        echo "method=Residual Capability-Flow GRPO v16"
-        echo "method_scope=lagged risk-set flow credit plus residual-guided precommitted fixed-G4 randomized trials and conservative same-bin deployment"
-        echo "capability_model=P(R),P(T|R),P(S|R,T)"
+        echo "method=Residual Capability-Flow GRPO v16-GC"
+        echo "method_scope=current-G4 conditional transition credit plus history-only residual acquisition, precommitted fixed-G4 trials, and conservative same-bin deployment"
+        echo "actor_information=current episode fixed-G4 task advantage only"
+        echo "sampling_information=historical P(R),P(T|R),P(S|R,T)"
         echo "terminal_edge=independent_goal_entry_to_correct_stop"
         echo "gradient_projection=disabled"
         echo "pac_anchor_actor=disabled"
@@ -1313,7 +1397,7 @@ df -h /userdata
 df -h /dev/shm
 ulimit -n
 
-if [[ -z "${resume}" ]]; then
+if [[ -z "${resume}" && "${preflight_recovered}" != "1" ]]; then
   # Exercise the smallest meaningful end-to-end training path before spending
   # several GPU-hours on the fixed development evaluation.
   run_smoke
@@ -1326,8 +1410,10 @@ if [[ -z "${resume}" ]]; then
   # official RL350 for continuation studies). Never label a degraded stage as
   # best merely because it is newer.
   update_best_step 0
-else
+elif [[ -n "${resume}" ]]; then
   echo "Controller recovery: smoke already passed; skipping it and completed stages through step ${resume_step}."
+else
+  echo "Controller recovery: completed step0 smoke/evaluation artifacts are consistent; starting at the first training stage."
 fi
 
 if [[ "${CONTINUOUS_STAGE_MODE}" == "1" && -z "${resume}" ]]; then

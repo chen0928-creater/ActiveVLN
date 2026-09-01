@@ -146,6 +146,8 @@ algorithm:
   risk_set_flow:
     enable: false
     lambda: 1.0
+    # V15-tested causal decay inside the action span of each transition.
+    gamma: 0.95
     max_absolute_rms: 1.0
     max_relative_rms: 1.0
     decay: 0.85

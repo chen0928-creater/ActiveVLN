@@ -1,6 +1,6 @@
-# Residual Capability-Flow GRPO V16 运行与算法冻结说明
+# Residual Capability-Flow GRPO V16-GC 运行与算法冻结说明
 
-日期：2026-08-31  
+日期：2026-09-01  
 项目：ActiveVLN / R2R  
 正式协议：SFT 起点，训练 350 optimizer steps，每 50 step 使用固定 official613 做官方路径评测
 
@@ -17,39 +17,41 @@ S：最终任务成功
 两部分贡献分别为：
 
 1. **Residual Capability Bandit (RCB)**：用能力流后验决定哪里值得收集训练证据；
-2. **Risk-set Flow-Consistent Group Credit (FCGC)**：只在同一 risk set 内比较 sibling，并按该局部转移对最终成功的下游价值加权。
+2. **Group-Conditional Risk-set Credit (GCRC)**：只用当前同 episode 的固定 G=4 sibling 及其 task-GRPO advantage 决定 actor credit。
 
-它们不是两个拼接模块，而是同一概率结构的采样侧与优化侧。
+两者共享相同的 `R -> T` 结构，但具有严格的信息边界：历史后验只决定采什么，当前 G=4 才决定如何更新参数。
 
-## 2. Risk-set Flow Credit
+## 2. Group-Conditional Risk-set Credit
 
-对 edge `e`：
+当前 group `g` 对 edge `e` 的 risk set 为 `R_g,e`，局部转移为 `T_i,e`。先从原始 task-GRPO advantage 得到：
 
 ```text
-V_e+ = P(S=1 | R_e=1, T_e=1)
-V_e- = P(S=1 | R_e=1, T_e=0)
-D_e  = max(0, V_e+ - V_e-)
+p_g,e    = mean(T_i,e | i in R_g,e)
+beta_g,e = max(0,
+               mean(A_task_i | R_g,e,T_i,e=1)
+             - mean(A_task_i | R_g,e,T_i,e=0))
+b_g,e    = 4 * p_g,e * (1-p_g,e)
 ```
 
-当前 group 内只使用已经进入 risk set 的分支：
+局部 actor credit 为：
 
 ```text
-A_flow(i,e) = 1[i in R_e] * rho_e * stopgrad(D_e)
-              * (T_i,e - mean_R(T_e)) / (std_R(T_e) + eps)
+A_flow(i,e) = 1[i in R_g,e] * b_g,e * beta_g,e * (T_i,e - p_g,e)
 ```
 
-置信收缩为：
+它是当前 sibling group 内把 task advantage 投影到局部 transition 分歧方向的正半轴。若完成该 transition 的 sibling 没有更高 task advantage，则 `beta=0`，不会反向奖励“不完成 transition”。不再除小样本 transition 标准差，避免 G=4 下放大 1/4 稀有分支。
+
+credit 只进入对应 action span，并保留 V15 已验证的因果衰减：
 
 ```text
-N_eff = 2 * N_plus * N_minus / (N_plus + N_minus + eps)
-rho   = N_eff / (N_eff + 1)
+A_flow(i,e,t) = 0.95^(t_end-t) * A_flow(i,e)
 ```
 
 代码中的硬约束：
 
-- `D_e` 只从历史 `Uniform/reference` group 更新；
-- 当前 group 先读取冻结的历史统计，再训练，最后才更新后验；
-- 当前干预不能给自己估计 downstream relevance；
+- 历史 `P(R)`、`P(T|R)`、`D`、可靠度只能用于 candidate acquisition 和诊断，绝不进入 actor credit；
+- route actor credit 只读取当前同 episode G=4 的 task advantage、risk set 和 transition；
+- 当前 group 完成 actor credit 后，才更新供未来采样使用的后验；
 - 后验每 20 step 乘 `0.85`，适应非平稳策略；
 - actor 始终固定 `G=4`；
 - flow RMS 同时受绝对上限和相对 task RMS 上限保护；
@@ -63,11 +65,11 @@ rho   = N_eff / (N_eff + 1)
 goal_entry -> correct_stop
 ```
 
-这里 `T=S`，所以解析地使用 `D=1`。只比较已进入目标区的分支：
+这里 `T=S`，所以只在当前 entrant 内使用 `S-mean(S)`，不读历史 `D/rho`，也不除 entrant 成功率标准差：
 
 - entrant 全成功：flow credit 为 0；
 - entrant 全失败：flow credit 为 0；
-- entrant 中成功、失败同时存在：产生直接的 completion contrast；
+- entrant 中成功、失败同时存在：产生直接的、中心化 completion contrast；
 - non-entrant：terminal credit 为 0。
 
 终点事件走独立通道，不要求策略轨迹逐点命中 GT polyline 的中间 milestone，因此不会把“不同但有效的路线”误判为没到目标区。
@@ -140,7 +142,7 @@ V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outc
 | validation | `r2r_val_unseen_stratified613_seed5552.parquet` |
 | eval | temperature 0.2，top-p 0.8，16 chunks，seed 2026 |
 | checkpoint/eval | 每 50 step |
-| checkpoint retention | 每阶段 worker 新存 1 个；controller 在评测前保护 best+resume，最终只留 best |
+| checkpoint retention | worker 评测前临时上限 3 个；controller 每次评测后裁为 best+resume，最终只留 best |
 | GPU | Habitat 0,1；trainer/vLLM 2,3 |
 
 没有修改学习率、PPO clip、模型参数化、训练数据或官方评测规则。
@@ -150,7 +152,8 @@ V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outc
 `risk_set_flow_evidence.jsonl` 每 step 保存：
 
 - 每条 edge 的 risk/transition 分支数；
-- lagged `D_e`、`rho_e` 与是否实际训练；
+- 当前组正/负 transition 的 task advantage 均值、raw/clipped `beta`、balance 与是否实际训练；
+- 历史 `D_e`、可靠度仅作为 sampling diagnostics，并逐 edge 标记 `history_used_for_actor_credit=false`；
 - terminal entrant / success / failure 数；
 - task 与 flow 的正负能量、点积、余弦；
 - flow actor-token 覆盖率；
@@ -177,12 +180,13 @@ checkpoint 必须包含：
 
 - Python 语法编译通过；
 - 三个启动脚本 `bash -n` 通过；
-- risk-set temporal firewall、lagged `D`、terminal 特例、固定 G4、状态恢复通过；
+- current-G4 conditional beta、历史 posterior 对 actor tensor 的逐 token 不变性通过；
+- negative beta 抑制、terminal entrant 精确中心化、固定 G4、状态恢复通过；
 - outcome-selected Trial 会被拒绝；
 - 独立 `goal_entry/correct_stop` 通道通过最小 server-env smoke；
 - git whitespace 检查通过。
 
-正式任务启动前仍必须完成 6-step GPU smoke，验证真实 Habitat metadata、两 rank 同步、checkpoint 原子保存和显存峰值。
+正式任务启动前必须完成 12-step GPU smoke，既验证真实 Habitat metadata、两 rank 同步、checkpoint 原子保存和显存峰值，也实际触发 10-step 之后的 precommitted randomized Trial。
 
 ## 9. 启动命令
 

@@ -18,7 +18,7 @@ done
 
 # Unified capability-flow model:
 #   sampling side  : residual P(R)*(1-P(T|R)) with randomized fixed-G4 trials;
-#   optimization   : lagged risk-set T contrast scaled by P(S|T=1)-P(S|T=0).
+#   optimization   : current-G4 task advantage projected onto risk-set T.
 # The legacy V9/V15 structural objective, completion fixed slot, PAC/Route-CVaR
 # actor loss, and every gradient-projection path are deliberately disabled.
 export DUAL_FRONTIER_ENABLE=1
@@ -32,6 +32,7 @@ export DUAL_STATE_COMPLETION_ENABLE=0
 
 export RISK_SET_FLOW_ENABLE=1
 export RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE=0
+export RISK_SET_FLOW_GAMMA=0.95
 export STRUCTURAL_INDEPENDENT_TERMINAL_EDGES=1
 export STRUCTURAL_MILESTONE_ENABLE=0
 export STRUCTURAL_ADAPTIVE_PHASE_ENABLE=0
@@ -65,8 +66,13 @@ export EVAL_MAX_ATTEMPTS=${EVAL_MAX_ATTEMPTS:-3}
 export FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
 export CONTROLLER_FINAL_STEP=${CONTROLLER_FINAL_STEP:-350}
 export SAVE_FREQ=${SAVE_FREQ:-50}
-export MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-1}
-export MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-1}
+# A stage can temporarily contain the protected best checkpoint, the resume
+# checkpoint, and the newly written checkpoint before official evaluation.
+# Keeping three prevents the trainer's internal rotation from deleting the
+# protected best prematurely; the controller prunes back to best+resume after
+# every evaluation and to best-only after the final evaluation.
+export MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-3}
+export MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-3}
 
 export TRAIN_SERVER_GPUS=${TRAIN_SERVER_GPUS:-${V16_PHYSICAL_GPUS[0]},${V16_PHYSICAL_GPUS[1]}}
 export TRAINER_GPUS=${TRAINER_GPUS:-${V16_PHYSICAL_GPUS[2]},${V16_PHYSICAL_GPUS[3]}}
@@ -74,9 +80,9 @@ export EVAL_HABITAT_GPUS=${EVAL_HABITAT_GPUS:-${TRAIN_SERVER_GPUS}}
 export EVAL_VLLM_GPUS=${EVAL_VLLM_GPUS:-${TRAINER_GPUS}}
 export EXPECTED_TRAINER_GPUS=${EXPECTED_TRAINER_GPUS:-${TRAINER_GPUS}}
 
-export RUN_TAG=${RUN_TAG:-20260831_residual_flow_v16}
+export RUN_TAG=${RUN_TAG:-20260901_residual_flow_v16_gc}
 export EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_residual_flow_v16_sft_seed${SEED}_step350_official613_${RUN_TAG}}
-export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_residual_flow_v16}
+export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_residual_flow_v16_gc}
 export RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 export C_RBS_EVAL_ROOT=${C_RBS_EVAL_ROOT:-/userdata/chenkq/rae_vln/eval_results/${EXPERIMENT_NAME}}
 

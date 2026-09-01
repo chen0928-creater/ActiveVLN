@@ -1,11 +1,12 @@
 """Checkpointable risk-set flow credit for ActiveVLN GRPO.
 
-The controller implements the V16 temporal firewall:
+The controller implements the V16 group-conditional firewall:
 
-1. current actor credit is computed from *lagged* Uniform/reference evidence;
-2. the current group is never allowed to estimate its own downstream value;
-3. only after credit is frozen are current reference observations added to the
-   capability-flow model used by future optimizer steps.
+1. historical Uniform/reference evidence is used only for acquisition;
+2. current actor credit is estimated only inside the current episode's fixed
+   G=4 sibling group from the already-computed task GRPO advantage;
+3. only after actor credit is frozen are current reference observations added
+   to the capability-flow model used by future sampling decisions.
 
 The model is deliberately CPU-resident and stores sufficient statistics only.
 It does not retain tensors, observations, KV caches, or autograd graphs.
@@ -142,9 +143,9 @@ def _edge_key(length_bin: int, edge_type: str, progress_band: int) -> str:
 
 
 class RiskSetFlowController:
-    """Lagged capability-flow posterior plus token-level group credit."""
+    """Sampling posterior plus within-group token-level transition credit."""
 
-    schema_version = "activevln.risk_set_flow.v1"
+    schema_version = "activevln.risk_set_flow.group_conditional_v2"
 
     def __init__(
         self,
@@ -376,6 +377,8 @@ class RiskSetFlowController:
         record: Mapping[str, Any],
         edge: Mapping[str, Any],
         value: float,
+        *,
+        gamma: float,
     ) -> int:
         spans = record["spans"]
         start_turn = max(0, int(edge["start_turn"]))
@@ -387,7 +390,12 @@ class RiskSetFlowController:
         for turn in range(start_turn, end_turn + 1):
             start = int(spans[turn]["start"])
             end = int(spans[turn]["end"])
-            total[row, start:end] += float(value)
+            # Preserve V15's causal segment decay: the action chunk that
+            # completes (or finally fails to complete) the transition receives
+            # full credit, while earlier decisions in the same span receive a
+            # geometrically smaller share.
+            turn_value = float(value) * float(gamma) ** (end_turn - turn)
+            total[row, start:end] += turn_value
             count[row, start:end] += 1.0
             tokens += end - start
         return tokens
@@ -535,10 +543,13 @@ class RiskSetFlowController:
             config.get("max_relative_rms", 1.0), "max_relative_rms"
         )
         flow_lambda = _finite(config.get("lambda", 1.0), "lambda")
+        gamma = _finite(config.get("gamma", 0.95), "gamma")
         if max_absolute_rms <= 0.0 or max_relative_rms <= 0.0:
             raise ValueError("risk-set-flow RMS caps must be positive")
         if flow_lambda < 0.0:
             raise ValueError("risk-set-flow lambda must be non-negative")
+        if not 0.0 < gamma <= 1.0:
+            raise ValueError("risk-set-flow gamma must be in (0, 1]")
 
         required = {"advantages", "returns"}
         if not required.issubset(data.batch.keys()):
@@ -578,6 +589,20 @@ class RiskSetFlowController:
                 f"risk-set-flow actor groups must remain fixed G=4: {sizes}"
             )
 
+        # Standard outcome-GRPO broadcasts one scalar advantage over every
+        # actor token in a trajectory.  Taking the actor-token mean keeps this
+        # definition explicit and remains well-defined if a future estimator
+        # produces token-varying task advantages.
+        trajectory_advantages: dict[int, float] = {}
+        for record in records:
+            row = int(record["row_index"])
+            row_mask = actor_mask[row]
+            trajectory_advantages[row] = (
+                float(advantages[row][row_mask].float().mean().item())
+                if bool(row_mask.any().item())
+                else 0.0
+            )
+
         flow_sum = torch.zeros_like(advantages, dtype=torch.float32)
         flow_count = torch.zeros_like(advantages, dtype=torch.float32)
         evidence = []
@@ -586,7 +611,9 @@ class RiskSetFlowController:
         terminal_groups = 0
         lagged_stats = copy.deepcopy(self.stats)
 
-        # Current credit reads only this frozen pre-step snapshot.
+        # Historical statistics are frozen while current credit is formed.
+        # They are read below for sampling diagnostics only and never enter
+        # ``value`` or any actor tensor.
         live_stats = self.stats
         self.stats = lagged_stats
         try:
@@ -657,25 +684,58 @@ class RiskSetFlowController:
                     ]
                     key = str(observations[0][1]["key"])
                     model = self._model(key)
-                    trained = bool(
-                        positives
-                        and negatives
-                        and model["downstream_gap"] > 0.0
-                        and model["reliability"] > 0.0
+                    positive_task_advantage = (
+                        float(
+                            np.mean(
+                                [
+                                    trajectory_advantages[
+                                        int(row["row_index"])
+                                    ]
+                                    for row, _ in positives
+                                ]
+                            )
+                        )
+                        if positives
+                        else 0.0
                     )
+                    negative_task_advantage = (
+                        float(
+                            np.mean(
+                                [
+                                    trajectory_advantages[
+                                        int(row["row_index"])
+                                    ]
+                                    for row, _ in negatives
+                                ]
+                            )
+                        )
+                        if negatives
+                        else 0.0
+                    )
+                    raw_beta = (
+                        positive_task_advantage - negative_task_advantage
+                        if positives and negatives
+                        else 0.0
+                    )
+                    beta = max(0.0, raw_beta)
+                    p = (
+                        len(positives) / float(len(risk_rows))
+                        if risk_rows
+                        else 0.0
+                    )
+                    balance = 4.0 * p * (1.0 - p)
+                    trained = bool(positives and negatives and beta > 0.0)
                     if trained:
-                        p = len(positives) / float(len(risk_rows))
-                        std = math.sqrt(max(p * (1.0 - p), 1.0e-12))
                         for row, edge in risk_rows:
                             centered = float(edge["transitioned"]) - p
-                            value = (
-                                model["reliability"]
-                                * model["downstream_gap"]
-                                * centered
-                                / std
-                            )
+                            value = balance * beta * centered
                             self._add_span_value(
-                                flow_sum, flow_count, row, edge, value
+                                flow_sum,
+                                flow_count,
+                                row,
+                                edge,
+                                value,
+                                gamma=gamma,
                             )
                         credited_edges += 1
                     group_row["edges"].append(
@@ -686,8 +746,18 @@ class RiskSetFlowController:
                             "risk_branches": len(risk_rows),
                             "transition_branches": len(positives),
                             "trained": trained,
+                            "group_positive_task_advantage": positive_task_advantage,
+                            "group_negative_task_advantage": negative_task_advantage,
+                            "group_raw_beta": raw_beta,
+                            "group_beta": beta,
+                            "group_transition_probability": p,
+                            "group_balance": balance,
+                            # Historical quantities are diagnostics for the
+                            # acquisition controller only.  Their explicit
+                            # names prevent treating them as actor weights.
                             "lagged_downstream_gap": model["downstream_gap"],
                             "lagged_reliability": model["reliability"],
+                            "history_used_for_actor_credit": False,
                         }
                     )
                     if _reference_role(role) and not any(
@@ -734,11 +804,19 @@ class RiskSetFlowController:
                 )
                 if terminal_trained:
                     p = len(terminal_success) / float(len(terminal_risk))
-                    std = math.sqrt(max(p * (1.0 - p), 1.0e-12))
                     for row, edge in terminal_risk:
-                        value = (float(edge["transitioned"]) - p) / std
+                        # For goal_entry -> correct_stop, T is exactly final
+                        # task success.  The entrant-only centered contrast is
+                        # therefore analytic and needs neither a historical
+                        # downstream estimate nor small-G standardization.
+                        value = float(edge["transitioned"]) - p
                         self._add_span_value(
-                            flow_sum, flow_count, row, edge, value
+                            flow_sum,
+                            flow_count,
+                            row,
+                            edge,
+                            value,
+                            gamma=gamma,
                         )
                     credited_edges += 1
                     terminal_groups += 1
@@ -749,8 +827,14 @@ class RiskSetFlowController:
                     "successful_entrants": len(terminal_success),
                     "failed_entrants": len(terminal_failure),
                     "trained": terminal_trained,
+                    "group_transition_probability": (
+                        len(terminal_success) / float(len(terminal_risk))
+                        if terminal_risk
+                        else 0.0
+                    ),
                     "downstream_gap": 1.0,
                     "reliability": 1.0 if terminal_trained else 0.0,
+                    "history_used_for_actor_credit": False,
                 }
                 if _reference_role(role) and not any(
                     row["is_rbs"] for row in group
@@ -879,6 +963,8 @@ class RiskSetFlowController:
         metrics = {
             "risk_set_flow/enabled": 1.0,
             "risk_set_flow/temporal_firewall": 1.0,
+            "risk_set_flow/history_sampling_only": 1.0,
+            "risk_set_flow/group_conditional_credit": 1.0,
             "risk_set_flow/fixed_actor_group_size": 4.0,
             "risk_set_flow/groups": float(len(groups)),
             "risk_set_flow/reference_updates": float(len(pending_updates)),

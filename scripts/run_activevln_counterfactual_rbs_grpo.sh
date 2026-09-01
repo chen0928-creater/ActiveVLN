@@ -465,7 +465,8 @@ else
     exit 1
   fi
   LOG_FILE=${RUN_DIR}/train_step0_to${RUN_UNTIL_STEP}.log
-  if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]] \
+  if [[ "${DUAL_FRONTIER_ENABLE}" == "1" \
+     && "${RBS_TRAINING_ENABLE}" == "1" ]] \
     && find "${METHOD_STATE_DIR}" -maxdepth 1 -type f -name 'amr_rank*.pt' \
       -print -quit 2>/dev/null | grep -q .; then
     echo "Fresh dual-frontier stage refuses existing AMR state: ${METHOD_STATE_DIR}" >&2
@@ -493,9 +494,9 @@ df -h /dev/shm
 ulimit -n
 
 if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
-  echo "method=Residual Capability-Flow GRPO v16"
+  echo "method=Residual Capability-Flow GRPO v16-GC"
   echo "sampling=residual-guided, precommitted fixed-G4 trial, conservative same-bin deployment"
-  echo "credit=lagged risk-set downstream-gap flow; independent terminal edge"
+  echo "credit=current-G4 conditional task-advantage flow; independent terminal edge"
   echo "legacy_rbs_amr_actor=disabled"
 elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "method=Length-Calibrated Dual-Frontier GRPO"
@@ -515,7 +516,7 @@ fi
 echo "official_normal_budget=min(2*GT,120),turns=40,retries=2"
 if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
   echo "actor_group=fixed G4; trial/deployed intervention never outcome-resampled"
-  echo "screening=lagged passive Uniform/reference evidence"
+  echo "screening=historical passive Uniform/reference evidence; sampling only"
 elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "AMR_group=4 current-policy new suffixes; no historical anchor"
   echo "AMR_replaces=max one first-retry slot globally; AMR_0of4 returns current initial episode to official second retry"
@@ -763,6 +764,7 @@ fi
   "algorithm.structural_milestone.terminal_bridge_enable=$([[ ${STRUCTURAL_TERMINAL_BRIDGE_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.max_relative_rms=${STRUCTURAL_MAX_RELATIVE_RMS}" \
   "algorithm.risk_set_flow.enable=$([[ ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.risk_set_flow.gamma=${RISK_SET_FLOW_GAMMA:-0.95}" \
   "algorithm.risk_set_flow.allow_bootstrap_on_missing_state=$([[ ${RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE:-0} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 || ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.agent.structural_milestone.independent_terminal_edges=$([[ ${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES} == 1 ]] && echo true || echo false)" \
@@ -803,18 +805,20 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     echo "Dual-frontier checkpoint lacks length controller state." >&2
     exit 1
   fi
-  if [[ ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
+  if [[ "${PAC_ANCHOR_ENABLE}" == "1" \
+     && ( "${LENGTH_FRONTIER_MODE}" == "pac_v1" \
      || "${LENGTH_FRONTIER_MODE}" == "uplift_anchor_v5" \
      || "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ) \
      && ! -f "${CHECKPOINT}/pac_anchor.pt" ]]; then
     echo "PAC checkpoint lacks anchor-memory state." >&2
     exit 1
   fi
-  "${PYTHON}" - \
-    "${METHOD_STATE_DIR}" \
-    "${CHECKPOINT}/method_state" \
-    "${RUN_UNTIL_STEP}" \
-    "${DUAL_STATE_COMPLETION_ENABLE}" <<'PY'
+  if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+    "${PYTHON}" - \
+      "${METHOD_STATE_DIR}" \
+      "${CHECKPOINT}/method_state" \
+      "${RUN_UNTIL_STEP}" \
+      "${DUAL_STATE_COMPLETION_ENABLE}" <<'PY'
 import os
 import pathlib
 import shutil
@@ -847,5 +851,6 @@ for name in names:
     os.replace(temporary, target / name)
 print(f"checkpointed AMR rank states at step {expected_step}: {target}")
 PY
+  fi
 fi
 echo "stage_checkpoint=${CHECKPOINT}"

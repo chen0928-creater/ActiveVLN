@@ -90,7 +90,12 @@ def _info(
     }
 
 
-def _batch(*, role="moving_reference_uniform", uid="group"):
+def _batch(
+    *,
+    role="moving_reference_uniform",
+    uid="group",
+    trajectory_advantages=(1.0, 0.5, -1.0, -0.5),
+):
     # Route transition is predictive: both transition-positive branches end
     # successfully, while the two transition-negative branches fail.  One
     # failed branch still reaches the goal to create terminal mixed contrast.
@@ -104,6 +109,9 @@ def _batch(*, role="moving_reference_uniform", uid="group"):
     mask[:, 0:2] = 1
     mask[:, 4:6] = 1
     mask[:, 8:10] = 1
+    advantages = torch.zeros((4, 12))
+    for row, value in enumerate(trajectory_advantages):
+        advantages[row][mask[row].bool()] = float(value)
     infos = [
         _info(
             row,
@@ -116,8 +124,8 @@ def _batch(*, role="moving_reference_uniform", uid="group"):
     ]
     return DataProto.from_dict(
         tensors={
-            "advantages": torch.zeros((4, 12)),
-            "returns": torch.zeros((4, 12)),
+            "advantages": advantages,
+            "returns": advantages.clone(),
             "loss_mask": mask,
             "replay_prefix_mask": torch.zeros_like(mask),
         },
@@ -137,37 +145,92 @@ def _config():
     }
 
 
-def test_current_reference_group_cannot_estimate_its_own_route_credit():
+def test_current_group_estimates_route_credit_only_from_sibling_advantage():
     controller = RiskSetFlowController()
     batch, metrics, evidence, residual = controller.apply(
         _batch(), _config(), step=1
     )
     route = evidence[0]["edges"][0]
-    assert route["trained"] is False
+    assert route["trained"] is True
+    assert route["group_positive_task_advantage"] == pytest.approx(0.75)
+    assert route["group_negative_task_advantage"] == pytest.approx(-0.75)
+    assert route["group_beta"] == pytest.approx(1.5)
+    assert route["group_balance"] == pytest.approx(1.0)
+    assert route["history_used_for_actor_credit"] is False
+    # No historical evidence existed before this group, yet route credit is
+    # valid because it is estimated inside the matched sibling group.
     assert route["lagged_downstream_gap"] == 0.0
-    # The analytically exact terminal special case is allowed immediately.
     assert evidence[0]["terminal_edge"]["trained"] is True
-    assert torch.count_nonzero(batch.batch["risk_set_flow_advantages"]) > 0
+    flow = batch.batch["risk_set_flow_advantages"]
+    assert torch.count_nonzero(flow[:, 0:2]) > 0
     assert metrics["risk_set_flow/temporal_firewall"] == 1.0
+    assert metrics["risk_set_flow/history_sampling_only"] == 1.0
+    assert metrics["risk_set_flow/group_conditional_credit"] == 1.0
     assert residual["temporal_firewall"] is True
 
 
-def test_next_trial_uses_lagged_reference_gap_but_cannot_update_itself():
-    controller = RiskSetFlowController()
-    controller.apply(_batch(), _config(), step=1)
-    before = copy.deepcopy(controller.state_dict()["stats"])
-    batch, metrics, evidence, _ = controller.apply(
+def test_historical_posterior_cannot_change_current_actor_credit():
+    empty_history = RiskSetFlowController()
+    empty_batch, _, empty_evidence, _ = empty_history.apply(
+        _batch(role="moving_frontier_trial", uid="trial"),
+        _config(),
+        step=1,
+    )
+
+    seeded_history = RiskSetFlowController()
+    seeded_history.apply(_batch(uid="reference"), _config(), step=1)
+    before = copy.deepcopy(seeded_history.state_dict()["stats"])
+    seeded_batch, metrics, seeded_evidence, _ = seeded_history.apply(
         _batch(role="moving_frontier_trial", uid="trial"),
         _config(),
         step=2,
     )
-    route = evidence[0]["edges"][0]
-    assert route["trained"] is True
-    assert route["lagged_downstream_gap"] == pytest.approx(1.0)
-    assert route["lagged_reliability"] == pytest.approx(0.5)
+    assert seeded_evidence[0]["edges"][0]["lagged_downstream_gap"] == pytest.approx(1.0)
+    assert empty_evidence[0]["edges"][0]["lagged_downstream_gap"] == 0.0
+    assert torch.equal(
+        empty_batch.batch["risk_set_flow_advantages"],
+        seeded_batch.batch["risk_set_flow_advantages"],
+    )
     assert metrics["risk_set_flow/reference_updates"] == 0.0
-    assert controller.state_dict()["stats"] == before
-    assert torch.count_nonzero(batch.batch["risk_set_flow_advantages"][:, 0:2]) > 0
+    assert seeded_history.state_dict()["stats"] == before
+
+
+def test_negative_group_conditional_beta_never_rewards_missing_transition():
+    controller = RiskSetFlowController()
+    batch, _, evidence, _ = controller.apply(
+        _batch(trajectory_advantages=(-1.0, -0.5, 1.0, 0.5)),
+        _config(),
+        step=1,
+    )
+    route = evidence[0]["edges"][0]
+    assert route["group_raw_beta"] == pytest.approx(-1.5)
+    assert route["group_beta"] == 0.0
+    assert route["trained"] is False
+    # Terminal contrast remains an independent exact special case, so only
+    # inspect the route segment here.
+    assert torch.count_nonzero(
+        batch.batch["risk_set_flow_advantages"][:, 0:2]
+    ) == 0
+
+
+def test_terminal_credit_is_unstandardized_entrant_centering():
+    controller = RiskSetFlowController()
+    config = _config()
+    config["max_absolute_rms"] = 100.0
+    config["max_relative_rms"] = 100.0
+    batch, _, evidence, _ = controller.apply(
+        _batch(trajectory_advantages=(1.0, 1.0, 1.0, 1.0)),
+        config,
+        step=1,
+    )
+    assert evidence[0]["terminal_edge"]["group_transition_probability"] == pytest.approx(2.0 / 3.0)
+    flow = batch.batch["risk_set_flow_advantages"]
+    # Terminal risk rows are branches 0, 1, and 2.  At the final action span,
+    # success gets 1-p=1/3, failure gets -p=-2/3; non-entrant branch 3 is zero.
+    assert flow[0, 8].item() == pytest.approx(1.0 / 3.0)
+    assert flow[1, 8].item() == pytest.approx(1.0 / 3.0)
+    assert flow[2, 8].item() == pytest.approx(-2.0 / 3.0)
+    assert flow[3, 8].item() == 0.0
 
 
 def test_state_roundtrip_preserves_temporal_evidence_exactly():
