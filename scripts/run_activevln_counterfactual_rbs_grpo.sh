@@ -87,7 +87,10 @@ MOVING_CHALLENGER_GATE=${MOVING_CHALLENGER_GATE:-0}
 MOVING_TASK_PRIMARY_SIGNAL=${MOVING_TASK_PRIMARY_SIGNAL:-0}
 MOVING_MARGINAL_GATE=${MOVING_MARGINAL_GATE:-0}
 MOVING_RESIDUAL_FLOW_GATE=${MOVING_RESIDUAL_FLOW_GATE:-0}
+MOVING_OPTIMISTIC_LEASE=${MOVING_OPTIMISTIC_LEASE:-0}
 RISK_SET_FLOW_ENABLE=${RISK_SET_FLOW_ENABLE:-0}
+RESIDUAL_CREDIT_ENABLE=${RESIDUAL_CREDIT_ENABLE:-0}
+RISK_SET_FLOW_WARMUP_STEPS=${RISK_SET_FLOW_WARMUP_STEPS:-0}
 STRUCTURAL_INDEPENDENT_TERMINAL_EDGES=${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES:-0}
 RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
 # Activation offload is an execution-only memory safety switch.  It does not
@@ -125,6 +128,7 @@ for structural_flag in \
   STRUCTURAL_TERMINAL_BRIDGE_ENABLE \
   STRUCTURAL_GRADIENT_GUARD_ENABLE \
   RISK_SET_FLOW_ENABLE \
+  RESIDUAL_CREDIT_ENABLE \
   STRUCTURAL_INDEPENDENT_TERMINAL_EDGES; do
   structural_value=${!structural_flag}
   if [[ "${structural_value}" != "0" && "${structural_value}" != "1" ]]; then
@@ -132,6 +136,15 @@ for structural_flag in \
     exit 2
   fi
 done
+if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
+  if [[ "${RISK_SET_FLOW_ENABLE}" != "0" || "${STRUCTURAL_MILESTONE_ENABLE}" != "0" \
+     || "${STRUCTURAL_TERMINAL_BRIDGE_ENABLE}" != "0" || "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" != "0" \
+     || "${FRONTIER_GRADIENT_GUARD_ENABLE}" != "0" || "${PAC_ANCHOR_ENABLE}" != "0" \
+     || "${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES}" != "1" ]]; then
+    echo "RCR requires independent event recording and no additive/auxiliary gradient paths." >&2
+    exit 2
+  fi
+fi
 if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
   if [[ "${STRUCTURAL_MILESTONE_ENABLE}" == "1" \
      || "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
@@ -227,7 +240,8 @@ for moving_flag in \
   MOVING_CHALLENGER_GATE \
   MOVING_TASK_PRIMARY_SIGNAL \
   MOVING_MARGINAL_GATE \
-  MOVING_RESIDUAL_FLOW_GATE; do
+  MOVING_RESIDUAL_FLOW_GATE \
+  MOVING_OPTIMISTIC_LEASE; do
   
   moving_value=${!moving_flag}
   if [[ "${moving_value}" != "0" && "${moving_value}" != "1" ]]; then
@@ -242,6 +256,17 @@ fi
 if [[ "${MOVING_MARGINAL_GATE}" == "1" \
    && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
   echo "MOVING_MARGINAL_GATE requires moving_anchor_v6." >&2
+  exit 2
+fi
+if [[ "${MOVING_OPTIMISTIC_LEASE}" == "1" ]] \
+   && { [[ "${MOVING_MARGINAL_GATE}" != "1" ]] \
+     || [[ "${MOVING_RESIDUAL_FLOW_GATE}" != "1" ]] \
+     || [[ "${RISK_SET_FLOW_ENABLE}" != "1" ]]; }; then
+  echo "MOVING_OPTIMISTIC_LEASE requires risk-set flow plus marginal and residual-flow gates." >&2
+  exit 2
+fi
+if ! [[ "${RISK_SET_FLOW_WARMUP_STEPS}" =~ ^[0-9]+$ ]]; then
+  echo "RISK_SET_FLOW_WARMUP_STEPS must be a non-negative integer." >&2
   exit 2
 fi
 if [[ "${MOVING_STRUCTURAL_SIGNAL}" == "1" \
@@ -378,6 +403,9 @@ if [[ -n "${RESUME_FROM_PATH}" ]]; then
     if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
       method_files+=("${RESUME_FROM_PATH}/risk_set_flow.pt")
     fi
+    if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
+      method_files+=("${RESUME_FROM_PATH}/residual_credit_stats.pt")
+    fi
     for method_file in "${method_files[@]}"; do
       if [[ ! -f "${method_file}" ]]; then
         echo "Incomplete dual-frontier resume state: ${method_file}" >&2
@@ -493,10 +521,19 @@ df -h /userdata
 df -h /dev/shm
 ulimit -n
 
-if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
+  echo "method=Residual Credit Redistribution GRPO"
+  echo "credit=sequential current-G4 residual decomposition; no additive credit"
+  echo "sampling=unchanged V15 marginal gate + four-new AMR"
+elif [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
   echo "method=Residual Capability-Flow GRPO v16-GC"
-  echo "sampling=residual-guided, precommitted fixed-G4 trial, conservative same-bin deployment"
+  if [[ "${MOVING_OPTIMISTIC_LEASE}" == "1" ]]; then
+    echo "sampling=residual-guided UCB lease, fixed-G4 trial, LCB deployment versus displaced Uniform"
+  else
+    echo "sampling=residual-guided, precommitted fixed-G4 trial, conservative same-bin deployment"
+  fi
   echo "credit=current-G4 conditional task-advantage flow; independent terminal edge"
+  echo "flow_warmup_steps=${RISK_SET_FLOW_WARMUP_STEPS}"
   echo "legacy_rbs_amr_actor=disabled"
 elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
   echo "method=Length-Calibrated Dual-Frontier GRPO"
@@ -563,6 +600,7 @@ echo "moving_challenger_gate=${MOVING_CHALLENGER_GATE}"
 echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL}"
 echo "moving_marginal_gate=${MOVING_MARGINAL_GATE}"
 echo "moving_residual_flow_gate=${MOVING_RESIDUAL_FLOW_GATE}"
+echo "moving_optimistic_lease=${MOVING_OPTIMISTIC_LEASE}"
 echo "risk_set_flow_enable=${RISK_SET_FLOW_ENABLE}"
 echo "structural_independent_terminal_edges=${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES}"
 echo "rbs_training_enable=${RBS_TRAINING_ENABLE}"
@@ -638,6 +676,7 @@ if [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     "data.length_frontier.moving_task_primary_signal=$([[ ${MOVING_TASK_PRIMARY_SIGNAL} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_marginal_gate=$([[ ${MOVING_MARGINAL_GATE} == 1 ]] && echo true || echo false)"
     "data.length_frontier.moving_residual_flow_gate=$([[ ${MOVING_RESIDUAL_FLOW_GATE} == 1 ]] && echo true || echo false)"
+    "data.length_frontier.moving_optimistic_lease=$([[ ${MOVING_OPTIMISTIC_LEASE} == 1 ]] && echo true || echo false)"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.enable=true"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.state_dir=${METHOD_STATE_DIR}"
     "actor_rollout_ref.rollout.agent.rbs.online.counterfactual.maturation.seed=${SEED}"
@@ -764,9 +803,13 @@ fi
   "algorithm.structural_milestone.terminal_bridge_enable=$([[ ${STRUCTURAL_TERMINAL_BRIDGE_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.structural_milestone.max_relative_rms=${STRUCTURAL_MAX_RELATIVE_RMS}" \
   "algorithm.risk_set_flow.enable=$([[ ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.residual_credit.enable=$([[ ${RESIDUAL_CREDIT_ENABLE} == 1 ]] && echo true || echo false)" \
+  "algorithm.residual_credit.mode=${RESIDUAL_CREDIT_MODE:-residual}" \
+  "algorithm.residual_credit.shrinkage=${RESIDUAL_CREDIT_SHRINKAGE:-true}" \
   "algorithm.risk_set_flow.gamma=${RISK_SET_FLOW_GAMMA:-0.95}" \
+  "algorithm.risk_set_flow.warmup_steps=${RISK_SET_FLOW_WARMUP_STEPS}" \
   "algorithm.risk_set_flow.allow_bootstrap_on_missing_state=$([[ ${RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE:-0} == 1 ]] && echo true || echo false)" \
-  "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 || ${RISK_SET_FLOW_ENABLE} == 1 ]] && echo true || echo false)" \
+  "actor_rollout_ref.rollout.agent.structural_milestone.enable=$([[ ${STRUCTURAL_MILESTONE_ENABLE} == 1 || ${RISK_SET_FLOW_ENABLE} == 1 || ${RESIDUAL_CREDIT_ENABLE} == 1 ]] && echo true || echo false)" \
   "actor_rollout_ref.rollout.agent.structural_milestone.independent_terminal_edges=$([[ ${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES} == 1 ]] && echo true || echo false)" \
   "${DUAL_FRONTIER_OVERRIDES[@]}" \
   "${FRONTIER_GRADIENT_OVERRIDES[@]}" \

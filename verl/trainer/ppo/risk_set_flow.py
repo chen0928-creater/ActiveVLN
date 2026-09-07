@@ -40,6 +40,26 @@ def _reference_role(role: Any) -> bool:
     return str(role) in REFERENCE_ROLES
 
 
+def _group_balance(
+    *, positive_count: int, risk_count: int, group_size: int = 4
+) -> float:
+    """Support-aware binary contrast weight for one fixed-size group."""
+
+    positive_count = int(positive_count)
+    risk_count = int(risk_count)
+    group_size = int(group_size)
+    if group_size <= 0 or not 0 <= positive_count <= risk_count <= group_size:
+        raise ValueError(
+            "invalid risk-set-flow group counts: "
+            f"positive={positive_count}, risk={risk_count}, group={group_size}"
+        )
+    if risk_count == 0:
+        return 0.0
+    p = positive_count / float(risk_count)
+    coverage = risk_count / float(group_size)
+    return coverage * 4.0 * p * (1.0 - p)
+
+
 def _actor_spans(info: Mapping[str, Any], mask: torch.Tensor) -> list[dict]:
     spans = list(info.get("policy_action_token_spans") or [])
     output = []
@@ -145,7 +165,9 @@ def _edge_key(length_bin: int, edge_type: str, progress_band: int) -> str:
 class RiskSetFlowController:
     """Sampling posterior plus within-group token-level transition credit."""
 
-    schema_version = "activevln.risk_set_flow.group_conditional_v2"
+    schema_version = (
+        "activevln.risk_set_flow.group_conditional_local_horizon_v3"
+    )
 
     def __init__(
         self,
@@ -467,7 +489,7 @@ class RiskSetFlowController:
             terminal = str(stat["edge_type"]) == "correct_stop"
             model = self._model(key, terminal=terminal)
             # Screening is optimistic; deployment remains governed by the
-            # separate conservative same-bin randomized-uplift gate.
+            # separate conservative multi-resource uplift gate.
             downstream_ucb = (
                 1.0
                 if terminal
@@ -543,11 +565,14 @@ class RiskSetFlowController:
             config.get("max_relative_rms", 1.0), "max_relative_rms"
         )
         flow_lambda = _finite(config.get("lambda", 1.0), "lambda")
+        warmup_steps = int(config.get("warmup_steps", 0))
         gamma = _finite(config.get("gamma", 0.95), "gamma")
         if max_absolute_rms <= 0.0 or max_relative_rms <= 0.0:
             raise ValueError("risk-set-flow RMS caps must be positive")
         if flow_lambda < 0.0:
             raise ValueError("risk-set-flow lambda must be non-negative")
+        if warmup_steps < 0:
+            raise ValueError("risk-set-flow warmup_steps must be non-negative")
         if not 0.0 < gamma <= 1.0:
             raise ValueError("risk-set-flow gamma must be in (0, 1]")
 
@@ -609,6 +634,8 @@ class RiskSetFlowController:
         pending_updates = []
         credited_edges = 0
         terminal_groups = 0
+        truncated_failure_branches = 0
+        truncated_failure_turns = 0
         lagged_stats = copy.deepcopy(self.stats)
 
         # Historical statistics are frozen while current credit is formed.
@@ -723,20 +750,63 @@ class RiskSetFlowController:
                         if risk_rows
                         else 0.0
                     )
-                    balance = 4.0 * p * (1.0 - p)
+                    risk_coverage = len(risk_rows) / 4.0
+                    balance = _group_balance(
+                        positive_count=len(positives),
+                        risk_count=len(risk_rows),
+                        group_size=4,
+                    )
+                    positive_latencies = sorted(
+                        max(
+                            0,
+                            int(edge["end_turn"])
+                            - int(edge["start_turn"]),
+                        )
+                        for _, edge in positives
+                    )
+                    # The upper median is deterministic and conservative for
+                    # the tiny G=4 group: a failed sibling gets at least as
+                    # much local decision time as half of successful siblings,
+                    # without extending its edge to the trajectory end.
+                    failure_horizon = (
+                        positive_latencies[len(positive_latencies) // 2]
+                        if positive_latencies
+                        else 0
+                    )
+                    negative_original_end_turns = []
+                    negative_credit_end_turns = []
+                    group_truncated_branches = 0
+                    group_truncated_turns = 0
                     trained = bool(positives and negatives and beta > 0.0)
                     if trained:
                         for row, edge in risk_rows:
                             centered = float(edge["transitioned"]) - p
                             value = balance * beta * centered
+                            credit_edge = edge
+                            if not bool(edge["transitioned"]):
+                                original_end = int(edge["end_turn"])
+                                local_end = min(
+                                    original_end,
+                                    int(edge["start_turn"])
+                                    + int(failure_horizon),
+                                )
+                                credit_edge = dict(edge)
+                                credit_edge["end_turn"] = local_end
+                                negative_original_end_turns.append(original_end)
+                                negative_credit_end_turns.append(local_end)
+                                removed = max(0, original_end - local_end)
+                                group_truncated_branches += int(removed > 0)
+                                group_truncated_turns += removed
                             self._add_span_value(
                                 flow_sum,
                                 flow_count,
                                 row,
-                                edge,
+                                credit_edge,
                                 value,
                                 gamma=gamma,
                             )
+                        truncated_failure_branches += group_truncated_branches
+                        truncated_failure_turns += group_truncated_turns
                         credited_edges += 1
                     group_row["edges"].append(
                         {
@@ -751,7 +821,14 @@ class RiskSetFlowController:
                             "group_raw_beta": raw_beta,
                             "group_beta": beta,
                             "group_transition_probability": p,
+                            "group_risk_coverage": risk_coverage,
                             "group_balance": balance,
+                            "positive_latency_turns": positive_latencies,
+                            "failure_horizon_turns": failure_horizon,
+                            "negative_original_end_turns": negative_original_end_turns,
+                            "negative_credit_end_turns": negative_credit_end_turns,
+                            "truncated_failure_branches": group_truncated_branches,
+                            "truncated_failure_turns": group_truncated_turns,
                             # Historical quantities are diagnostics for the
                             # acquisition controller only.  Their explicit
                             # names prevent treating them as actor weights.
@@ -892,7 +969,12 @@ class RiskSetFlowController:
                 1.0,
                 max_relative_rms * task_rms / max(flow_rms, 1.0e-12),
             )
-        effective_lambda = flow_lambda * min(absolute_scale, relative_scale)
+        warmup_active = int(step) <= warmup_steps
+        effective_lambda = (
+            0.0
+            if warmup_active
+            else flow_lambda * min(absolute_scale, relative_scale)
+        )
         weighted_flow = raw_flow.to(advantages.dtype) * effective_lambda
         data.batch["task_trajectory_advantages"] = advantages.clone()
         data.batch["risk_set_flow_advantages"] = weighted_flow
@@ -970,6 +1052,12 @@ class RiskSetFlowController:
             "risk_set_flow/reference_updates": float(len(pending_updates)),
             "risk_set_flow/credited_edges": float(credited_edges),
             "risk_set_flow/terminal_mixed_groups": float(terminal_groups),
+            "risk_set_flow/truncated_failure_branches": float(
+                truncated_failure_branches
+            ),
+            "risk_set_flow/truncated_failure_turns": float(
+                truncated_failure_turns
+            ),
             "risk_set_flow/actor_tokens": float(actor_tokens),
             "risk_set_flow/credited_actor_tokens": float(credited_tokens),
             "risk_set_flow/credited_actor_ratio": float(
@@ -977,6 +1065,9 @@ class RiskSetFlowController:
             ),
             "risk_set_flow/raw_rms": float(flow_rms),
             "risk_set_flow/task_rms": float(task_rms),
+            "risk_set_flow/configured_lambda": float(flow_lambda),
+            "risk_set_flow/warmup_steps": float(warmup_steps),
+            "risk_set_flow/warmup_active": float(warmup_active),
             "risk_set_flow/absolute_rms_scale": float(absolute_scale),
             "risk_set_flow/relative_rms_scale": float(relative_scale),
             "risk_set_flow/effective_lambda": float(effective_lambda),

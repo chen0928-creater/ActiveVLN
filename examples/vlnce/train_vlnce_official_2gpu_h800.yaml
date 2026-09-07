@@ -108,6 +108,10 @@ data:
     # capability-flow residual model.  Candidate selection never deploys an
     # arm; the existing same-bin multi-cost uplift gate remains authoritative.
     moving_residual_flow_gate: false
+    # Opt-in V16 fast-acquisition repair.  Cold residual candidates receive a
+    # fixed-G4 UCB lease; persistent slots still require conservative LCB
+    # evidence relative to the displaced Uniform mixture.
+    moving_optimistic_lease: false
 
 algorithm:
   adv_estimator: grpo
@@ -141,11 +145,19 @@ algorithm:
     min_completers: 2
     max_segment_rms: 1.0
     max_relative_rms: 1.0
+  residual_credit:
+    enable: false
+    # Stateless current-G4 estimator. Alternative modes are explicit ablations.
+    mode: residual
+    shrinkage: true
   # V16 unified R->T->S model.  This block is mutually exclusive with legacy
   # structural_milestone credit and never reads validation metrics.
   risk_set_flow:
     enable: false
     lambda: 1.0
+    # Keep the initial high-signal task-GRPO phase bit-for-bit task-only while
+    # still collecting lagged capability-flow statistics for later steps.
+    warmup_steps: 0
     # V15-tested causal decay inside the action span of each transition.
     gamma: 0.95
     max_absolute_rms: 1.0

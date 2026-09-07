@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from verl import DataProto
-from verl.trainer.ppo.risk_set_flow import RiskSetFlowController
+from verl.trainer.ppo.risk_set_flow import RiskSetFlowController, _group_balance
 
 
 def _plan():
@@ -167,6 +167,69 @@ def test_current_group_estimates_route_credit_only_from_sibling_advantage():
     assert metrics["risk_set_flow/history_sampling_only"] == 1.0
     assert metrics["risk_set_flow/group_conditional_credit"] == 1.0
     assert residual["temporal_firewall"] is True
+
+
+def test_warmup_collects_flow_evidence_without_changing_task_advantage():
+    controller = RiskSetFlowController()
+    config = _config()
+    config["warmup_steps"] = 2
+    source = _batch()
+    original = source.batch["advantages"].clone()
+    batch, metrics, evidence, residual = controller.apply(
+        source, config, step=1
+    )
+    assert evidence[0]["edges"][0]["trained"] is True
+    assert residual["bins"][1]["edge_count"] > 0
+    assert metrics["risk_set_flow/warmup_active"] == 1.0
+    assert metrics["risk_set_flow/effective_lambda"] == 0.0
+    assert torch.equal(batch.batch["advantages"], original)
+    assert torch.count_nonzero(
+        batch.batch["risk_set_flow_advantages"]
+    ) == 0
+
+
+def test_group_balance_accounts_for_risk_set_coverage():
+    # A 1-v-1 contrast supported by only half the fixed G=4 group must not
+    # receive the same weight as a fully supported 2-v-2 contrast.
+    assert _group_balance(
+        positive_count=1, risk_count=2, group_size=4
+    ) == pytest.approx(0.5)
+    assert _group_balance(
+        positive_count=2, risk_count=4, group_size=4
+    ) == pytest.approx(1.0)
+    assert _group_balance(
+        positive_count=1, risk_count=3, group_size=4
+    ) == pytest.approx(2.0 / 3.0)
+
+
+def test_failed_route_credit_stops_at_current_group_success_horizon():
+    controller = RiskSetFlowController()
+    config = _config()
+    config["max_absolute_rms"] = 100.0
+    config["max_relative_rms"] = 100.0
+    batch, metrics, evidence, _ = controller.apply(
+        _batch(), config, step=1
+    )
+    route = evidence[0]["edges"][0]
+
+    # Both successful siblings complete this edge in the first decision
+    # chunk, so each failed sibling is credited only at turn zero even though
+    # its raw trajectory continues to turn two.
+    assert route["positive_latency_turns"] == [0, 0]
+    assert route["failure_horizon_turns"] == 0
+    assert route["negative_original_end_turns"] == [2, 2]
+    assert route["negative_credit_end_turns"] == [0, 0]
+    assert route["truncated_failure_branches"] == 2
+    assert route["truncated_failure_turns"] == 4
+    assert metrics["risk_set_flow/truncated_failure_branches"] == 2.0
+    assert metrics["risk_set_flow/truncated_failure_turns"] == 4.0
+
+    flow = batch.batch["risk_set_flow_advantages"]
+    # Branch three never enters the terminal risk set, so non-zero values in
+    # its later spans could only be leaked route credit.
+    assert torch.count_nonzero(flow[3, 0:2]) > 0
+    assert torch.count_nonzero(flow[3, 4:6]) == 0
+    assert torch.count_nonzero(flow[3, 8:10]) == 0
 
 
 def test_historical_posterior_cannot_change_current_actor_credit():

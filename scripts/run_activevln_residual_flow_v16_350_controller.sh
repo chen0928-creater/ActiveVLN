@@ -17,7 +17,8 @@ for gpu_id in "${V16_PHYSICAL_GPUS[@]}"; do
 done
 
 # Unified capability-flow model:
-#   sampling side  : residual P(R)*(1-P(T|R)) with randomized fixed-G4 trials;
+#   sampling side  : residual P(R)*(1-P(T|R)), UCB fixed-G4 leases,
+#                    then LCB deployment against displaced Uniform;
 #   optimization   : current-G4 task advantage projected onto risk-set T.
 # The legacy V9/V15 structural objective, completion fixed slot, PAC/Route-CVaR
 # actor loss, and every gradient-projection path are deliberately disabled.
@@ -25,14 +26,20 @@ export DUAL_FRONTIER_ENABLE=1
 export LENGTH_FRONTIER_MODE=moving_anchor_v6
 export MOVING_MARGINAL_GATE=1
 export MOVING_RESIDUAL_FLOW_GATE=1
+export MOVING_OPTIMISTIC_LEASE=1
 export MOVING_STRUCTURAL_SIGNAL=0
 export MOVING_CHALLENGER_GATE=0
-export MOVING_TASK_PRIMARY_SIGNAL=0
+# Residual history proposes where to explore, but an arm may renew/deploy only
+# from original task-GRPO energy.  Flow cannot vote for more of its own data.
+export MOVING_TASK_PRIMARY_SIGNAL=1
 export DUAL_STATE_COMPLETION_ENABLE=0
 
 export RISK_SET_FLOW_ENABLE=1
 export RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE=0
 export RISK_SET_FLOW_GAMMA=0.95
+# The first 20 updates remain exact task-only GRPO.  Flow evidence is still
+# collected, so step21 can start from an informed residual model.
+export RISK_SET_FLOW_WARMUP_STEPS=20
 export STRUCTURAL_INDEPENDENT_TERMINAL_EDGES=1
 export STRUCTURAL_MILESTONE_ENABLE=0
 export STRUCTURAL_ADAPTIVE_PHASE_ENABLE=0
@@ -44,9 +51,9 @@ export FRONTIER_GRADIENT_GUARD_ENABLE=0
 export PAC_ANCHOR_ENABLE=0
 export RBS_TRAINING_ENABLE=0
 
-# Reuse the already audited evidence/cost requirements; V16 introduces no new
-# hand-tuned deployment threshold.  The only new randomization is Bernoulli
-# 0.5 for at most one precommitted training trial slot.
+# Reuse the already audited evidence/cost requirements.  UCB receives a
+# one-window exploration lease without a new score threshold; conservative
+# LCB evidence controls persistent deployment.
 export CONSTRAINED_MIN_GROUPS=8
 export CONSTRAINED_MIN_MIXED_GROUPS=2
 export LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE=20
@@ -80,9 +87,9 @@ export EVAL_HABITAT_GPUS=${EVAL_HABITAT_GPUS:-${TRAIN_SERVER_GPUS}}
 export EVAL_VLLM_GPUS=${EVAL_VLLM_GPUS:-${TRAINER_GPUS}}
 export EXPECTED_TRAINER_GPUS=${EXPECTED_TRAINER_GPUS:-${TRAINER_GPUS}}
 
-export RUN_TAG=${RUN_TAG:-20260901_residual_flow_v16_gc}
+export RUN_TAG=${RUN_TAG:-20260902_residual_flow_v16_fast_acquisition}
 export EXPERIMENT_NAME=${EXPERIMENT_NAME:-activevln_residual_flow_v16_sft_seed${SEED}_step350_official613_${RUN_TAG}}
-export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_residual_flow_v16_gc}
+export LOG_ROOT=${LOG_ROOT:-/userdata/chenkq/rae_vln/logs/activevln_residual_flow_v16_fast_acquisition}
 export RUN_DIR=${RUN_DIR:-${LOG_ROOT}/${EXPERIMENT_NAME}}
 export C_RBS_EVAL_ROOT=${C_RBS_EVAL_ROOT:-/userdata/chenkq/rae_vln/eval_results/${EXPERIMENT_NAME}}
 

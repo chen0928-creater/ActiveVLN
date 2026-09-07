@@ -52,6 +52,7 @@ STRUCTURAL_GRADIENT_GUARD_ENABLE=${STRUCTURAL_GRADIENT_GUARD_ENABLE:-0}
 PAC_PROTECTION_MODE=${PAC_PROTECTION_MODE:-route_token_cvar}
 PAC_ANCHOR_ENABLE=${PAC_ANCHOR_ENABLE:-1}
 RISK_SET_FLOW_ENABLE=${RISK_SET_FLOW_ENABLE:-0}
+RESIDUAL_CREDIT_ENABLE=${RESIDUAL_CREDIT_ENABLE:-0}
 RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
 SAVE_FREQ=${SAVE_FREQ:-50}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-8}
@@ -222,8 +223,24 @@ wait_for_url() {
   return 1
 }
 
+assert_rcr_idle_pair() {
+  [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]] || return 0
+  local ids=$1 usage processes used
+  nvidia-smi -i "${ids}"
+  usage=$(nvidia-smi -i "${ids}" --query-gpu=memory.used --format=csv,noheader,nounits) || return 1
+  processes=$(nvidia-smi -i "${ids}" --query-compute-apps=pid --format=csv,noheader,nounits) || return 1
+  [[ -z "${processes}" ]] || { echo "GPUs ${ids} already have processes; refusing new phase." >&2; return 1; }
+  while read -r used; do
+    if (( used > 512 )); then
+      echo "GPUs ${ids} have occupied memory (${used} MiB); refusing new phase." >&2
+      return 1
+    fi
+  done <<< "${usage}"
+}
+
 start_training_server() {
   local tag=$1
+  assert_rcr_idle_pair "${TRAIN_SERVER_GPUS}" || return 1
   local log="${RUN_DIR}/server_${tag}.log"
   if [[ -e "${log}" ]]; then
     log="${RUN_DIR}/server_${tag}_retry_$(date -u +%Y%m%dT%H%M%SZ).log"
@@ -252,6 +269,8 @@ start_training_server() {
 }
 
 start_vllm() {
+  assert_rcr_idle_pair "${EVAL_VLLM_GPUS}" || return 1
+  assert_rcr_idle_pair "${EVAL_HABITAT_GPUS}" || return 1
   local model_path=$1
   local tag=$2
   local log="${EVAL_RUN_ROOT}/${tag}_vllm.log"
@@ -486,6 +505,7 @@ run_train_stage() {
   local resume=$2
   write_phase training "${target}" starting
   start_training_server "to${target}"
+  assert_rcr_idle_pair "${TRAINER_GPUS}"
   export RAY_TMPDIR="${TRAIN_RAY_TMP}"
   CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
   EXPECTED_TRAINER_GPUS="${TRAINER_GPUS}" \
@@ -516,7 +536,52 @@ run_train_stage() {
   nvidia-smi
 }
 
+run_residual_credit_smoke() {
+  local smoke_name=${EXPERIMENT_NAME}_smoke
+  local smoke_dir=${LOG_ROOT}/${smoke_name}
+  local target resume_from=
+  write_phase smoke 12 starting
+  for target in 6 12; do
+    start_training_server smoke
+    assert_rcr_idle_pair "${TRAINER_GPUS}"
+    CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" EXPECTED_TRAINER_GPUS="${TRAINER_GPUS}" \
+      RUN_TAG="${RUN_TAG}_smoke" EXPERIMENT_NAME="${smoke_name}" \
+      LOG_ROOT="${LOG_ROOT}" RUN_DIR="${smoke_dir}" \
+      MODEL_PATH="${MODEL_PATH}" TRAIN_PARQUET="${TRAIN_PARQUET}" VAL_PARQUET="${VAL_PARQUET}" \
+      SERVER_URL="${TRAIN_SERVER_URL}" FULL_TRAINING_STEPS="${FULL_TRAINING_STEPS}" \
+      RUN_UNTIL_STEP="${target}" SAVE_FREQ=6 RESUME_FROM_PATH="${resume_from}" \
+      RAY_TMPDIR="${SMOKE_RAY_TMP}" \
+      bash scripts/run_activevln_counterfactual_rbs_grpo.sh
+    stop_training_server
+    resume_from=${smoke_dir}/checkpoints/global_step_${target}
+    "${TRAIN_PYTHON}" tools/rbs/validate_residual_credit_smoke.py \
+      --run-dir "${smoke_dir}" --step "${target}"
+  done
+  # Keep small evidence/logs for auditing. Only this run's two temporary full
+  # training checkpoints are removed, after reporting exact paths and sizes.
+  for target in 6 12; do
+    local disposable=${smoke_dir}/checkpoints/global_step_${target}
+    echo "Validated RCR smoke; removing temporary checkpoint only: ${disposable}"
+    du -sh "${disposable}"
+    "${TRAIN_PYTHON}" - "${smoke_dir}" "${disposable}" <<'PY'
+import pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+path = pathlib.Path(sys.argv[2])
+if (not str(root).startswith('/userdata/chenkq/') or not root.name.endswith('_smoke')
+        or path.is_symlink() or path.resolve().parent != root / 'checkpoints'
+        or path.name not in {'global_step_6', 'global_step_12'}):
+    raise RuntimeError(f'unsafe smoke checkpoint cleanup: {path}')
+shutil.rmtree(path)
+PY
+  done
+  write_phase smoke 12 complete
+}
+
 run_smoke() {
+  if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
+    run_residual_credit_smoke
+    return
+  fi
   local smoke_name=${EXPERIMENT_NAME}_smoke
   local smoke_dir=${LOG_ROOT}/${smoke_name}
   local smoke_target=1
@@ -629,6 +694,7 @@ run_smoke() {
     FRONTIER_GRADIENT_GUARD_START_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_START_STEP}") \
     FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP=$([[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" ]] && echo 1 || echo "${FRONTIER_GRADIENT_GUARD_APPLY_AFTER_STEP}") \
 	    LENGTH_FRONTIER_WARMUP_STEPS_OVERRIDE=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "") \
+	    RISK_SET_FLOW_WARMUP_STEPS=$([[ "${RISK_SET_FLOW_ENABLE}" == "1" ]] && echo 0 || echo "${RISK_SET_FLOW_WARMUP_STEPS:-0}") \
 	    PAC_ANCHOR_WARMUP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 0 || echo "${PAC_ANCHOR_WARMUP_STEPS:-2}") \
 	    PAC_ANCHOR_MIN_AGE_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 2 || echo "${PAC_ANCHOR_MIN_AGE_STEPS:-5}") \
 	    PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS=$([[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]] && echo 2 || echo "${PAC_ANCHOR_MAX_BIN_CHECK_GAP_STEPS:-5}") \
@@ -725,7 +791,9 @@ PY
       "${TRAIN_PYTHON}" - \
         "${smoke_dir}/checkpoints/global_step_${smoke_target}/risk_set_flow.pt" \
         "${smoke_dir}/checkpoints/risk_set_flow_evidence.jsonl" \
-        "${smoke_target}" <<'PY'
+        "${smoke_target}" \
+        "${smoke_dir}/checkpoints/global_step_${smoke_target}/length_frontier.pt" \
+        "${MOVING_OPTIMISTIC_LEASE:-0}" <<'PY'
 import json
 import pathlib
 import sys
@@ -735,8 +803,10 @@ import torch
 state_path = pathlib.Path(sys.argv[1])
 evidence_path = pathlib.Path(sys.argv[2])
 target = int(sys.argv[3])
+frontier_path = pathlib.Path(sys.argv[4])
+optimistic_lease = bool(int(sys.argv[5]))
 state = torch.load(state_path, map_location="cpu", weights_only=False)
-if state.get("schema_version") != "activevln.risk_set_flow.group_conditional_v2":
+if state.get("schema_version") != "activevln.risk_set_flow.group_conditional_local_horizon_v3":
     raise RuntimeError(f"unexpected risk-set-flow schema: {state.get('schema_version')}")
 if int(state.get("last_applied_step", -1)) != target:
     raise RuntimeError(
@@ -744,6 +814,19 @@ if int(state.get("last_applied_step", -1)) != target:
     )
 if not state.get("stats"):
     raise RuntimeError("risk-set-flow smoke collected no reference statistics")
+frontier_state = torch.load(
+    frontier_path, map_location="cpu", weights_only=False
+)
+expected_frontier_schema = (
+    "activevln.length_frontier.residual_flow_v16_fast_acquisition"
+    if optimistic_lease
+    else "activevln.length_frontier.residual_flow_v16"
+)
+if frontier_state.get("schema_version") != expected_frontier_schema:
+    raise RuntimeError(
+        "unexpected residual-flow sampler schema: "
+        f"{frontier_state.get('schema_version')} != {expected_frontier_schema}"
+    )
 rows = [
     json.loads(line)
     for line in evidence_path.read_text().splitlines()
@@ -766,13 +849,31 @@ trials = [
     if group.get("frontier_role") == "moving_frontier_trial"
 ]
 if not trials:
-    raise RuntimeError("V16 smoke never exercised a precommitted randomized trial")
+    raise RuntimeError("V16 smoke never exercised a precommitted training trial")
+if optimistic_lease and len(trials) < 2:
+    raise RuntimeError("V16 fast-acquisition smoke did not open its UCB lease")
 if not all(
     group.get("actor_signal", {}).get("precommitted_fixed_g4") is True
     and int(group.get("actor_signal", {}).get("dynamic_resample_rounds", -1)) == 0
     for group in trials
 ):
     raise RuntimeError("V16 smoke trial was outcome-selected or dynamically replaced")
+route_edges = [
+    edge
+    for row in rows
+    for group in row.get("groups", [])
+    for edge in group.get("edges", [])
+]
+trained_route_edges = [edge for edge in route_edges if edge.get("trained")]
+if not trained_route_edges:
+    raise RuntimeError("V16 smoke produced no group-conditional route credit")
+if not all(
+    0.0 < float(edge.get("group_risk_coverage", 0.0)) <= 1.0
+    and 0.0 < float(edge.get("group_balance", 0.0)) <= 1.0
+    and int(edge.get("failure_horizon_turns", -1)) >= 0
+    for edge in trained_route_edges
+):
+    raise RuntimeError("V16 smoke lacks support-aware/local-horizon route evidence")
 print(
     "V16 risk-set smoke exercised:",
     json.dumps(
@@ -780,6 +881,11 @@ print(
             "steps": len(rows),
             "reference_edges": len(state["stats"]),
             "precommitted_trials": len(trials),
+            "trained_route_edges": len(trained_route_edges),
+            "truncated_failure_branches": sum(
+                int(edge.get("truncated_failure_branches", 0))
+                for edge in trained_route_edges
+            ),
         },
         sort_keys=True,
     ),
@@ -1229,9 +1335,20 @@ fi
       echo "pac_anchor_max_context_tokens=${PAC_ANCHOR_MAX_CONTEXT_TOKENS:-3200}"
       echo "optimizer_initialization=official_SFT_schedule"
     elif [[ "${LENGTH_FRONTIER_MODE}" == "moving_anchor_v6" ]]; then
-      if [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
+      if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
+        echo "method=Residual Credit Redistribution GRPO"
+        echo "method_scope=V15 marginal sampler plus current-G4 sequential residual credit; no additive local loss"
+        echo "residual_credit_mode=${RESIDUAL_CREDIT_MODE:-residual}"
+        echo "residual_credit_shrinkage=${RESIDUAL_CREDIT_SHRINKAGE:-true}"
+        echo "gradient_projection=disabled"
+        echo "pac_anchor_actor=disabled"
+      elif [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
         echo "method=Residual Capability-Flow GRPO v16-GC"
-        echo "method_scope=current-G4 conditional transition credit plus history-only residual acquisition, precommitted fixed-G4 trials, and conservative same-bin deployment"
+        if [[ "${MOVING_OPTIMISTIC_LEASE:-0}" == "1" ]]; then
+          echo "method_scope=current-G4 conditional transition credit plus residual UCB exploration leases and LCB deployment against displaced Uniform"
+        else
+          echo "method_scope=current-G4 conditional transition credit plus history-only residual acquisition, precommitted fixed-G4 trials, and conservative same-bin deployment"
+        fi
         echo "actor_information=current episode fixed-G4 task advantage only"
         echo "sampling_information=historical P(R),P(T|R),P(S|R,T)"
         echo "terminal_edge=independent_goal_entry_to_correct_stop"
@@ -1293,6 +1410,9 @@ fi
   echo "structural_gradient_max_norm_ratio=${STRUCTURAL_GRADIENT_MAX_NORM_RATIO:-1.0}"
   echo "moving_task_primary_signal=${MOVING_TASK_PRIMARY_SIGNAL:-0}"
   echo "moving_marginal_gate=${MOVING_MARGINAL_GATE:-0}"
+  echo "moving_residual_flow_gate=${MOVING_RESIDUAL_FLOW_GATE:-0}"
+  echo "moving_optimistic_lease=${MOVING_OPTIMISTIC_LEASE:-0}"
+  echo "risk_set_flow_warmup_steps=${RISK_SET_FLOW_WARMUP_STEPS:-0}"
   echo "structural_downstream_consistency_enable=${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE:-0}"
   echo "structural_terminal_bridge_enable=${STRUCTURAL_TERMINAL_BRIDGE_ENABLE:-0}"
   echo "pac_protection_mode=${PAC_PROTECTION_MODE}"

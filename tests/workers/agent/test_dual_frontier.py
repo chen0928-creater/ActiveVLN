@@ -35,6 +35,9 @@ def _make_controller(
     moving_structural_signal=False,
     moving_challenger_gate=False,
     moving_task_primary_signal=False,
+    moving_marginal_gate=False,
+    moving_residual_flow_gate=False,
+    moving_optimistic_lease=False,
 ):
     lengths = [40, 45, 55, 65, 80]
     extra_infos = []
@@ -90,6 +93,7 @@ def _make_controller(
         min_frontier_slots=(
             0
             if sampling_mode in {"constrained_v4", "uplift_anchor_v5"}
+            or (sampling_mode == "moving_anchor_v6" and moving_marginal_gate)
             else (1 if sampling_mode == "moving_anchor_v6" else 2)
         ),
         exploration_slots=(
@@ -103,6 +107,9 @@ def _make_controller(
         moving_structural_signal=moving_structural_signal,
         moving_challenger_gate=moving_challenger_gate,
         moving_task_primary_signal=moving_task_primary_signal,
+        moving_marginal_gate=moving_marginal_gate,
+        moving_residual_flow_gate=moving_residual_flow_gate,
+        moving_optimistic_lease=moving_optimistic_lease,
         expected_bin_counts=None,
     )
 
@@ -356,6 +363,120 @@ def _moving_observation(
         "sampled_tokens": 1000.0,
         "simulator_actions": 100.0,
     }
+
+
+def _fast_residual_controller(tmp_path):
+    return _make_controller(
+        tmp_path,
+        seed=2026,
+        sampling_mode="moving_anchor_v6",
+        moving_marginal_gate=True,
+        moving_residual_flow_gate=True,
+        moving_optimistic_lease=True,
+    )
+
+
+def test_fast_residual_cold_start_restores_two_precommitted_slots(tmp_path):
+    controller = _fast_residual_controller(tmp_path)
+    controller.progressive_history.clear()
+    for offset in range(8):
+        for length_bin in range(5):
+            controller.progressive_history.append(
+                _moving_observation(
+                    step=offset + 1,
+                    length_bin=length_bin,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                )
+            )
+
+    report = controller._update_moving_anchor_controller(step=20)
+    assert report["optimistic_lease"] is True
+    assert report["intervention_bins"] == []
+    assert report["trial_bins"] == [1, 2]
+    assert report["decision"] == "optimistic_fixed_g4_acquisition_lease"
+
+    _, metadata = controller.sample_batch(step=21)
+    assert metadata["roles"].count("moving_frontier_trial") == 2
+    assert metadata["roles"].count("moving_reference_uniform") == 6
+    assert metadata["moving_anchor"]["planned_trial_bins"] == [1, 2]
+    assert metadata["moving_anchor"]["frontier_slots"] == 2
+    assert metadata["moving_anchor"]["randomized_trial_probability"] == 0.0
+
+    state = controller.state_dict()
+    assert state["schema_version"] == (
+        "activevln.length_frontier.residual_flow_v16_fast_acquisition"
+    )
+    restored = _fast_residual_controller(tmp_path)
+    restored.load_state_dict(state)
+    assert restored.state_dict() == state
+
+
+def test_fast_residual_deploys_against_displaced_uniform_mixture(tmp_path):
+    controller = _fast_residual_controller(tmp_path)
+    controller.progressive_history.clear()
+    for offset in range(8):
+        for length_bin in range(5):
+            controller.progressive_history.append(
+                _moving_observation(
+                    step=offset + 1,
+                    length_bin=length_bin,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=10.0,
+                )
+            )
+        controller.progressive_history.append(
+            _moving_observation(
+                step=offset + 1,
+                length_bin=1,
+                success_count=2,
+                role="moving_frontier_trial",
+                numerator=1000.0,
+            )
+        )
+
+    report = controller._update_moving_anchor_controller(step=20)
+    b1 = next(row for row in report["bins"] if row["length_bin"] == 1)
+    assert b1["marginal_reference_scope"] == "displaced_uniform_mixture"
+    assert b1["marginal_reference_groups"] == 40
+    assert b1["sim_uplift_lcb"] > 0.0
+    assert b1["token_uplift_lcb"] > 0.0
+    assert b1["eligible"] is True
+    assert 1 in report["intervention_bins"]
+
+
+def test_fast_residual_retires_mature_ucb_negative_candidates(tmp_path):
+    controller = _fast_residual_controller(tmp_path)
+    controller.progressive_history.clear()
+    for offset in range(8):
+        for length_bin in range(5):
+            controller.progressive_history.append(
+                _moving_observation(
+                    step=offset + 1,
+                    length_bin=length_bin,
+                    success_count=2,
+                    role="moving_reference_uniform",
+                    numerator=100.0,
+                )
+            )
+        for length_bin in (1, 2):
+            controller.progressive_history.append(
+                _moving_observation(
+                    step=offset + 1,
+                    length_bin=length_bin,
+                    success_count=2,
+                    role="moving_frontier_trial",
+                    numerator=0.0,
+                )
+            )
+
+    report = controller._update_moving_anchor_controller(step=20)
+    assert report["intervention_bins"] == []
+    assert report["trial_bins"] == []
+    assert report["frontier_slots"] == 0
+    assert report["decision"] == "uniform_only_no_positive_marginal_uplift"
 
 
 def test_moving_task_primary_signal_cannot_self_promote_from_structure(tmp_path):

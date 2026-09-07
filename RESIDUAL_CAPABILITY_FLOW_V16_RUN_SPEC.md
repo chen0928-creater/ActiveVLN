@@ -1,6 +1,6 @@
 # Residual Capability-Flow GRPO V16-GC 运行与算法冻结说明
 
-日期：2026-09-01  
+日期：2026-09-02  
 项目：ActiveVLN / R2R  
 正式协议：SFT 起点，训练 350 optimizer steps，每 50 step 使用固定 official613 做官方路径评测
 
@@ -30,7 +30,8 @@ p_g,e    = mean(T_i,e | i in R_g,e)
 beta_g,e = max(0,
                mean(A_task_i | R_g,e,T_i,e=1)
              - mean(A_task_i | R_g,e,T_i,e=0))
-b_g,e    = 4 * p_g,e * (1-p_g,e)
+q_g,e    = |R_g,e| / 4
+b_g,e    = q_g,e * 4 * p_g,e * (1-p_g,e)
 ```
 
 局部 actor credit 为：
@@ -39,13 +40,22 @@ b_g,e    = 4 * p_g,e * (1-p_g,e)
 A_flow(i,e) = 1[i in R_g,e] * b_g,e * beta_g,e * (T_i,e - p_g,e)
 ```
 
-它是当前 sibling group 内把 task advantage 投影到局部 transition 分歧方向的正半轴。若完成该 transition 的 sibling 没有更高 task advantage，则 `beta=0`，不会反向奖励“不完成 transition”。不再除小样本 transition 标准差，避免 G=4 下放大 1/4 稀有分支。
+它是当前 sibling group 内把 task advantage 投影到局部 transition 分歧方向的正半轴。`q` 使只覆盖两个 sibling 的 1v1 不会与完整四 sibling 的 2v2 同权。若完成该 transition 的 sibling 没有更高 task advantage，则 `beta=0`，不会反向奖励“不完成 transition”。不再除小样本 transition 标准差，避免 G=4 下放大 1/4 稀有分支。
 
 credit 只进入对应 action span，并保留 V15 已验证的因果衰减：
 
 ```text
 A_flow(i,e,t) = 0.95^(t_end-t) * A_flow(i,e)
 ```
+
+成功分支的 `t_end` 是实际 transition turn。失败分支不再延伸到整条轨迹末尾；它使用当前 G=4 成功分支 latency 的上中位数：
+
+```text
+L_g,e = upper_median(t_transition - t_risk_start | T=1)
+t_end_failure = min(t_risk_start + L_g,e, t_trajectory_last)
+```
+
+因此历史数据既不决定 credit 大小，也不决定局部 failure horizon。
 
 代码中的硬约束：
 
@@ -74,7 +84,7 @@ goal_entry -> correct_stop
 
 终点事件走独立通道，不要求策略轨迹逐点命中 GT polyline 的中间 milestone，因此不会把“不同但有效的路线”误判为没到目标区。
 
-## 3. RCB 如何选择候选
+## 3. RCB 如何选择候选与恢复早期速度
 
 对每个长度桶、edge 类型和相对路线进度层维护：
 
@@ -84,27 +94,50 @@ contrast_G4   = 1 - p_e^4 - (1-p_e)^4
 priority      = residual_mass * contrast_G4 * optimistic(D_e) / mean_cost
 ```
 
-RCB 的 optimistic score 只负责提出最多两个候选桶，不能直接部署。正式替换 Uniform 仍需同桶、同时间窗口的保守 uplift 证据同时满足：
+旧 V16 的核心错误不是 RCB 没有产生 residual，而是后面的 gate 测错了干预量：它比较“定向抽取 Bx”与“Uniform 恰好抽到 Bx”。一旦条件在同一桶，两类 episode 来自同一桶队列，立即收益在期望上相同，因此 Frontier 天然很难通过 gate。实测 step21--100 只有 `34/640=5.3%` 定向组，而历史快速 V6 同期持续为 `25%`。
+
+修复后，RCB 的 optimistic score 提出最多两个候选桶；uplift 衡量的是实际决策：
+
+```text
+一个候选桶训练槽的单位成本信号
+    -
+被它替换的整个 Uniform/reference 混合的单位成本信号
+```
+
+这里的单位成本信号固定使用 **Flow加入前的原始task-GRPO成功正优势能量**。Residual后验可以提出候选，但Flow辅助信用不能通过抬高自己的合成优势来给同一候选续租，从而切断“辅助目标为自己的采样分布投票”的自反馈环。
+
+控制分为两层：
+
+1. **UCB exploration lease**：候选缺少训练证据时，最多两个槽在 rollout 前预承诺为 fixed-G4 Trial，持续一个 controller evidence window；
+2. **LCB deployment**：支持量充分后，只有 simulator-action LCB `>0` 且 sampled-token LCB `>=0` 才能长期占槽。
+
+成熟但尚未通过 LCB 的候选只在 simulator/token UCB 仍为正时保留探索租约，最多占用总预算内的两个槽；UCB 也不为正时立即退回 Uniform。因此训练布局可自动成为 `6U+2`、`7U+1` 或 `8U`，而不是永久强制两个槽。
+
+后续同桶 reference improvement 不再作为首次进入的先决条件，因为这造成“没有干预就永远收不到干预后证据”的闭环死锁。它作为续租/回退安全信号：只有 delayed simulator 或 token uplift 的整个置信上界都已落到零以下时才作明确伤害否决。缺失 delayed evidence 不等于正收益，但也不会阻止已有 immediate LCB 的首次部署。
+
+正式持续部署同时满足：
 
 - simulator-action uplift LCB > 0；
 - sampled-token uplift LCB >= 0；
-- 后续 reference improvement 的 simulator/token LCB 均不为负；
+- 后续 reference 没有形成“整个 UCB 小于 0”的明确伤害证据；
 - 支持量和 mixed-group 数达到既有最小要求。
 
 没有正证据时自动回到 8 Uniform；最多部署 2 个干预槽。
 
-## 4. Screening 与训练严格隔离
+## 4. 探索租约与训练严格隔离
 
 第一轮正式实现采用**零额外交互的被动 screening**：候选后验只从已经发生的 Uniform/reference rollout 更新。它比额外 2→4 screening 更保守，也不会把 screening outcome 放进当前梯度。
 
-训练 Trial 则严格执行：
+训练 Trial 严格执行：
 
 ```text
-rollout 前：checkpointed Bernoulli(0.5) 决定是否分配至多一个 Trial
+rollout 前：只用截至上一 optimizer step 的证据决定 0--2 个 Trial
 rollout 后：不允许根据前两条或最终 K 决定是否训练
 actor：固定采满并保留 G=4
 影响：当前 step 的结果最早只能改变下一 step 的候选
 ```
+
+UCB lease 不是 outcome-selected resampling，也不是看到前两条 mixed 后才把组放入训练。租约内所有组都在生成前确定来源，之后无论 `K=0/1/2/3/4` 均保留并训练。这样恢复 V6 早期每步 2 个定向组的 acquisition 密度，同时不引入 variable-G 或成功筛选偏差。
 
 V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outcome-triggered group replacement。代码和 learner 均 fail-closed 检查：若干预发生 dynamic resample，立即报错退出。Uniform 保持 ActiveVLN 原协议，避免暗改 baseline。
 
@@ -135,6 +168,8 @@ V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outc
 | optimizer steps | 350，不 early-stop |
 | train batch | 8 episode groups |
 | actor group | 固定 4 branches |
+| step 1--20 | 8 Uniform，纯 task-GRPO；Flow 只记录证据，actor lambda=0 |
+| step 21+ | residual UCB lease / LCB deployment，自动 0--2 槽 |
 | normal budget | `min(2*GT, 120)` actions，40 turns |
 | official normal retries | Uniform 保持最多 2 次 |
 | Trial / deployed intervention retries | 0，首个 G4 必须保留 |
@@ -153,6 +188,7 @@ V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outc
 
 - 每条 edge 的 risk/transition 分支数；
 - 当前组正/负 transition 的 task advantage 均值、raw/clipped `beta`、balance 与是否实际训练；
+- risk coverage、正分支 latency、失败分支原始/局部截止 turn 和被截去的 turn 数；
 - 历史 `D_e`、可靠度仅作为 sampling diagnostics，并逐 edge 标记 `history_used_for_actor_credit=false`；
 - terminal entrant / success / failure 数；
 - task 与 flow 的正负能量、点积、余弦；
@@ -164,7 +200,7 @@ V16 对 `moving_frontier_trial` 和 `moving_frontier_marginal` 禁止官方 outc
 `length_frontier.jsonl` 继续保存：
 
 - candidate / trial / deployed / reference 桶；
-- 同桶 immediate 与 delayed uplift；
+- 相对 displaced Uniform 的 immediate uplift 与同桶 delayed reference uplift；
 - 0/1/2 干预槽决策；
 - simulator 与 token 两类成本证据。
 
@@ -180,13 +216,20 @@ checkpoint 必须包含：
 
 - Python 语法编译通过；
 - 三个启动脚本 `bash -n` 通过；
+- 41 个 Frontier/Flow CPU 单元测试全部通过；
+- 冷启动 UCB lease 会产生恰好 2 个预承诺 fixed-G4 Trial 和 6 个 reference group；
+- mature UCB-negative 候选会关闭全部定向槽并恢复 8 Uniform；
+- positive LCB 使用 displaced Uniform mixture，而不是退化的 same-bin 零对比；
+- 前 20 step Flow 会更新 residual 后验与机制日志，但 `effective_lambda=0`，不会修改 task advantage；
 - current-G4 conditional beta、历史 posterior 对 actor tensor 的逐 token 不变性通过；
 - negative beta 抑制、terminal entrant 精确中心化、固定 G4、状态恢复通过；
 - outcome-selected Trial 会被拒绝；
+- risk-set coverage 权重的 `1v1=0.5`、`2v2=1.0` 与 `1v2=2/3` 通过；
+- failed route credit 会按当前成功 siblings 的局部 latency 截断，且不会泄漏到后续无关 action span；
 - 独立 `goal_entry/correct_stop` 通道通过最小 server-env smoke；
 - git whitespace 检查通过。
 
-正式任务启动前必须完成 12-step GPU smoke，既验证真实 Habitat metadata、两 rank 同步、checkpoint 原子保存和显存峰值，也实际触发 10-step 之后的 precommitted randomized Trial。
+正式任务启动前必须完成 12-step GPU smoke，既验证真实 Habitat metadata、两 rank 同步、checkpoint 原子保存和显存峰值，也实际触发 10-step 之后的两个 precommitted UCB-lease Trial。Smoke 单独令 Flow warmup 为 0 以覆盖真实 actor 合成路径；正式 350-step 配置仍冻结为前 20 step task-only。
 
 ## 9. 启动命令
 
@@ -196,4 +239,4 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 \
   bash scripts/run_activevln_residual_flow_v16_350_controller.sh
 ```
 
-正式运行必须由 controller 托管：先 6-step smoke，再 step0 official613，随后连续训练并每 50 step 评测。不要绕过 controller 直接运行底层 trainer。
+正式运行必须由 controller 托管：先 12-step smoke（覆盖 warmup 后的预承诺随机 Trial），再做 step0 official613，随后连续训练并每 50 step 评测。不要绕过 controller 直接运行底层 trainer。

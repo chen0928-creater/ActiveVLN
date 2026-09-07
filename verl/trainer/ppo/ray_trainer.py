@@ -82,6 +82,7 @@ from verl.trainer.ppo.structural_milestone import (
     apply_structural_milestone_advantage,
 )
 from verl.trainer.ppo.risk_set_flow import RiskSetFlowController
+from verl.trainer.ppo.residual_credit import apply_residual_credit_advantage, SCHEMA as RESIDUAL_CREDIT_SCHEMA
 from tools.rbs.length_frontier import LengthFrontierController
 from tools.rbs.pac_anchor import PACAnchorMemory
 from tools.rbs.route_bottleneck import RouteBottleneckMemory
@@ -1503,6 +1504,11 @@ class RayPPOTrainer:
                         "moving_residual_flow_gate", False
                     )
                 ),
+                moving_optimistic_lease=bool(
+                    length_frontier_cfg.get(
+                        "moving_optimistic_lease", False
+                    )
+                ),
                 expected_bin_counts=(
                     None
                     if expected_counts is None
@@ -1514,6 +1520,24 @@ class RayPPOTrainer:
                 f"{self.length_frontier_controller.sampling_mode}, raw GT bins="
                 f"{[len(v) for v in self.length_frontier_controller.indices_by_bin]}"
             )
+
+        self.residual_credit_enabled = bool(self.config.algorithm.get("residual_credit", {}).get("enable", False))
+        if self.residual_credit_enabled:
+            if self.causal_ract_reward_scale is not None:
+                raise RuntimeError("RCR must start from original task GRPO, not Causal-RACT credit")
+            if int(self.config.actor_rollout_ref.rollout.n) != 4 or str(self.config.algorithm.adv_estimator) != "grpo":
+                raise RuntimeError("RCR requires outcome GRPO and complete G=4 actor groups")
+            for name in ("structural_milestone", "risk_set_flow"):
+                if bool(self.config.algorithm.get(name, {}).get("enable", False)):
+                    raise RuntimeError(f"RCR cannot coexist with additive {name} actor credit")
+            actor_cfg = self.config.actor_rollout_ref.actor
+            for name in ("frontier_gradient_guard", "structural_gradient_guard", "pac_anchor_loss", "ract_gradient_repair"):
+                if bool(actor_cfg.get(name, {}).get("enable", False)):
+                    raise RuntimeError(f"RCR first trial forbids auxiliary actor path: {name}")
+            agent_cfg = self.config.actor_rollout_ref.rollout.agent.get("structural_milestone", {})
+            if not agent_cfg.get("enable", False) or not agent_cfg.get("independent_terminal_edges", False):
+                raise RuntimeError("RCR needs physical milestone recording + independent terminal evidence")
+            print("[Residual Credit] current-G4 residual redistribution, no additive loss/gradient guard")
 
         self.risk_set_flow_controller = None
         risk_set_flow_cfg = self.config.algorithm.get("risk_set_flow", {})
@@ -2140,6 +2164,16 @@ class RayPPOTrainer:
                 os.fsync(handle.fileno())
             os.replace(temporary_frontier_path, frontier_path)
 
+        if self.residual_credit_enabled:
+            credit_path = os.path.join(local_global_step_folder, "residual_credit_stats.pt")
+            torch.save({"schema_version": RESIDUAL_CREDIT_SCHEMA, "diagnostic_only": True,
+                        "step": int(self.global_steps),
+                        "config": OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True)},
+                       credit_path + ".tmp")
+            with open(credit_path + ".tmp", "rb") as handle:
+                os.fsync(handle.fileno())
+            os.replace(credit_path + ".tmp", credit_path)
+
         if self.risk_set_flow_controller is not None:
             flow_path = os.path.join(
                 local_global_step_folder, "risk_set_flow.pt"
@@ -2273,6 +2307,17 @@ class RayPPOTrainer:
 
         print(f"Setting global step to {self.global_steps}")
         print(f"Resuming from {global_step_folder}")
+
+        if self.residual_credit_enabled:
+            credit_path = os.path.join(global_step_folder, "residual_credit_stats.pt")
+            credit_state = torch.load(credit_path, map_location="cpu", weights_only=False)
+            expected_credit_config = OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True)
+            if (credit_state.get("schema_version") != RESIDUAL_CREDIT_SCHEMA
+                    or credit_state.get("step") != self.global_steps
+                    or credit_state.get("config") != expected_credit_config
+                    or credit_state.get("diagnostic_only") is not True):
+                raise RuntimeError("RCR resume provenance/config does not match; refuse silent objective change")
+            print(f"[Residual Credit] validated stateless resume at step {self.global_steps}")
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, "critic")
@@ -3138,6 +3183,17 @@ class RayPPOTrainer:
                                 multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                                 config=self.config.algorithm,
                             )
+                        if self.residual_credit_enabled:
+                            batch, credit_metrics, credit_evidence = apply_residual_credit_advantage(
+                                batch, self.config.algorithm.residual_credit, step=self.global_steps
+                            )
+                            metrics.update(credit_metrics)
+                            os.makedirs(self.config.trainer.default_local_dir, exist_ok=True)
+                            with open(os.path.join(self.config.trainer.default_local_dir,
+                                                   "residual_credit_evidence.jsonl"), "a") as handle:
+                                handle.write(json.dumps(credit_evidence, sort_keys=True, allow_nan=False) + "\n")
+                                handle.flush()
+                                os.fsync(handle.fileno())
                         risk_set_flow_cfg = self.config.algorithm.get(
                             "risk_set_flow", {}
                         )
