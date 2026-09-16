@@ -150,6 +150,15 @@ algorithm:
     # Stateless current-G4 estimator. Alternative modes are explicit ablations.
     mode: residual
     shrinkage: true
+    # Opt-in only: existing RCR runs/checkpoints keep their stateless objective.
+    history_cap:
+      enable: false
+      capacity: 32
+      min_groups: 8
+      max_age_steps: 20
+      bootstrap_samples: 1000
+      lower_quantile: 0.1
+      seed: ${data.seed}
   # V16 unified R->T->S model.  This block is mutually exclusive with legacy
   # structural_milestone credit and never reads validation metrics.
   risk_set_flow:

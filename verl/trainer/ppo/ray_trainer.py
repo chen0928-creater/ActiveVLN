@@ -82,7 +82,10 @@ from verl.trainer.ppo.structural_milestone import (
     apply_structural_milestone_advantage,
 )
 from verl.trainer.ppo.risk_set_flow import RiskSetFlowController
-from verl.trainer.ppo.residual_credit import apply_residual_credit_advantage, SCHEMA as RESIDUAL_CREDIT_SCHEMA
+from verl.trainer.ppo.residual_credit import apply_residual_credit_advantage
+from verl.trainer.ppo.residual_credit_history import (
+    ResidualCreditHistory, make_credit_checkpoint, restore_credit_checkpoint,
+)
 from tools.rbs.length_frontier import LengthFrontierController
 from tools.rbs.pac_anchor import PACAnchorMemory
 from tools.rbs.route_bottleneck import RouteBottleneckMemory
@@ -975,6 +978,7 @@ class RayPPOTrainer:
         if self.config.algorithm.adv_estimator == AdvantageEstimator.GAE:
             self.use_critic = True
         elif self.config.algorithm.adv_estimator in [
+            AdvantageEstimator.SAPO,
             AdvantageEstimator.GRPO,
             AdvantageEstimator.GRPO_PASSK,
             AdvantageEstimator.REINFORCE_PLUS_PLUS,
@@ -992,6 +996,9 @@ class RayPPOTrainer:
 
     def _validate_config(self):
         config = self.config
+        if config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
+            from verl.trainer.ppo.sapo_config import validate_sapo_config
+            validate_sapo_config(config)
         causal_ract_cfg = config.algorithm.get("causal_ract", {})
         algorithm_ract = bool(causal_ract_cfg.get("enable", False))
         agent_ract = bool(
@@ -1522,6 +1529,10 @@ class RayPPOTrainer:
             )
 
         self.residual_credit_enabled = bool(self.config.algorithm.get("residual_credit", {}).get("enable", False))
+        self.residual_credit_history = None
+        history_cap_enabled = bool(self.config.algorithm.get("residual_credit", {}).get("history_cap", {}).get("enable", False))
+        if history_cap_enabled and not self.residual_credit_enabled:
+            raise RuntimeError("history cap requires residual credit to be enabled")
         if self.residual_credit_enabled:
             if self.causal_ract_reward_scale is not None:
                 raise RuntimeError("RCR must start from original task GRPO, not Causal-RACT credit")
@@ -1538,6 +1549,14 @@ class RayPPOTrainer:
             if not agent_cfg.get("enable", False) or not agent_cfg.get("independent_terminal_edges", False):
                 raise RuntimeError("RCR needs physical milestone recording + independent terminal evidence")
             print("[Residual Credit] current-G4 residual redistribution, no additive loss/gradient guard")
+            if history_cap_enabled:
+                if (str(self.config.algorithm.residual_credit.mode) != "residual"
+                        or not self.config.algorithm.residual_credit.shrinkage
+                        or int(self.config.trainer.critic_warmup) > 0):
+                    raise RuntimeError("history cap requires residual+balance and an actor update every step")
+                self.residual_credit_history = ResidualCreditHistory(
+                    OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True))
+                print("[Residual Credit] lagged signed history cap enabled; commit only after actor update")
 
         self.risk_set_flow_controller = None
         risk_set_flow_cfg = self.config.algorithm.get("risk_set_flow", {})
@@ -2150,6 +2169,13 @@ class RayPPOTrainer:
         else:
             dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
+        if self.config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
+            sapo_state = {'global_step': self.global_steps,
+                          'sapo': OmegaConf.to_container(self.config.sapo, resolve=True),
+                          'ra_sapo': OmegaConf.to_container(self.config.ra_sapo, resolve=True),
+                          'interactions': getattr(self, 'sapo_interactions', {})}
+            with open(os.path.join(local_global_step_folder, 'sapo_state.json'), 'w') as handle:
+                json.dump(sapo_state, handle, indent=2)
 
         if self.length_frontier_controller is not None:
             frontier_path = os.path.join(
@@ -2166,10 +2192,9 @@ class RayPPOTrainer:
 
         if self.residual_credit_enabled:
             credit_path = os.path.join(local_global_step_folder, "residual_credit_stats.pt")
-            torch.save({"schema_version": RESIDUAL_CREDIT_SCHEMA, "diagnostic_only": True,
-                        "step": int(self.global_steps),
-                        "config": OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True)},
-                       credit_path + ".tmp")
+            torch.save(make_credit_checkpoint(
+                OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True),
+                int(self.global_steps), self.residual_credit_history), credit_path + ".tmp")
             with open(credit_path + ".tmp", "rb") as handle:
                 os.fsync(handle.fileno())
             os.replace(credit_path + ".tmp", credit_path)
@@ -2212,6 +2237,32 @@ class RayPPOTrainer:
             with open(temporary_ract_state_path, "rb") as handle:
                 os.fsync(handle.fileno())
             os.replace(temporary_ract_state_path, ract_state_path)
+
+        # A long-lived learner must snapshot replay maturation state at every
+        # selected checkpoint. Staged runs used to do this only after the
+        # learner exited, which makes intermediate checkpoints incomplete.
+        method_state_source = os.environ.get("ACTIVEVLN_METHOD_STATE_DIR", "")
+        if method_state_source:
+            method_state_target = os.path.join(local_global_step_folder, "method_state")
+            os.makedirs(method_state_target, exist_ok=True)
+            method_state_names = ["amr_rank0.pt", "amr_rank1.pt"]
+            if os.environ.get("ACTIVEVLN_COMPLETION_METHOD_STATE_ENABLED", "0") == "1":
+                method_state_names += [
+                    "completion_amr_rank0.pt",
+                    "completion_amr_rank1.pt",
+                ]
+            for name in method_state_names:
+                source = os.path.join(method_state_source, name)
+                state = torch.load(source, map_location="cpu", weights_only=False)
+                if int(state.get("persisted_optimizer_step", -1)) != int(self.global_steps):
+                    raise RuntimeError(
+                        f"method state/checkpoint step mismatch for {name}: "
+                        f"{state.get('persisted_optimizer_step')} != {self.global_steps}"
+                    )
+                target = os.path.join(method_state_target, name)
+                temporary = f"{target}.tmp"
+                shutil.copy2(source, temporary)
+                os.replace(temporary, target)
 
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(
@@ -2308,16 +2359,24 @@ class RayPPOTrainer:
         print(f"Setting global step to {self.global_steps}")
         print(f"Resuming from {global_step_folder}")
 
+        if self.config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
+            with open(os.path.join(global_step_folder, 'sapo_state.json')) as handle:
+                sapo_state = json.load(handle)
+            for key in ('sapo', 'ra_sapo'):
+                if sapo_state[key] != OmegaConf.to_container(self.config[key], resolve=True):
+                    raise ValueError(f'SAPO resume configuration changed: {key}')
+            if sapo_state['global_step'] != self.global_steps:
+                raise ValueError('SAPO checkpoint step mismatch')
+            self.sapo_interactions = sapo_state['interactions']
+
         if self.residual_credit_enabled:
             credit_path = os.path.join(global_step_folder, "residual_credit_stats.pt")
             credit_state = torch.load(credit_path, map_location="cpu", weights_only=False)
             expected_credit_config = OmegaConf.to_container(self.config.algorithm.residual_credit, resolve=True)
-            if (credit_state.get("schema_version") != RESIDUAL_CREDIT_SCHEMA
-                    or credit_state.get("step") != self.global_steps
-                    or credit_state.get("config") != expected_credit_config
-                    or credit_state.get("diagnostic_only") is not True):
-                raise RuntimeError("RCR resume provenance/config does not match; refuse silent objective change")
-            print(f"[Residual Credit] validated stateless resume at step {self.global_steps}")
+            restore_credit_checkpoint(credit_state, expected_credit_config, self.global_steps,
+                                      self.residual_credit_history)
+            credit_resume_kind = "history-cap" if self.residual_credit_history is not None else "stateless"
+            print(f"[Residual Credit] validated {credit_resume_kind} resume at step {self.global_steps}")
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, "critic")
@@ -3172,6 +3231,22 @@ class RayPPOTrainer:
                                 )
                                 handle.flush()
                                 os.fsync(handle.fileno())
+                        elif self.config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
+                            from verl.trainer.ppo.sapo import prepare_sapo_batch
+                            sapo_metrics, sapo_evidence = prepare_sapo_batch(batch, self.config.sapo, self.global_steps)
+                            metrics.update(sapo_metrics)
+                            self.sapo_interactions = getattr(self, 'sapo_interactions', {'env_episodes': 0, 'env_turns': 0, 'env_actions': 0})
+                            self.sapo_interactions['env_episodes'] += len(batch)
+                            self.sapo_interactions['env_turns'] += int(batch.batch['sapo_turn_mask'].sum())
+                            self.sapo_interactions['env_actions'] += int(batch.batch['sapo_env_actions'].sum())
+                            metrics.update({f'interactions/{k}': v for k, v in self.sapo_interactions.items()})
+                            if self.global_steps % int(self.config.sapo.log_interval) == 0:
+                                evidence_path = os.path.join(self.config.trainer.default_local_dir, 'sapo_diagnostics.jsonl')
+                                os.makedirs(self.config.trainer.default_local_dir, exist_ok=True)
+                                with open(evidence_path, 'a') as handle:
+                                    handle.write(json.dumps({'step': self.global_steps, 'metrics': sapo_metrics,
+                                                            'interactions': self.sapo_interactions,
+                                                            'turns': sapo_evidence}, allow_nan=False) + '\n')
                         else:
                             batch = compute_advantage(
                                 batch,
@@ -3185,7 +3260,8 @@ class RayPPOTrainer:
                             )
                         if self.residual_credit_enabled:
                             batch, credit_metrics, credit_evidence = apply_residual_credit_advantage(
-                                batch, self.config.algorithm.residual_credit, step=self.global_steps
+                                batch, self.config.algorithm.residual_credit, step=self.global_steps,
+                                history=self.residual_credit_history
                             )
                             metrics.update(credit_metrics)
                             os.makedirs(self.config.trainer.default_local_dir, exist_ok=True)
@@ -3932,6 +4008,10 @@ class RayPPOTrainer:
                             batch.meta_info["global_step"] = int(self.global_steps)
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                        if self.residual_credit_history is not None:
+                            if not np.isfinite(actor_output_metrics.get("actor/grad_norm", float("nan"))):
+                                raise RuntimeError("refuse history commit after a nonfinite/skipped actor update")
+                            metrics.update(self.residual_credit_history.commit(self.global_steps))
                         metrics.update(actor_output_metrics)
                         if frontier_guard_enabled:
                             guard_metrics = {
@@ -4236,17 +4316,36 @@ class RayPPOTrainer:
                                     "Validation did not improve the best checkpoint; "
                                     f"skipping save at step {self.global_steps}."
                                 )
-                    elif self.config.trainer.save_freq > 0 and (
-                        should_exit_after_step
-                        or self.global_steps % self.config.trainer.save_freq == 0
-                        or esi_close_to_expiration
-                    ):
-                        if esi_close_to_expiration:
-                            print("Force saving checkpoint: ESI instance expiration approaching.")
-                        with marked_timer("save_checkpoint", timing_raw, color="green"):
-                            # we customize the save_checkpoint to save the dataloader state dict
-                            # so that we can save the state before the next batch is fetched
-                            self._save_checkpoint(real_dataloader_state_dict=real_dataloader_state_dict)
+                    else:
+                        configured_save_steps = self.config.trainer.get("save_steps", None)
+                        if configured_save_steps is None:
+                            save_on_schedule = (
+                                self.config.trainer.save_freq > 0
+                                and self.global_steps % self.config.trainer.save_freq == 0
+                            )
+                            save_for_esi = esi_close_to_expiration
+                        else:
+                            save_on_schedule = self.global_steps in {
+                                int(step) for step in configured_save_steps
+                            }
+                            # An explicit sparse schedule is a storage contract.
+                            # Do not create an unrequested checkpoint merely
+                            # because the host reports an ESI deadline.
+                            save_for_esi = False
+
+                        if not (
+                            should_exit_after_step
+                            or save_on_schedule
+                            or save_for_esi
+                        ):
+                            save_on_schedule = False
+                        else:
+                            if esi_close_to_expiration and save_for_esi:
+                                print("Force saving checkpoint: ESI instance expiration approaching.")
+                            with marked_timer("save_checkpoint", timing_raw, color="green"):
+                                # we customize the save_checkpoint to save the dataloader state dict
+                                # so that we can save the state before the next batch is fetched
+                                self._save_checkpoint(real_dataloader_state_dict=real_dataloader_state_dict)
 
                 steps_duration = timing_raw["step"]
                 self.max_steps_duration = max(self.max_steps_duration, steps_duration)

@@ -41,6 +41,7 @@ from verl.single_controller.base.decorator import Dispatch, register
 from verl.utils import hf_processor, hf_tokenizer, omega_conf_to_dataclass
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.utils.checkpoint.resume_lr import assert_constant_lr, override_resumed_constant_lr
 from verl.utils.debug import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage, simple_timer
 from verl.utils.debug.performance import reduce_timing
 from verl.utils.device import (
@@ -629,7 +630,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with open_dict(self.config.actor):
                 self.config.actor.use_remove_padding = use_remove_padding
                 self.config.actor.use_fused_kernels = use_fused_kernels
-            self.actor = DataParallelPPOActor(
+            actor_class = DataParallelPPOActor
+            if self.config.actor.get('sapo', {}).get('enabled', False):
+                from verl.workers.actor.sapo_actor import SAPOActor
+                from verl.trainer.ppo.sapo import validate_value_tokens
+                print('SAPO value basis:', validate_value_tokens(self.config.model.path,
+                      self.config.actor.sapo.value_positive_token_id, self.config.actor.sapo.value_negative_token_id))
+                actor_class = SAPOActor
+            self.actor = actor_class(
                 config=self.config.actor, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer
             )
 
@@ -655,7 +663,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with open_dict(self.config.ref):
                 self.config.ref.use_remove_padding = use_remove_padding
                 self.config.ref.use_fused_kernels = use_fused_kernels
-            self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
+            ref_class = DataParallelPPOActor
+            if self.config.ref.get('sapo', {}).get('enabled', False):
+                from verl.workers.actor.sapo_actor import SAPOActor
+                ref_class = SAPOActor
+            self.ref_policy = ref_class(config=self.config.ref, actor_module=self.ref_module_fsdp)
 
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
@@ -684,6 +696,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red")
     def update_actor(self, data: DataProto):
         # Support all hardwares
+        resume_lr = self.config.actor.optim.get("resume_lr", None)
+        if resume_lr is not None:
+            assert_constant_lr(self.actor_optimizer, self.actor_lr_scheduler, resume_lr)
         data = data.to("cpu")  # data will to device with each micro batch on actor.update_policy
 
         assert self._is_actor
@@ -710,6 +725,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             lr = self.actor_lr_scheduler.get_last_lr()[0]
             metrics["actor/lr"] = lr
             self.actor_lr_scheduler.step()
+            if resume_lr is not None:
+                assert_constant_lr(self.actor_optimizer, self.actor_lr_scheduler, resume_lr)
+                # Console rounds ordinary LR to zero; this reports 0.200 for 2e-7.
+                metrics["actor/lr_times_1e6"] = lr * 1e6
 
             # TODO: here, we should return all metrics
             output = DataProto(meta_info={"metrics": metrics})
@@ -790,9 +809,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         with self.ulysses_sharding_manager:
             data = self.ulysses_sharding_manager.preprocess_data(data)
             with adapter_ctx:
-                output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=True)
+                if self.config.actor.get('sapo', {}).get('enabled', False):
+                    sapo_output = self.actor.compute_sapo_log_prob(data=data, calculate_entropy=True)
+                else:
+                    output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=True)
+                    sapo_output = {'old_log_probs': output, 'entropys': entropys}
             output = DataProto.from_dict(
-                tensors={"old_log_probs": output, "entropys": entropys},
+                tensors=sapo_output,
                 meta_info={"temperature": self.config.rollout.temperature},
             )
             output = self.ulysses_sharding_manager.postprocess_data(output)
@@ -908,6 +931,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+
+        if self._is_actor and self.config.actor.optim.get("resume_lr", None) is not None:
+            audit = override_resumed_constant_lr(
+                self.actor_optimizer, self.actor_lr_scheduler,
+                self.config.actor.optim.resume_lr,
+                self.config.actor.optim.get("warmup_style", "constant"),
+            )
+            print(f"[rank-{self.rank}] RESUME_LR_OVERRIDE {json.dumps(audit, sort_keys=True)}", flush=True)
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)

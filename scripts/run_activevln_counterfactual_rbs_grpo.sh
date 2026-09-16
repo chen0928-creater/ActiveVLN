@@ -18,6 +18,7 @@ SEED=${SEED:-2026}
 FULL_TRAINING_STEPS=${FULL_TRAINING_STEPS:-350}
 RUN_UNTIL_STEP=${RUN_UNTIL_STEP:-${FULL_TRAINING_STEPS}}
 SAVE_FREQ=${SAVE_FREQ:-50}
+CHECKPOINT_SAVE_STEPS=${CHECKPOINT_SAVE_STEPS:-}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-8}
 MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-8}
 RUN_TAG=${RUN_TAG:-20260728_c_v1}
@@ -90,6 +91,7 @@ MOVING_RESIDUAL_FLOW_GATE=${MOVING_RESIDUAL_FLOW_GATE:-0}
 MOVING_OPTIMISTIC_LEASE=${MOVING_OPTIMISTIC_LEASE:-0}
 RISK_SET_FLOW_ENABLE=${RISK_SET_FLOW_ENABLE:-0}
 RESIDUAL_CREDIT_ENABLE=${RESIDUAL_CREDIT_ENABLE:-0}
+RESIDUAL_CREDIT_HISTORY_CAP_ENABLE=${RESIDUAL_CREDIT_HISTORY_CAP_ENABLE:-0}
 RISK_SET_FLOW_WARMUP_STEPS=${RISK_SET_FLOW_WARMUP_STEPS:-0}
 STRUCTURAL_INDEPENDENT_TERMINAL_EDGES=${STRUCTURAL_INDEPENDENT_TERMINAL_EDGES:-0}
 RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
@@ -98,10 +100,11 @@ RBS_TRAINING_ENABLE=${RBS_TRAINING_ENABLE:-1}
 # semantics; it only stores checkpointed activations on host between uses.
 ACTOR_ENABLE_ACTIVATION_OFFLOAD=${ACTOR_ENABLE_ACTIVATION_OFFLOAD:-0}
 
-if [[ "${FULL_TRAINING_STEPS}" != "100" \
+if [[ "${FULL_TRAINING_STEPS}" != "50" \
+   && "${FULL_TRAINING_STEPS}" != "100" \
    && "${FULL_TRAINING_STEPS}" != "350" \
    && "${FULL_TRAINING_STEPS}" != "450" ]]; then
-  echo "Formal runs support a 100-step post-RL intervention, the original 350-step SFT schedule, or an audited 450-step continuation." >&2
+  echo "Formal runs support a 50/100-step post-RL intervention, the original 350-step SFT schedule, or an audited 450-step continuation." >&2
   exit 2
 fi
 if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
@@ -129,6 +132,7 @@ for structural_flag in \
   STRUCTURAL_GRADIENT_GUARD_ENABLE \
   RISK_SET_FLOW_ENABLE \
   RESIDUAL_CREDIT_ENABLE \
+  RESIDUAL_CREDIT_HISTORY_CAP_ENABLE \
   STRUCTURAL_INDEPENDENT_TERMINAL_EDGES; do
   structural_value=${!structural_flag}
   if [[ "${structural_value}" != "0" && "${structural_value}" != "1" ]]; then
@@ -136,6 +140,10 @@ for structural_flag in \
     exit 2
   fi
 done
+if [[ "${RESIDUAL_CREDIT_HISTORY_CAP_ENABLE}" == "1" && "${RESIDUAL_CREDIT_ENABLE}" != "1" ]]; then
+  echo "RCR historical cap requires RESIDUAL_CREDIT_ENABLE=1." >&2
+  exit 2
+fi
 if [[ "${RESIDUAL_CREDIT_ENABLE}" == "1" ]]; then
   if [[ "${RISK_SET_FLOW_ENABLE}" != "0" || "${STRUCTURAL_MILESTONE_ENABLE}" != "0" \
      || "${STRUCTURAL_TERMINAL_BRIDGE_ENABLE}" != "0" || "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" != "0" \
@@ -762,9 +770,35 @@ if [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE}" == "1" ]]; then
   )
 fi
 
+CHECKPOINT_SAVE_OVERRIDES=()
+if [[ -n "${CHECKPOINT_SAVE_STEPS}" ]]; then
+  if [[ ! "${CHECKPOINT_SAVE_STEPS}" =~ ^\[[0-9]+(,[0-9]+)*\]$ ]]; then
+    echo "CHECKPOINT_SAVE_STEPS must look like [150,250,350]; got ${CHECKPOINT_SAVE_STEPS}" >&2
+    exit 2
+  fi
+  CHECKPOINT_SAVE_OVERRIDES=("+trainer.save_steps=${CHECKPOINT_SAVE_STEPS}")
+  echo "checkpoint_save_steps=${CHECKPOINT_SAVE_STEPS} (explicit sparse schedule)"
+fi
+
+METHOD_STATE_SNAPSHOT_DIR=
+RESUME_LR_OVERRIDES=()
+if [[ -n "${ACTOR_RESUME_LR:-}" ]]; then
+  [[ -n "${RESUME_FROM_PATH}" ]] || { echo "ACTOR_RESUME_LR requires full-state resume" >&2; exit 2; }
+  RESUME_LR_OVERRIDES=(
+    "actor_rollout_ref.actor.optim.lr=${ACTOR_RESUME_LR}"
+    "+actor_rollout_ref.actor.optim.resume_lr=${ACTOR_RESUME_LR}"
+  )
+fi
+if [[ "${RBS_TRAINING_ENABLE}" == "1" ]]; then
+  METHOD_STATE_SNAPSHOT_DIR=${METHOD_STATE_DIR}
+fi
+
+ACTIVEVLN_METHOD_STATE_DIR="${METHOD_STATE_SNAPSHOT_DIR}" \
+ACTIVEVLN_COMPLETION_METHOD_STATE_ENABLED="${DUAL_STATE_COMPLETION_ENABLE}" \
 "${PYTHON}" -m verl.trainer.main_ppo \
   --config-path "${PROJECT_ROOT}/examples/vlnce" \
   --config-name train_vlnce_official_2gpu_h800.yaml \
+  "${RESUME_LR_OVERRIDES[@]}" \
   "data.train_files=[${TRAIN_PARQUET}]" \
   "data.val_files=[${VAL_PARQUET}]" \
   "data.train_batch_size=8" \
@@ -806,6 +840,7 @@ fi
   "algorithm.residual_credit.enable=$([[ ${RESIDUAL_CREDIT_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.residual_credit.mode=${RESIDUAL_CREDIT_MODE:-residual}" \
   "algorithm.residual_credit.shrinkage=${RESIDUAL_CREDIT_SHRINKAGE:-true}" \
+  "algorithm.residual_credit.history_cap.enable=$([[ ${RESIDUAL_CREDIT_HISTORY_CAP_ENABLE} == 1 ]] && echo true || echo false)" \
   "algorithm.risk_set_flow.gamma=${RISK_SET_FLOW_GAMMA:-0.95}" \
   "algorithm.risk_set_flow.warmup_steps=${RISK_SET_FLOW_WARMUP_STEPS}" \
   "algorithm.risk_set_flow.allow_bootstrap_on_missing_state=$([[ ${RISK_SET_FLOW_ALLOW_BOOTSTRAP_ON_MISSING_STATE:-0} == 1 ]] && echo true || echo false)" \
@@ -825,6 +860,7 @@ fi
   "trainer.run_until_step=${RUN_UNTIL_STEP}" \
   "trainer.total_epochs=1" \
   "trainer.save_freq=${SAVE_FREQ}" \
+  "${CHECKPOINT_SAVE_OVERRIDES[@]}" \
   "trainer.test_freq=-1" \
   "trainer.save_best_only=false" \
   "trainer.max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP}" \

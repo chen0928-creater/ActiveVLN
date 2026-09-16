@@ -30,7 +30,8 @@ export TRAIN_PARQUET=/userdata/chenkq/rae_vln/data/activevln_training/r2r_4000_t
 export VAL_PARQUET=/userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_stratified613_seed5552.parquet
 export EVAL_EPISODES=613 EVAL_CHUNKS=16 EVAL_MAX_ATTEMPTS=3
 export FULL_TRAINING_STEPS=350 CONTROLLER_FINAL_STEP=350 SAVE_FREQ=50
-export MAX_ACTOR_CKPT_TO_KEEP=3 MAX_CRITIC_CKPT_TO_KEEP=3
+export MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-3}
+export MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-3}
 export TRAIN_SERVER_GPUS=0,1 TRAINER_GPUS=2,3 EXPECTED_TRAINER_GPUS=2,3
 export EVAL_HABITAT_GPUS=0,1 EVAL_VLLM_GPUS=2,3
 export RUN_TAG=${RUN_TAG:-20260906_rcr_v1}
@@ -60,12 +61,18 @@ if [[ -n "$(nvidia-smi -i 0,1,2,3 --query-compute-apps=pid --format=csv,noheader
   echo "Authorized GPUs have compute processes; leaving them untouched." >&2
   exit 1
 fi
-mkdir -p "${RUN_DIR}/source_snapshot"
-git rev-parse HEAD > "${RUN_DIR}/source_snapshot/git_commit.txt"
+SOURCE_SNAPSHOT_DIR=${SOURCE_SNAPSHOT_DIR:-${RUN_DIR}/source_snapshot}
+mkdir -p "${SOURCE_SNAPSHOT_DIR}"
+git rev-parse HEAD > "${SOURCE_SNAPSHOT_DIR}/git_commit.txt"
 git diff -- verl/trainer/ppo/ray_trainer.py examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
   scripts/run_activevln_counterfactual_rbs_grpo.sh scripts/run_activevln_counterfactual_rbs350_controller.sh \
-  > "${RUN_DIR}/source_snapshot/tracked_diff.patch"
+  > "${SOURCE_SNAPSHOT_DIR}/tracked_diff.patch"
 for source in verl/trainer/ppo/residual_credit.py tests/trainer/test_residual_credit.py \
+  verl/trainer/ppo/residual_credit_history.py tests/trainer/test_residual_credit_history.py \
+  scripts/run_activevln_residual_credit_history_350_controller.sh \
+  scripts/resume_activevln_rcr_history_50_to350_continuous.sh \
+  scripts/resume_activevln_rcr_history_step50_staged_bridge.sh \
+  RESIDUAL_CREDIT_HISTORY_CAP_SPEC.md \
   tools/rbs/validate_residual_credit_smoke.py scripts/run_activevln_residual_credit_350_controller.sh \
   scripts/run_activevln_counterfactual_rbs_grpo.sh scripts/run_activevln_counterfactual_rbs350_controller.sh \
   examples/vlnce/train_vlnce_official_2gpu_h800.yaml verl/trainer/ppo/ray_trainer.py \
@@ -73,9 +80,9 @@ for source in verl/trainer/ppo/residual_credit.py tests/trainer/test_residual_cr
   verl/workers/agent/parallel_env_vlnce.py verl/workers/actor/dp_actor.py \
   vlnce_server/env.py vlnce_server/utils/structural_milestones.py \
   RESIDUAL_CREDIT_REDISTRIBUTION_RUN_SPEC.md; do
-  cp -- "${source}" "${RUN_DIR}/source_snapshot/$(basename "${source}")"
+  cp -- "${source}" "${SOURCE_SNAPSHOT_DIR}/$(basename "${source}")"
 done
 sha256sum "${TRAIN_PARQUET}" "${VAL_PARQUET}" \
   /userdata/chenkq/rae_vln/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train_gt.json.gz \
-  > "${RUN_DIR}/source_snapshot/data_hashes.txt"
+  > "${SOURCE_SNAPSHOT_DIR}/data_hashes.txt"
 exec bash scripts/run_activevln_counterfactual_rbs350_controller.sh

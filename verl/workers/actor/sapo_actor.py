@@ -1,0 +1,167 @@
+"""Opt-in shared-backbone SAPO actor; existing PPO actor remains unchanged."""
+import math
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from verl.trainer.ppo.sapo import action_statistics, clipped_value_loss, gather_boundaries
+from verl.workers.actor.dp_actor import DataParallelPPOActor
+
+
+class SAPOActor(DataParallelPPOActor):
+    def __init__(self, config, actor_module, actor_optimizer=None):
+        super().__init__(config, actor_module, actor_optimizer)
+        self.sapo = config.sapo
+        if self.use_remove_padding or self.use_fused_kernels or self.ulysses_sequence_parallel_size != 1:
+            raise ValueError('First SAPO implementation requires padded, unfused logits and sequence_parallel_size=1')
+        if bool(config.get('use_dynamic_bsz', False)):
+            raise ValueError('SAPO currently uses explicit equal-count microbatches')
+
+    def _forward_sapo(self, data, temperature):
+        micro = {**data.batch, **data.non_tensor_batch}
+        response_length = micro['responses'].shape[1]
+        prompt_length = micro['input_ids'].shape[1] - response_length
+        # Trim only trailing masked padding, retaining all actual RGB/history tokens.
+        length = int(micro['attention_mask'].nonzero()[:, 1].max()) + 1
+        input_ids = micro['input_ids'][:, :length]
+        positions = micro['position_ids'][..., :length]
+        if positions.ndim == 3:
+            positions = positions.transpose(0, 1)
+        mm = {}
+        if 'multi_modal_inputs' in micro:
+            for key in micro['multi_modal_inputs'][0]:
+                mm[key] = torch.cat([row[key] for row in micro['multi_modal_inputs']], dim=0)
+        with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
+            output = self.actor_module(input_ids=input_ids, attention_mask=micro['attention_mask'][:, :length],
+                                       position_ids=positions, use_cache=False, **mm)
+        logits = output.logits
+        v, q = gather_boundaries(logits, micro['sapo_action_start'], micro['sapo_action_end'],
+                                 micro['sapo_turn_mask'].bool(), self.sapo)
+        used = length - prompt_length
+        action_logits = logits[:, prompt_length - 1:length - 1]
+        labels = micro['responses'][:, :used]
+        reserved = (int(self.sapo.value_positive_token_id), int(self.sapo.value_negative_token_id))
+        logps, entropies = [], []
+        for start in range(0, used, int(self.sapo.logit_chunk_size)):
+            end = min(used, start + int(self.sapo.logit_chunk_size))
+            def score(z, ids):
+                return action_statistics(z, ids, reserved, temperature)
+            if torch.is_grad_enabled():
+                lp, ent = checkpoint(score, action_logits[:, start:end], labels[:, start:end], use_reentrant=False)
+            else:
+                lp, ent = score(action_logits[:, start:end], labels[:, start:end])
+            logps.append(lp)
+            entropies.append(ent)
+        return (F.pad(torch.cat(logps, 1), (0, response_length - used)),
+                F.pad(torch.cat(entropies, 1), (0, response_length - used)), v, q)
+
+    @torch.no_grad()
+    def compute_sapo_log_prob(self, data, calculate_entropy=True):
+        self.actor_module.eval()
+        outputs = [[], [], [], []]
+        for micro in data.split(int(data.meta_info['micro_batch_size'])):
+            values = self._forward_sapo(micro, float(data.meta_info['temperature']))
+            for dest, value in zip(outputs, values):
+                dest.append(value.detach())
+        return dict(zip(['old_log_probs', 'entropys', 'sapo_old_v', 'sapo_old_q'],
+                        [torch.cat(parts, dim=0) for parts in outputs]))
+
+    def compute_log_prob(self, data, calculate_entropy=False):
+        # Reference policy uses the same restricted action vocabulary.
+        result = self.compute_sapo_log_prob(data, calculate_entropy)
+        return result['old_log_probs'], result['entropys'] if calculate_entropy else None
+
+    def update_policy(self, data):
+        self.actor_module.train()
+        cfg = self.sapo
+        temperature = float(data.meta_info['temperature'])
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        local_mini = int(self.config.ppo_mini_batch_size)
+        if len(data) % local_mini:
+            raise ValueError('SAPO requires complete equal-sized distributed minibatches')
+        totals = torch.zeros(13, dtype=torch.float64, device=data.batch['input_ids'].device)
+        ratio_samples, grad_norms = [], []
+        for epoch in range(int(self.config.ppo_epochs)):
+            ordered = data
+            if self.config.get('shuffle', False):
+                ordered = data[torch.randperm(len(data)).tolist()]
+            for mini in ordered.split(local_mini):
+                counts = torch.stack([mini.batch['response_mask'].sum(), mini.batch['sapo_turn_mask'].sum()]).double()
+                if dist.is_initialized():
+                    dist.all_reduce(counts)
+                if torch.any(counts <= 0):
+                    raise ValueError('SAPO minibatch contains no valid actions/turns')
+                token_denom, turn_denom = counts
+                self.actor_optimizer.zero_grad(set_to_none=True)
+                for micro in mini.split(int(self.config.ppo_micro_batch_size_per_gpu)):
+                    b = micro.batch
+                    logp, entropy, v, q = self._forward_sapo(micro, temperature)
+                    action_mask, turn_mask = b['response_mask'].bool(), b['sapo_turn_mask'].bool()
+                    ratio = (logp - b['old_log_probs'].detach()).exp()
+                    if not torch.isfinite(ratio[action_mask]).all():
+                        raise FloatingPointError('Nonfinite SAPO importance ratio')
+                    lo = float(self.config.clip_ratio_low or self.config.clip_ratio)
+                    hi = float(self.config.clip_ratio_high or self.config.clip_ratio)
+                    unclipped = ratio * b['advantages'].detach()
+                    clipped = ratio.clamp(1 - lo, 1 + hi) * b['advantages'].detach()
+                    policy_sum = -torch.minimum(unclipped, clipped)[action_mask].sum()
+                    vl, vc = clipped_value_loss(v, b['sapo_old_v'], b['sapo_v_target'],
+                                                float(cfg.r_max), float(cfg.value_clip_range))
+                    ql, qc = clipped_value_loss(q, b['sapo_old_q'], b['sapo_q_target'],
+                                                float(cfg.r_max), float(cfg.q_clip_range))
+                    entropy_sum = entropy[action_mask].sum()
+                    kl_sum = logp.sum() * 0
+                    if 'ref_log_prob' in b:
+                        # Same nonnegative sample KL estimator used by the parent actor.
+                        from verl.trainer.ppo.core_algos import kl_penalty
+                        kl_sum = kl_penalty(logp, b['ref_log_prob'], self.config.kl_loss_type)[action_mask].sum()
+                    elif self.config.use_kl_loss:
+                        raise ValueError('Requested reference KL but ref_log_prob is missing')
+                    loss = world * ((policy_sum + float(self.config.kl_loss_coef) * kl_sum
+                                     - float(self.config.entropy_coeff) * entropy_sum) / token_denom
+                                    + (float(cfg.value_loss_coef) * vl[turn_mask].sum()
+                                       + float(cfg.q_loss_coef) * ql[turn_mask].sum()) / turn_denom)
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError('Nonfinite SAPO joint loss')
+                    # One joint backward per microbatch; no separate critic/gradient projection.
+                    loss.backward()
+                    with torch.no_grad():
+                        totals += torch.stack([policy_sum.detach(), vl[turn_mask].sum(), ql[turn_mask].sum(),
+                                              entropy_sum.detach(), kl_sum.detach(),
+                                              (clipped < unclipped)[action_mask].float().sum(),
+                                              vc[turn_mask].sum(), qc[turn_mask].sum(),
+                                              action_mask.sum(), turn_mask.sum(), loss.detach(),
+                                              v[turn_mask].sum(), q[turn_mask].sum()]).double()
+                        ratio_samples.extend(ratio[action_mask].detach().float().cpu().tolist())
+                norm = self._optimizer_step()
+                if not math.isfinite(float(norm)):
+                    raise FloatingPointError('Nonfinite SAPO gradient norm')
+                grad_norms.append(float(norm))
+        if dist.is_initialized():
+            dist.all_reduce(totals)
+            gathered = [None] * world
+            dist.all_gather_object(gathered, ratio_samples)
+            ratio_samples = [v for rank in gathered for v in rank]
+        ratios = torch.tensor(ratio_samples)
+        tokens, turns = float(totals[8]), float(totals[9])
+        metrics = {
+            'actor/pg_loss': float(totals[0]) / tokens, 'sapo/value_loss': float(totals[1]) / turns,
+            'sapo/q_loss': float(totals[2]) / turns, 'actor/entropy': float(totals[3]) / tokens,
+            'sapo/reference_kl': float(totals[4]) / tokens,
+            'sapo/reference_kl_measured': float('ref_log_prob' in data.batch),
+            'actor/pg_clipfrac': float(totals[5]) / tokens,
+            'sapo/value_clip_fraction': float(totals[6]) / turns,
+            'sapo/q_clip_fraction': float(totals[7]) / turns,
+            'sapo/v_current_mean': float(totals[11]) / turns,
+            'sapo/q_current_mean': float(totals[12]) / turns,
+            'sapo/ratio_mean': float(ratios.mean()),
+            'actor/grad_norm': sum(grad_norms) / len(grad_norms),
+            'sapo/ratio_fraction_below_0_8': float((ratios < .8).float().mean()),
+            'sapo/ratio_fraction_above_1_2': float((ratios > 1.2).float().mean()),
+        }
+        for quantile in [.1, .5, .9]:
+            metrics[f'sapo/ratio_p{int(quantile * 100)}'] = float(torch.quantile(ratios, quantile))
+        self.actor_optimizer.zero_grad(set_to_none=True)
+        return metrics

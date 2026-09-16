@@ -22,8 +22,8 @@ EVAL_RUN_ROOT=${C_RBS_EVAL_ROOT:-/userdata/chenkq/rae_vln/eval_results/${EXPERIM
 EPISODE_IDS=${EPISODE_IDS:-${EVAL_RUN_ROOT}/eval_episode_ids.json}
 CONTROLLER_LOG=${RUN_DIR}/controller.log
 
-TRAIN_SERVER_PORT=5001
-EVAL_VLLM_PORT=8003
+TRAIN_SERVER_PORT=${TRAIN_SERVER_PORT:-5001}
+EVAL_VLLM_PORT=${EVAL_VLLM_PORT:-8003}
 TRAIN_SERVER_URL=http://127.0.0.1:${TRAIN_SERVER_PORT}
 EVAL_API_BASE=http://127.0.0.1:${EVAL_VLLM_PORT}/v1
 TRAIN_SERVER_GPUS=${TRAIN_SERVER_GPUS:-0,1}
@@ -40,6 +40,12 @@ EVAL_EPISODES=${EVAL_EPISODES:-500}
 LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE:-global_v1}
 DUAL_STATE_COMPLETION_ENABLE=${DUAL_STATE_COMPLETION_ENABLE:-0}
 CONTINUOUS_STAGE_MODE=${CONTINUOUS_STAGE_MODE:-0}
+GPU_PHASE_BRIDGE_MODE=${GPU_PHASE_BRIDGE_MODE:-0}
+CONTROLLER_TRAIN_ONLY_MODE=${CONTROLLER_TRAIN_ONLY_MODE:-0}
+CHECKPOINT_SAVE_STEPS=${CHECKPOINT_SAVE_STEPS:-}
+OFFICIAL_EVAL_STEPS=${OFFICIAL_EVAL_STEPS:-50 100 150 200 250 300 350}
+BEST_MIN_STEP=${BEST_MIN_STEP:-0}
+CONTROLLER_RESUME_UNEVALUATED_STEP=${CONTROLLER_RESUME_UNEVALUATED_STEP:-0}
 FRONTIER_GRADIENT_GUARD_ENABLE=${FRONTIER_GRADIENT_GUARD_ENABLE:-0}
 FRONTIER_GRADIENT_GUARD_MODE=${FRONTIER_GRADIENT_GUARD_MODE:-project}
 FRONTIER_GRADIENT_GUARD_OBJECTIVE=${FRONTIER_GRADIENT_GUARD_OBJECTIVE:-official}
@@ -63,14 +69,46 @@ if [[ "${CONTINUOUS_STAGE_MODE}" != "0" \
   echo "CONTINUOUS_STAGE_MODE must be 0 or 1." >&2
   exit 2
 fi
+if [[ "${GPU_PHASE_BRIDGE_MODE}" != "0" \
+   && "${GPU_PHASE_BRIDGE_MODE}" != "1" ]]; then
+  echo "GPU_PHASE_BRIDGE_MODE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${CONTROLLER_TRAIN_ONLY_MODE}" != "0" \
+   && "${CONTROLLER_TRAIN_ONLY_MODE}" != "1" ]]; then
+  echo "CONTROLLER_TRAIN_ONLY_MODE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${CONTROLLER_TRAIN_ONLY_MODE}" == "1" \
+   && "${CONTINUOUS_STAGE_MODE}" != "1" ]]; then
+  echo "CONTROLLER_TRAIN_ONLY_MODE requires CONTINUOUS_STAGE_MODE=1." >&2
+  exit 2
+fi
+for eval_step in ${OFFICIAL_EVAL_STEPS}; do
+  [[ "${eval_step}" =~ ^[0-9]+$ ]] || {
+    echo "OFFICIAL_EVAL_STEPS must be a space-separated list of integer steps." >&2
+    exit 2
+  }
+done
+[[ "${BEST_MIN_STEP}" =~ ^[0-9]+$ ]] || {
+  echo "BEST_MIN_STEP must be a non-negative integer." >&2
+  exit 2
+}
+if [[ "${CONTROLLER_RESUME_UNEVALUATED_STEP}" != "0" \
+   && "${CONTROLLER_RESUME_UNEVALUATED_STEP}" != "1" ]]; then
+  echo "CONTROLLER_RESUME_UNEVALUATED_STEP must be 0 or 1." >&2
+  exit 2
+fi
 if [[ "${FRONTIER_GRADIENT_GUARD_ENABLE}" == "1" \
    && "${DUAL_FRONTIER_ENABLE}" != "1" ]]; then
   echo "Frontier gradient guard requires DUAL_FRONTIER_ENABLE=1." >&2
   exit 2
 fi
 if [[ "${CONTINUOUS_STAGE_MODE}" == "1" \
-   && "${CONTROLLER_FINAL_STEP}" != "100" ]]; then
-  echo "Continuous stage mode is restricted to the audited 100-step intervention." >&2
+   && "${CONTROLLER_FINAL_STEP}" != "100" \
+   && "${CONTROLLER_FINAL_STEP}" != "350" \
+   && "${CONTROLLER_FINAL_STEP}" != "400" ]]; then
+  echo "Continuous stage mode supports 100, 350 or 400 steps." >&2
   exit 2
 fi
 
@@ -100,11 +138,11 @@ fi
 
 # These roots intentionally stay short. Ray, datasets, and multiprocess append
 # long session/manager names before creating AF_UNIX sockets (108-byte limit).
-TMP_ROOT=/userdata/chenkq/t/c
-TRAIN_SERVER_RAY_TMP=/userdata/chenkq/ray/s
-TRAIN_RAY_TMP=/userdata/chenkq/ray/t
-SMOKE_RAY_TMP=/userdata/chenkq/ray/m
-EVAL_RAY_TMP=/userdata/chenkq/ray/e
+TMP_ROOT=${TMP_ROOT:-/userdata/chenkq/t/c}
+TRAIN_SERVER_RAY_TMP=${TRAIN_SERVER_RAY_TMP:-/userdata/chenkq/ray/s}
+TRAIN_RAY_TMP=${TRAIN_RAY_TMP:-/userdata/chenkq/ray/t}
+SMOKE_RAY_TMP=${SMOKE_RAY_TMP:-/userdata/chenkq/ray/m}
+EVAL_RAY_TMP=${EVAL_RAY_TMP:-/userdata/chenkq/ray/e}
 TRAIN_SERVER_PID_FILE=${RUN_DIR}/active_training_server.pgid
 VLLM_PID_FILE=${RUN_DIR}/active_eval_vllm.pgid
 
@@ -238,6 +276,19 @@ assert_rcr_idle_pair() {
   done <<< "${usage}"
 }
 
+phase_bridge_enabled() {
+  [[ "${CONTINUOUS_STAGE_MODE}" == "1" \
+    || "${GPU_PHASE_BRIDGE_MODE}" == "1" ]]
+}
+
+training_server_ready() {
+  [[ -n "${TRAIN_SERVER_PID:-}" \
+    && -s "${TRAIN_SERVER_PID_FILE}" ]] \
+    && kill -0 "${TRAIN_SERVER_PID}" 2>/dev/null \
+    && curl --noproxy '*' -fsS --max-time 2 \
+      "${TRAIN_SERVER_URL}/health" >/dev/null 2>&1
+}
+
 start_training_server() {
   local tag=$1
   assert_rcr_idle_pair "${TRAIN_SERVER_GPUS}" || return 1
@@ -269,8 +320,19 @@ start_training_server() {
 }
 
 start_vllm() {
+  # During post-training checkpoint sweeps, bridge mode intentionally keeps
+  # the previous owned model alive while Habitat 0,1 restarts. Replace that
+  # exact model only when the next checkpoint is ready to load.
+  if [[ -n "${VLLM_PID:-}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
+    stop_vllm
+  fi
   assert_rcr_idle_pair "${EVAL_VLLM_GPUS}" || return 1
-  assert_rcr_idle_pair "${EVAL_HABITAT_GPUS}" || return 1
+  # In bridge mode the exact training Habitat server deliberately holds
+  # GPUs 0,1 while the next evaluation model is loading on 2,3.  It is stopped
+  # only after vLLM is ready, immediately before evaluation Habitat starts.
+  if ! phase_bridge_enabled || ! training_server_ready; then
+    assert_rcr_idle_pair "${EVAL_HABITAT_GPUS}" || return 1
+  fi
   local model_path=$1
   local tag=$2
   local log="${EVAL_RUN_ROOT}/${tag}_vllm.log"
@@ -314,7 +376,7 @@ run_official_eval500() {
   fi
   local tag=step${step}
   local out="${EVAL_RUN_ROOT}/${tag}"
-  local attempt eval_status summary_status
+  local attempt eval_status summary_status bridge_status
   if [[ ! -f "${model}/config.json" ]]; then
     echo "Evaluation checkpoint is incomplete: ${model}" >&2
     return 1
@@ -334,6 +396,9 @@ run_official_eval500() {
     start_vllm "${model}" "${tag}_attempt${attempt}"
     eval_status=$?
     if (( eval_status == 0 )); then
+      if phase_bridge_enabled && training_server_ready; then
+        stop_training_server
+      fi
       echo "Official ActiveVLN evaluation: step=${step}, episodes=${EVAL_EPISODES}, attempt=${attempt}, GPUs Habitat=${EVAL_HABITAT_GPUS}, vLLM=${EVAL_VLLM_GPUS}" | tee -a "${out}/eval.log"
       CUDA_VISIBLE_DEVICES="${EVAL_HABITAT_GPUS}" \
       nice -n 5 "${SERVER_PYTHON}" eval/vlnce/eval_vlnce.py \
@@ -351,8 +416,6 @@ run_official_eval500() {
         2>&1 | tee -a "${out}/eval.log"
       eval_status=${PIPESTATUS[0]}
     fi
-    stop_vllm
-
     summary_status=1
     if (( eval_status == 0 )); then
       "${SERVER_PYTHON}" tools/rbs/summarize_official_eval.py \
@@ -363,9 +426,26 @@ run_official_eval500() {
         2>&1 | tee -a "${out}/metrics.log"
       summary_status=${PIPESTATUS[0]}
     fi
+
+    # Start our next training-side Habitat service while evaluation vLLM still
+    # owns 2,3. This closes the only long train/eval vacancy without using an
+    # idle reservation process. On a successful non-final evaluation, vLLM is
+    # kept until run_train_stage is ready to replace it with the learner.
+    bridge_status=0
+    if phase_bridge_enabled && (( step < CONTROLLER_FINAL_STEP )); then
+      if ! training_server_ready; then
+        start_training_server "eval_bridge_${tag}_attempt${attempt}"
+        bridge_status=$?
+      fi
+    fi
+    if (( eval_status != 0 || summary_status != 0 || bridge_status != 0 )) \
+      || ! phase_bridge_enabled \
+      || (( step >= CONTROLLER_FINAL_STEP )); then
+      stop_vllm
+    fi
     set -e
 
-    if (( eval_status == 0 && summary_status == 0 )); then
+    if (( eval_status == 0 && summary_status == 0 && bridge_status == 0 )); then
       write_phase official_eval500 "${step}" complete
       return 0
     fi
@@ -385,7 +465,8 @@ update_best_step() {
     "${CHECKPOINT_ROOT}" \
     "${EVAL_RUN_ROOT}" \
     "$step" \
-    "${MODEL_PATH}" <<'PY'
+    "${MODEL_PATH}" \
+    "${BEST_MIN_STEP}" <<'PY'
 import json
 import os
 import pathlib
@@ -395,10 +476,13 @@ checkpoint_root = pathlib.Path(sys.argv[1])
 eval_root = pathlib.Path(sys.argv[2])
 step = int(sys.argv[3])
 initial_model = pathlib.Path(sys.argv[4]).resolve()
+best_min_step = int(sys.argv[5])
 metric_path = eval_root / f"step{step}" / "metrics.json"
 metrics = json.loads(metric_path.read_text())
 state_path = checkpoint_root / "best_official500.json"
 old = json.loads(state_path.read_text()) if state_path.exists() else None
+if old is not None and int(old.get("step", -1)) < best_min_step:
+    old = None
 
 def rank(row):
     metrics = row["metrics"]
@@ -446,6 +530,10 @@ PY
 }
 
 prune_checkpoints() {
+  if [[ "${KEEP_ALL_RUN_CHECKPOINTS:-0}" == "1" ]]; then
+    echo "Preserving all checkpoints in this run: ${CHECKPOINT_ROOT}"
+    return
+  fi
   local current_step=$1
   local final=$2
   local best_step checkpoint
@@ -504,7 +592,18 @@ run_train_stage() {
   local target=$1
   local resume=$2
   write_phase training "${target}" starting
-  start_training_server "to${target}"
+  if training_server_ready; then
+    echo "Reusing exact bridged training Habitat server PGID=${TRAIN_SERVER_PID} for target step ${target}."
+  else
+    start_training_server "to${target}"
+  fi
+  # In staged bridge mode, evaluation vLLM deliberately remains alive until
+  # the learner is ready to take 2,3. Stop only that exact owned process group.
+  if [[ "${GPU_PHASE_BRIDGE_MODE}" == "1" \
+     && -n "${VLLM_PID:-}" ]] \
+     && kill -0 "${VLLM_PID}" 2>/dev/null; then
+    stop_vllm
+  fi
   assert_rcr_idle_pair "${TRAINER_GPUS}"
   export RAY_TMPDIR="${TRAIN_RAY_TMP}"
   CUDA_VISIBLE_DEVICES="${TRAINER_GPUS}" \
@@ -520,6 +619,7 @@ run_train_stage() {
   FULL_TRAINING_STEPS="${FULL_TRAINING_STEPS}" \
   RUN_UNTIL_STEP="${target}" \
   SAVE_FREQ="${SAVE_FREQ}" \
+  CHECKPOINT_SAVE_STEPS="${CHECKPOINT_SAVE_STEPS}" \
   MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP}" \
   MAX_CRITIC_CKPT_TO_KEEP="${MAX_CRITIC_CKPT_TO_KEEP}" \
   RESUME_FROM_PATH="${resume}" \
@@ -530,9 +630,13 @@ run_train_stage() {
   COMPLETION_FRESH_AGE_MIN="${COMPLETION_FRESH_AGE_MIN:-1}" \
   COMPLETION_FRESH_AGE_MAX="${COMPLETION_FRESH_AGE_MAX:-3}" \
   bash scripts/run_activevln_counterfactual_rbs_grpo.sh
-  stop_training_server
+  if ! phase_bridge_enabled; then
+    stop_training_server
+  fi
   write_phase training "${target}" complete
-  sleep 10
+  if ! phase_bridge_enabled; then
+    sleep 10
+  fi
   nvidia-smi
 }
 
@@ -1153,6 +1257,7 @@ done
 
 resume=
 resume_step=0
+pending_resume_eval=0
 if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
   resume=$(readlink -f "${CONTROLLER_RESUME_FROM_PATH}")
   expected_checkpoint_root=$(readlink -f "${CHECKPOINT_ROOT}")
@@ -1215,13 +1320,26 @@ if [[ -n "${CONTROLLER_RESUME_FROM_PATH}" ]]; then
       exit 1
     fi
   fi
-  last_evaluated_step=$((resume_step / 50 * 50))
-  if [[ ! -f "${EVAL_RUN_ROOT}/step${last_evaluated_step}/metrics.json" ]] \
-    || [[ ! -f "${CHECKPOINT_ROOT}/best_official500.json" ]]; then
-    echo "Controller resume requires the latest completed 50-step official evaluation and best-state record." >&2
+  last_evaluated_step=${resume_step}
+  while (( last_evaluated_step >= 0 )) \
+    && [[ ! -f "${EVAL_RUN_ROOT}/step${last_evaluated_step}/metrics.json" ]]; do
+    last_evaluated_step=$((last_evaluated_step - 50))
+  done
+  if [[ ! -f "${CHECKPOINT_ROOT}/best_official500.json" ]] \
+    || (( last_evaluated_step < 0 )); then
+    echo "Controller resume requires an earlier completed official evaluation and best-state record." >&2
     exit 1
   fi
-  echo "Validated controller recovery from step ${resume_step}; latest official evaluation is step ${last_evaluated_step}: ${resume}"
+  if (( last_evaluated_step < resume_step )); then
+    if [[ "${CONTROLLER_RESUME_UNEVALUATED_STEP}" != "1" ]]; then
+      echo "Resume step ${resume_step} has no completed official evaluation; set CONTROLLER_RESUME_UNEVALUATED_STEP=1 only to evaluate this intact checkpoint before further training." >&2
+      exit 1
+    fi
+    pending_resume_eval=1
+    echo "Validated intact unevaluated recovery step ${resume_step}; it will be evaluated before any further update. Latest completed official evaluation is step ${last_evaluated_step}."
+  else
+    echo "Validated controller recovery from step ${resume_step}; latest official evaluation is step ${last_evaluated_step}: ${resume}"
+  fi
 else
   if find "${CHECKPOINT_ROOT}" -mindepth 1 -maxdepth 1 -type d \
     -name 'global_step_*' -print -quit | grep -q .; then
@@ -1340,6 +1458,7 @@ fi
         echo "method_scope=V15 marginal sampler plus current-G4 sequential residual credit; no additive local loss"
         echo "residual_credit_mode=${RESIDUAL_CREDIT_MODE:-residual}"
         echo "residual_credit_shrinkage=${RESIDUAL_CREDIT_SHRINKAGE:-true}"
+        echo "residual_credit_history_cap_enable=${RESIDUAL_CREDIT_HISTORY_CAP_ENABLE:-0}"
         echo "gradient_projection=disabled"
         echo "pac_anchor_actor=disabled"
       elif [[ "${RISK_SET_FLOW_ENABLE}" == "1" ]]; then
@@ -1395,6 +1514,12 @@ fi
   echo "length_frontier_mode=${LENGTH_FRONTIER_MODE}"
   echo "dual_state_completion=${DUAL_STATE_COMPLETION_ENABLE}"
   echo "continuous_stage_mode=${CONTINUOUS_STAGE_MODE}"
+  echo "gpu_phase_bridge_mode=${GPU_PHASE_BRIDGE_MODE}"
+  echo "controller_train_only_mode=${CONTROLLER_TRAIN_ONLY_MODE}"
+  echo "checkpoint_save_steps=${CHECKPOINT_SAVE_STEPS:-periodic_${SAVE_FREQ}}"
+  echo "official_eval_steps=${OFFICIAL_EVAL_STEPS}"
+  echo "best_min_step=${BEST_MIN_STEP}"
+  echo "controller_resume_unevaluated_step=${CONTROLLER_RESUME_UNEVALUATED_STEP}"
   echo "frontier_gradient_guard_enable=${FRONTIER_GRADIENT_GUARD_ENABLE}"
   echo "frontier_gradient_guard_mode=${FRONTIER_GRADIENT_GUARD_MODE}"
   echo "frontier_gradient_guard_objective=${FRONTIER_GRADIENT_GUARD_OBJECTIVE}"
@@ -1430,17 +1555,6 @@ fi
   echo "recovery_checkpoint_frequency=${SAVE_FREQ}"
   echo "max_actor_recovery_checkpoints=${MAX_ACTOR_CKPT_TO_KEEP}"
   echo "max_critic_recovery_checkpoints=${MAX_CRITIC_CKPT_TO_KEEP}"
-  if [[ "${CONTROLLER_FINAL_STEP}" == "100" ]]; then
-    echo "official_eval_steps=50,100"
-  elif [[ "${CONTROLLER_FINAL_STEP}" == "300" ]]; then
-    echo "official_eval_steps=50,100,150,200,250,300"
-  elif [[ "${CONTROLLER_FINAL_STEP}" == "350" ]]; then
-    echo "official_eval_steps=50,100,150,200,250,300,350"
-  elif [[ "${CONTROLLER_FINAL_STEP}" == "400" ]]; then
-    echo "official_eval_steps=50,100,150,200,250,300,350,400"
-  else
-    echo "official_eval_steps=50,100,150,200,250,300,350,400,450"
-  fi
   echo "official_eval_episodes=${EVAL_EPISODES}"
   echo "official_eval_temperature=0.2"
   echo "official_eval_top_p=0.8"
@@ -1536,11 +1650,27 @@ else
   echo "Controller recovery: completed step0 smoke/evaluation artifacts are consistent; starting at the first training stage."
 fi
 
-if [[ "${CONTINUOUS_STAGE_MODE}" == "1" && -z "${resume}" ]]; then
-  # Both global_step_50 and global_step_100 are written by save_freq=50 in one
-  # uninterrupted process. Evaluate them only after training releases GPUs.
-  run_train_stage "${CONTROLLER_FINAL_STEP}" ""
-  for step in 50 100; do
+if [[ "${CONTINUOUS_STAGE_MODE}" == "1" ]]; then
+  # Keep one learner process alive for the whole remaining schedule.  This
+  # preserves optimizer/RNG continuity and removes the train/eval/train GPU
+  # vacancy at every 50-step boundary.  Checkpoints are evaluated only after
+  # the final learner update, while all full recovery states still exist.
+  run_train_stage "${CONTROLLER_FINAL_STEP}" "${resume}"
+  if [[ "${CONTROLLER_TRAIN_ONLY_MODE}" == "1" ]]; then
+    echo "${CONTROLLER_FINAL_STEP}-step continuous training completed. Evaluation and checkpoint pruning were intentionally skipped."
+    find "${CHECKPOINT_ROOT}" -mindepth 1 -maxdepth 1 -type d \
+      -name 'global_step_*' -print | sort -V
+    exit 0
+  fi
+  for step in ${OFFICIAL_EVAL_STEPS}; do
+    if (( step < resume_step || step > CONTROLLER_FINAL_STEP )); then
+      continue
+    fi
+    if [[ -s "${EVAL_RUN_ROOT}/step${step}/metrics.json" ]]; then
+      echo "Continuous controller: preserving completed official evaluation for step ${step}."
+      update_best_step "${step}"
+      continue
+    fi
     run_official_eval500 "${step}"
     update_best_step "${step}"
   done
@@ -1555,6 +1685,16 @@ for step in 50 100 150 200 250 300 350 400 450; do
     continue
   fi
   if (( step <= resume_step )); then
+    if (( step == resume_step && pending_resume_eval == 1 )); then
+      echo "Controller recovery: evaluating intact pending step ${step} before any further training."
+      if [[ "${GPU_PHASE_BRIDGE_MODE}" == "1" ]] && ! training_server_ready; then
+        start_training_server "pending_eval_bridge_step${step}"
+      fi
+      run_official_eval500 "${step}"
+      update_best_step "${step}"
+      pending_resume_eval=0
+      continue
+    fi
     echo "Controller recovery: skipping completed step ${step}."
     continue
   fi

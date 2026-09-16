@@ -1,4 +1,4 @@
-"""Current-G4 residual credit redistribution; no historical fitting or loss.
+"""Current-G4 residual credit redistribution with an optional lagged upper cap.
 
 Empirical binary contrasts are fitted sequentially to the remaining task
 advantage. Balance shrinkage is NOT a confidence bound or an unbiased policy
@@ -9,6 +9,7 @@ conservation: A_task = residual + sum(components).
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 
 import torch
@@ -67,7 +68,17 @@ def redistribute_group(task, mask, edges, *, shrinkage=True):
             beta_raw = float(residual[transition].mean() - residual[risk & ~transition].mean())
             raw = risk * max(beta_raw, 0.0) * (transition.double() - p)
         balance = 4 * p * (1 - p)
-        delta = raw * (balance if shrinkage else 1.0)
+        beta_used = max(beta_raw, 0.)
+        history = edge.get("history")
+        if history is not None:
+            cap = float(history["cap"])
+            if not math.isfinite(cap) or cap < 0:
+                raise ValueError("invalid historical beta cap")
+            beta_used = min(beta_used, cap)
+            delta = risk * beta_used * (transition.double() - p) * (balance if shrinkage else 1.)
+        else:
+            # Preserve the original disabled path, including floating-point order.
+            delta = raw * (balance if shrinkage else 1.0)
         residual = residual - delta
         components.append(delta)
         var_before = float(before.var(unbiased=False))
@@ -79,6 +90,8 @@ def redistribute_group(task, mask, edges, *, shrinkage=True):
             "transition": transition.tolist(), "risk_count": n, "positive_count": k,
             "p": p, "balance": balance, "beta_raw": beta_raw,
             "beta_pos": max(0.0, beta_raw), "mixed": mixed,
+            "beta_used_before_balance": beta_used,
+            "history_key": edge.get("history_key"), "history": history,
             "supported": supported, "skip_reason": "unseparable_action_chunk" if not supported else "",
             "D_raw": raw.tolist(), "D": delta.tolist(),
             "residual_before": before.tolist(), "residual_after": residual.tolist(),
@@ -108,7 +121,7 @@ def redistribute_group(task, mask, edges, *, shrinkage=True):
         "final_token_energy": float(final_tokens.square().sum()),
         "positive_token_energy": float(final_tokens.clamp_min(0).square().sum()),
         "negative_token_energy": float(final_tokens.clamp_max(0).square().sum()),
-        "history_used_for_actor_credit": False,
+        "history_used_for_actor_credit": any(e.get("history") is not None for e in edges),
     }
 
 
@@ -178,7 +191,7 @@ def _group_edges(infos, masks):
 
 
 @torch.no_grad()
-def apply_residual_credit_advantage(data, config, *, step):
+def apply_residual_credit_advantage(data, config, *, step, history=None):
     """Called once on the complete batch, AFTER task GRPO and BEFORE sharding."""
     advantages = data.batch["advantages"]
     if advantages.dtype not in {torch.float32, torch.float64}:
@@ -186,6 +199,13 @@ def apply_residual_credit_advantage(data, config, *, step):
     mode = str(config.get("mode", "residual"))
     if mode not in {"residual", "task_only", "hard_local"}:
         raise ValueError(f"unsupported RCR mode: {mode}")
+    history_enabled = bool(config.get("history_cap", {}).get("enable", False))
+    if history_enabled != (history is not None):
+        raise ValueError("history-enabled RCR requires its resumable controller")
+    if history is not None:
+        if mode != "residual" or not bool(config.get("shrinkage", True)):
+            raise ValueError("history cap requires residual mode with unchanged balance shrinkage")
+        history.begin_step(int(step))
     key = "loss_mask" if "loss_mask" in data.batch else "action_mask"
     masks = data.batch[key][:, -advantages.shape[1]:].detach().bool().cpu()
     task = advantages.detach().cpu()
@@ -239,7 +259,17 @@ def apply_residual_credit_advantage(data, config, *, step):
                 raise ValueError("RCR requires scalar outcome-GRPO, not an already-modified advantage")
             scalar.append(float(values[0]))
         edges = _group_edges(group_infos, group_mask)
+        if history is not None:
+            length_bin = group_meta["source_length_bin"] if group_meta["is_rbs"] else group_meta["length_bin"]
+            if group_meta["is_rbs"] and any(r.get("source_length_bin") != length_bin for r in recovery):
+                raise ValueError("RCR recovery siblings differ in source length bin")
+            for edge in edges:
+                history_key = history.key(edge["key"].split(":", 1)[-1], length_bin, group_meta["is_rbs"])
+                edge["history_key"] = history_key
+                edge["history"] = history.cap(history_key)
         redistributed, detail = redistribute_group(scalar, group_mask, edges, shrinkage=bool(config.get("shrinkage", True)))
+        if history is not None:
+            history.observe_group(uid, detail["edges"])
         if mode == "hard_local":
             redistributed -= torch.tensor(detail["residual"], dtype=torch.float64)[:, None] * group_mask
         if mode != "task_only":
@@ -270,6 +300,9 @@ def apply_residual_credit_advantage(data, config, *, step):
         "residual_credit/changed_tokens": int(((final != task) & masks).sum()),
         "residual_credit/actor_tokens": int(masks.sum()),
         "residual_credit/prefix_loss_tokens": 0,
+        "residual_credit/history_cap_enabled": int(history is not None),
+        "residual_credit/history_ready_edges": sum(bool(e["history"] and e["history"]["ready"]) for g in valid for e in g["edges"]),
+        "residual_credit/history_capped_edges": sum(e["beta_used_before_balance"] < e["beta_pos"] for g in valid for e in g["edges"]),
     }
     return data, metrics, {"schema_version": SCHEMA, "step": int(step), "mode": mode,
                            "shrinkage": bool(config.get("shrinkage", True)), "metrics": metrics, "groups": evidence}

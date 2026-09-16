@@ -1,0 +1,50 @@
+"""Fail-closed constraints for the independent SAPO branch."""
+from omegaconf import OmegaConf
+
+
+def validate_sapo_config(config):
+    select = lambda key, default=False: OmegaConf.select(config, key, default=default)
+    if not config.sapo.enabled or config.sapo.value_readout_type != 'two_token':
+        raise ValueError('SAPO requires explicitly enabled two_token readout; no implicit scalar-head fallback')
+    if not config.sapo.treat_truncation_as_terminal:
+        raise ValueError('Nonterminal horizon bootstrap is not implemented; use faithful finite-horizon terminal')
+    if int(config.actor_rollout_ref.rollout.n) != 1:
+        raise ValueError('SAPO requires one trajectory per task')
+    forbidden = [
+        'algorithm.use_kl_in_reward', 'algorithm.structural_milestone.enable',
+        'algorithm.residual_credit.enable', 'algorithm.risk_set_flow.enable',
+        'algorithm.causal_ract.enable', 'algorithm.pac_anchor.enable', 'data.length_frontier.enable',
+        'actor_rollout_ref.rollout.agent.enable_dynamic_sampling',
+        'actor_rollout_ref.rollout.agent.enable_fallback', 'actor_rollout_ref.rollout.agent.unmask_gt_actions',
+        'actor_rollout_ref.rollout.agent.enable_warmup', 'actor_rollout_ref.rollout.agent.random_drop',
+        'actor_rollout_ref.rollout.agent.recovery_sampling.enable',
+        'actor_rollout_ref.rollout.agent.rbs.online.enable', 'actor_rollout_ref.rollout.agent.rbs.mining.enable',
+        'actor_rollout_ref.rollout.agent.causal_ract.enable',
+        'actor_rollout_ref.rollout.agent.state_action_imitation.enable',
+        'actor_rollout_ref.rollout.agent.sgca.state_aux.enable',
+        'actor_rollout_ref.rollout.agent.structural_milestones.enable',
+        'actor_rollout_ref.actor.frontier_gradient_guard.enable',
+        'actor_rollout_ref.actor.structural_gradient_guard.enable',
+        'actor_rollout_ref.actor.ract_gradient_repair.enable',
+        'actor_rollout_ref.model.use_remove_padding', 'actor_rollout_ref.model.use_fused_kernels',
+    ]
+    active = [key for key in forbidden if select(key)]
+    if active:
+        raise ValueError('SAPO forbids unrelated interventions: ' + ', '.join(active))
+    reward = config.actor_rollout_ref.rollout.agent.reward
+    if (reward.reward_type != 'weighted_success_ndtw' or reward.success_reward_base != 15
+            or reward.ndtw_reward_base != 0):
+        raise ValueError('This SAPO experiment preserves the current ActiveVLN reward: weighted success15, ndtw0')
+    if config.sapo.r_max < 15:
+        raise ValueError('R_max must cover the existing terminal reward bound15')
+    if config.sapo.c_invalid != 0:
+        raise ValueError('Initial SAPO branch does not add invalid-action penalties')
+    if config.actor_rollout_ref.actor.ppo_epochs != 1:
+        raise ValueError('Initial shared SAPO implementation uses one PPO epoch per rollout batch')
+    if config.actor_rollout_ref.actor.ulysses_sequence_parallel_size != 1:
+        raise ValueError('SAPO requires sequence parallel size1 in this first implementation')
+    if int(config.sapo.log_interval) <= 0:
+        raise ValueError('SAPO log_interval must be positive')
+    expected = 'reliability_adaptive' if config.ra_sapo.enabled else 'fixed_sapo'
+    if config.sapo.advantage_mode != expected:
+        raise ValueError('RA enabled flag and advantage_mode disagree')

@@ -613,6 +613,16 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
     agent_sampling_params.spaces_between_special_tokens = False
     agent_sampling_params.n = 1
     agent_sampling_params.include_stop_str_in_output = True
+    sapo_cfg = config.agent.get('sapo', {})
+    sapo_enabled = bool(sapo_cfg.get('enabled', False))
+    sapo_records = [[] for _ in range(len(vllm_inputs) * int(sampling_params.n))]
+    if sapo_enabled:
+        from verl.trainer.ppo.sapo import ReservedValueLogitsProcessor, assert_no_value_tokens
+        from verl.trainer.ppo.sapo_rollout import pack_turns, termination_type
+        if int(sampling_params.n) != 1 or config.agent.enable_dynamic_sampling or config.agent.enable_fallback:
+            raise ValueError('SAPO requires n=1, no dynamic resampling and no expert fallback')
+        reserved_ids = [int(sapo_cfg.value_positive_token_id), int(sapo_cfg.value_negative_token_id)]
+        agent_sampling_params.logits_processors = list(agent_sampling_params.logits_processors or []) + [ReservedValueLogitsProcessor(reserved_ids)]
     max_generated_tokens = min(config.agent.single_response_max_tokens, config.response_length)
     agent_sampling_params.max_tokens = max_generated_tokens
 
@@ -1816,6 +1826,9 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
                         )
                     action_by_idx[idx] = action_by_idx[owner]
         actions = [action_by_idx[idx] for idx in active_indices]
+        if sapo_enabled:
+            for action in actions:
+                assert_no_value_tokens(action.outputs[0].token_ids, reserved_ids)
         state_aux_reward_by_idx = {}
         predicted_state_by_idx = {}
         if predicted_state_prompt_enabled:
@@ -1859,6 +1872,20 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
         for idx, obs, act, rew, done, info in zip(active_indices, observations, actions, rewards, dones, infos):
             # process response token ids
             response_token_ids = torch.tensor(act.outputs[0].token_ids, dtype=torch.int64, device=running_states[idx].device)
+            if sapo_enabled:
+                start = int(running_states[idx].numel())
+                previous_steps = sum(row['env_actions'] for row in sapo_records[idx])
+                executed = int(info['env_local_step']) - previous_steps
+                if executed < 0:
+                    raise ValueError('Environment step counter moved backwards')
+                sapo_records[idx].append({
+                    'turn_id': len(sapo_records[idx]), 'action_start': start,
+                    'action_end': start + response_token_ids.numel(),
+                    'observation_start': int(config.prompt_length) if not sapo_records[idx] else sapo_records[idx][-1]['action_end'],
+                    'reward': float(rew), 'done': bool(done), 'env_actions': executed,
+                    'termination_type': termination_type(done, info),
+                    'environment_reason': str(info.get('end_reason', info.get('reason', ''))),
+                })
             # Preserve the exact final current-policy chunk boundary.  PAC
             # later masks only this chunk when it is a true successful STOP;
             # observation and replay-prefix tokens remain causal context only.
@@ -5792,6 +5819,10 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             device=target_device,
         ).unsqueeze(1)
     
+    sapo_tensors = {}
+    if sapo_enabled:
+        sapo_tensors = pack_turns(sapo_records, int(config.agent.max_turn_budget) + 1,
+                                  target_device, info_list, prompts.meta_info.get('global_step', -1), sapo_cfg.r_max)
     return DataProto.from_dict(
         tensors={
             # These two keys intentionally override the rollout wrapper's
@@ -5801,6 +5832,7 @@ def agent_rollout_loop(config, vllm_engine, vllm_inputs, prompts, multi_modal_in
             # must be conditioned on the candidate's own instruction prompt.
             "prompts": state_tensor[:, : int(config.prompt_length)],
             "input_ids": state_tensor,
+            **sapo_tensors,
             "response": state_tensor[:, -config.response_length: ],
             "action_mask": action_mask_tensor,
             "replay_prefix_mask": replay_prefix_mask_tensor,

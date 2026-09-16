@@ -45,6 +45,7 @@ PAC_REQUIRE_NONZERO_LAMBDA=${PAC_REQUIRE_NONZERO_LAMBDA:-1}
 SKIP_SMOKE=${SKIP_SMOKE:-0}
 SKIP_SMOKE_PROOF=${SKIP_SMOKE_PROOF:-}
 STEP0_EVAL_SOURCE=${STEP0_EVAL_SOURCE:-}
+KEEP_ALL_CHECKPOINTS=${KEEP_ALL_CHECKPOINTS:-0}
 
 case "${CONTROL_VARIANT}" in
   pac_sham)
@@ -70,6 +71,31 @@ case "${CONTROL_VARIANT}" in
       exit 2
     fi
     ;;
+  v15)
+    if [[ "${TRAIN_STAGE_SCRIPT}" != "scripts/run_activevln_counterfactual_rbs_grpo.sh" ]] \
+      || [[ "${DUAL_FRONTIER_ENABLE}" != "1" ]] \
+      || [[ "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]] \
+      || [[ "${DUAL_STATE_COMPLETION_ENABLE}" != "0" ]] \
+      || [[ "${STRUCTURAL_MILESTONE_ENABLE:-unset}" != "1" ]] \
+      || [[ "${STRUCTURAL_ADAPTIVE_PHASE_ENABLE:-unset}" != "0" ]] \
+      || [[ "${STRUCTURAL_LIFECYCLE_ENABLE:-unset}" != "0" ]] \
+      || [[ "${STRUCTURAL_DOWNSTREAM_CONSISTENCY_ENABLE:-unset}" != "1" ]] \
+      || [[ "${STRUCTURAL_TERMINAL_BRIDGE_ENABLE:-unset}" != "1" ]] \
+      || [[ "${STRUCTURAL_GRADIENT_GUARD_ENABLE:-unset}" != "0" ]] \
+      || [[ "${FRONTIER_GRADIENT_GUARD_ENABLE:-unset}" != "0" ]] \
+      || [[ "${MOVING_MARGINAL_GATE:-unset}" != "1" ]] \
+      || [[ "${MOVING_RESIDUAL_FLOW_GATE:-unset}" != "0" ]] \
+      || [[ "${MOVING_OPTIMISTIC_LEASE:-unset}" != "0" ]] \
+      || [[ "${RISK_SET_FLOW_ENABLE:-unset}" != "0" ]] \
+      || [[ "${RESIDUAL_CREDIT_ENABLE:-unset}" != "0" ]] \
+      || [[ "${RESIDUAL_CREDIT_HISTORY_CAP_ENABLE:-unset}" != "0" ]] \
+      || [[ "${PAC_ANCHOR_ENABLE:-unset}" != "1" ]] \
+      || [[ "${PAC_ROUTE_GRADIENT_MODE:-unset}" != "diagnostic" ]] \
+      || [[ "${RBS_TRAINING_ENABLE:-unset}" != "1" ]]; then
+      echo "V15 requires the audited moving-anchor, completion-aligned structural-credit configuration." >&2
+      exit 2
+    fi
+    ;;
   *)
     echo "Unsupported CONTROL_VARIANT=${CONTROL_VARIANT}" >&2
     exit 2
@@ -77,6 +103,10 @@ case "${CONTROL_VARIANT}" in
 esac
 if [[ "${SKIP_SMOKE}" != "0" && "${SKIP_SMOKE}" != "1" ]]; then
   echo "SKIP_SMOKE must be 0 or 1." >&2
+  exit 2
+fi
+if [[ "${KEEP_ALL_CHECKPOINTS}" != "0" && "${KEEP_ALL_CHECKPOINTS}" != "1" ]]; then
+  echo "KEEP_ALL_CHECKPOINTS must be 0 or 1." >&2
   exit 2
 fi
 if [[ "${SKIP_SMOKE}" == "1" ]]; then
@@ -114,7 +144,8 @@ if [[ "${LENGTH_FRONTIER_MODE}" != "global_v1" \
    && "${LENGTH_FRONTIER_MODE}" != "local_v2" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3" \
    && "${LENGTH_FRONTIER_MODE}" != "progressive_v3_1" \
-   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" ]]; then
+   && "${LENGTH_FRONTIER_MODE}" != "pac_v1" \
+   && "${LENGTH_FRONTIER_MODE}" != "moving_anchor_v6" ]]; then
   echo "Unsupported LENGTH_FRONTIER_MODE=${LENGTH_FRONTIER_MODE}" >&2
   exit 2
 fi
@@ -488,6 +519,10 @@ PY
 prune_checkpoints() {
   local current_step=$1
   local final=$2
+  if [[ "${KEEP_ALL_CHECKPOINTS}" == "1" ]]; then
+    echo "Checkpoint pruning disabled for this run; preserving every completed checkpoint."
+    return 0
+  fi
   local best_step checkpoint
   best_step=$("${SERVER_PYTHON}" - "${CHECKPOINT_ROOT}/best_official500.json" <<'PY'
 import json
@@ -852,6 +887,7 @@ fi
   echo "step0_eval_source=${STEP0_EVAL_SOURCE:-fresh_eval}"
   echo "smoke_skipped=${SKIP_SMOKE}"
   echo "skip_smoke_proof=${SKIP_SMOKE_PROOF:-none}"
+  echo "keep_all_checkpoints=${KEEP_ALL_CHECKPOINTS}"
   if [[ "${CONTROL_VARIANT}" == "pac_sham" ]]; then
     echo "method=PAC-Sham equal-forward control"
     echo "pac_constraint_gradient=disabled_lambda_identically_zero"
@@ -859,6 +895,10 @@ fi
   elif [[ "${CONTROL_VARIANT}" == "vanilla" ]]; then
     echo "method=official-style vanilla GRPO continuation control"
     echo "frontier_amr_rbs_pac=disabled"
+    echo "optimizer_initialization=fresh_from_model-only_official_RL350_checkpoint"
+  elif [[ "${CONTROL_VARIANT}" == "v15" ]]; then
+    echo "method=Completion-Aligned V15 from official RL350 model-only checkpoint"
+    echo "method_scope=fresh-optimizer 50-step transfer test"
     echo "optimizer_initialization=fresh_from_model-only_official_RL350_checkpoint"
   elif [[ "${DUAL_FRONTIER_ENABLE}" == "1" ]]; then
     if [[ "${LENGTH_FRONTIER_MODE}" == "pac_v1" ]]; then
@@ -925,6 +965,8 @@ fi
     examples/vlnce/train_vlnce_official_2gpu_h800.yaml \
     eval/vlnce/eval_vlnce.py \
     scripts/run_activevln_pac_rl350_intervention100.sh \
+    scripts/run_activevln_completion_aligned_v15_official_rl350_50step.sh \
+    scripts/queue_activevln_completion_aligned_v15_official_rl350_50step.sh \
     /userdata/chenkq/rae_vln/data/activevln_training/r2r_val_unseen_stratified613_seed5552.manifest.json \
     "${OFFICIAL_CONFIG}"
 } > "${MANIFEST_PATH}"
