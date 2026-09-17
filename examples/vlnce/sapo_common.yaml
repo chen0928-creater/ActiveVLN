@@ -62,6 +62,7 @@ actor_rollout_ref:
         ndtw_reward_base: 0
 
 trainer:
+  save_steps: [100]
   checkpoint_save_steps: [100]
   project_name: activevln_sapo
   experiment_name: sapo_official350_seed2026

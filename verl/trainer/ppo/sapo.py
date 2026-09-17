@@ -117,12 +117,33 @@ def compute_critic_consistency(rewards, dones, old_v, old_q, gamma, r_max, tau_r
 @torch.no_grad()
 def compute_adaptive_lambda(reliability, cfg, global_step):
     base = float(cfg['lambda_base'])
-    raw = float(cfg['lambda_min']) + (1 - reliability.detach().float()) * (float(cfg['lambda_max']) - float(cfg['lambda_min']))
+    effective = reliability.detach().float() * float(cfg.get('_critic_readiness_gate', 1.0))
+    raw = float(cfg['lambda_min']) + (1 - effective) * (float(cfg['lambda_max']) - float(cfg['lambda_min']))
     warmup, ramp = int(cfg['warmup_steps']), int(cfg['ramp_steps'])
     if warmup < 0 or ramp <= 0:
         raise ValueError('warmup_steps must be nonnegative and ramp_steps positive')
     alpha = min(1.0, max(0.0, (int(global_step) - warmup) / ramp))
     return (1 - alpha) * base + alpha * raw, raw, alpha
+
+
+def critic_readiness_gate(state, required_skill=.25):
+    """Only PREVIOUS training batches determine the gate for this batch."""
+    if not state or state['zero_mse'] <= 1e-8:
+        return 0.0
+    skill = 1 - state['critic_mse'] / state['zero_mse']
+    return min(1.0, max(0.0, skill / float(required_skill)))
+
+
+def update_critic_readiness(state, turn_evidence, decay=.95):
+    """EMA diagnostic MC error of both V/Q vs zero. No evaluation labels."""
+    zero = sum(t['mc_return'] ** 2 for t in turn_evidence) / len(turn_evidence)
+    mse = sum(((t['v_old']-t['mc_return']) ** 2 + (t['q_old']-t['mc_return']) ** 2) / 2
+              for t in turn_evidence) / len(turn_evidence)
+    if state is None:
+        return {'critic_mse': mse, 'zero_mse': zero, 'batches': 1}
+    return {'critic_mse': decay * state['critic_mse'] + (1-decay) * mse,
+            'zero_mse': decay * state['zero_mse'] + (1-decay) * zero,
+            'batches': state['batches'] + 1}
 
 
 @torch.no_grad()
@@ -217,7 +238,7 @@ def prepare_sapo_batch(data, cfg, global_step):
     # Assert the existing reward manager has not transformed the environment rewards.
     if not torch.allclose(b['token_level_rewards'].sum(-1), (b['sapo_rewards'] * mask).sum(-1), atol=1e-5):
         raise ValueError('SAPO reward mismatch: rewards must remain the existing environment rewards')
-    metrics = {}
+    metrics = {'sapo/critic_readiness_gate': float(cfg.get('_critic_readiness_gate', 1.0))}
     tensors = {'v_old': b['sapo_old_v'], 'q_old': b['sapo_old_q'], **result}
     for key, tensor in tensors.items():
         vals = tensor[mask].detach().float()
@@ -232,6 +253,10 @@ def prepare_sapo_batch(data, cfg, global_step):
     metrics['sapo/delta_abs_mean'] = float(result['delta'][mask].abs().mean())
     metrics['sapo/v_saturation_fraction'] = float((b['sapo_old_v'][mask].abs() >= float(cfg['r_max']) * .999).float().mean())
     metrics['sapo/q_saturation_fraction'] = float((b['sapo_old_q'][mask].abs() >= float(cfg['r_max']) * .999).float().mean())
+    metrics['sapo/v_exact_zero_fraction'] = float((b['sapo_old_v'][mask] == 0).float().mean())
+    metrics['sapo/q_exact_zero_fraction'] = float((b['sapo_old_q'][mask] == 0).float().mean())
+    mc = result['mc_return'][mask]
+    metrics['sapo/value_mse_vs_zero_ratio'] = float((b['sapo_old_v'][mask] - mc).square().mean() / (mc.square().mean() + 1e-8))
     metrics['sapo/lambda_near_min_fraction'] = float((result['lambda'][mask] <= float(cfg['lambda_min']) + .01).float().mean())
     metrics['sapo/lambda_near_max_fraction'] = float((result['lambda'][mask] >= float(cfg['lambda_max']) - .01).float().mean())
     lengths = mask.sum(-1).float()

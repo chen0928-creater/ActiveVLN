@@ -10,6 +10,14 @@ from verl.trainer.ppo.sapo import action_statistics, clipped_value_loss, gather_
 from verl.workers.actor.dp_actor import DataParallelPPOActor
 
 
+def iter_trajectory_batches(data, batch_size):
+    """Slice DataProto (not TensorDict), preserving multimodal rows and metadata."""
+    if batch_size <= 0:
+        raise ValueError('SAPO batch_size must be positive')
+    for start in range(0, len(data), batch_size):
+        yield data[start:start + batch_size]
+
+
 class SAPOActor(DataParallelPPOActor):
     def __init__(self, config, actor_module, actor_optimizer=None):
         super().__init__(config, actor_module, actor_optimizer)
@@ -32,13 +40,28 @@ class SAPOActor(DataParallelPPOActor):
         mm = {}
         if 'multi_modal_inputs' in micro:
             for key in micro['multi_modal_inputs'][0]:
-                mm[key] = torch.cat([row[key] for row in micro['multi_modal_inputs']], dim=0)
-        with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
-            output = self.actor_module(input_ids=input_ids, attention_mask=micro['attention_mask'][:, :length],
-                                       position_ids=positions, use_cache=False, **mm)
+                mm[key] = torch.cat([row[key] for row in micro['multi_modal_inputs']], dim=0).to(input_ids.device)
+        precision = self.actor_optimizer is not None and bool(self.sapo.get('fp32_value_contrast', False))
+        if precision:
+            head = self.actor_module.get_output_embeddings()
+            head._sapo_readout_context = (micro['sapo_action_start'], micro['sapo_action_end'],
+                                          micro['sapo_turn_mask'].bool(), self.sapo)
+        try:
+            with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
+                output = self.actor_module(input_ids=input_ids, attention_mask=micro['attention_mask'][:, :length],
+                                           position_ids=positions, use_cache=False, **mm)
+            if precision:
+                v, q = head._sapo_readout
+                if torch.is_grad_enabled() and (not v.requires_grad or not q.requires_grad):
+                    raise RuntimeError('FP32 value readout is detached; refusing policy-only training')
+        finally:
+            if precision:
+                head._sapo_readout_context = None
+                head._sapo_readout = None
         logits = output.logits
-        v, q = gather_boundaries(logits, micro['sapo_action_start'], micro['sapo_action_end'],
-                                 micro['sapo_turn_mask'].bool(), self.sapo)
+        if not precision:
+            v, q = gather_boundaries(logits, micro['sapo_action_start'], micro['sapo_action_end'],
+                                     micro['sapo_turn_mask'].bool(), self.sapo)
         used = length - prompt_length
         action_logits = logits[:, prompt_length - 1:length - 1]
         labels = micro['responses'][:, :used]
@@ -61,7 +84,7 @@ class SAPOActor(DataParallelPPOActor):
     def compute_sapo_log_prob(self, data, calculate_entropy=True):
         self.actor_module.eval()
         outputs = [[], [], [], []]
-        for micro in data.split(int(data.meta_info['micro_batch_size'])):
+        for micro in iter_trajectory_batches(data, int(data.meta_info['micro_batch_size'])):
             values = self._forward_sapo(micro, float(data.meta_info['temperature']))
             for dest, value in zip(outputs, values):
                 dest.append(value.detach())
@@ -81,21 +104,25 @@ class SAPOActor(DataParallelPPOActor):
         local_mini = int(self.config.ppo_mini_batch_size)
         if len(data) % local_mini:
             raise ValueError('SAPO requires complete equal-sized distributed minibatches')
-        totals = torch.zeros(13, dtype=torch.float64, device=data.batch['input_ids'].device)
+        # The FSDP worker deliberately sends CPU data, after loading actor params
+        # onto its GPU. Transfer one microbatch at a time, like the parent actor.
+        device = next(self.actor_module.parameters()).device
+        totals = torch.zeros(13, dtype=torch.float64, device=device)
         ratio_samples, grad_norms = [], []
         for epoch in range(int(self.config.ppo_epochs)):
             ordered = data
             if self.config.get('shuffle', False):
                 ordered = data[torch.randperm(len(data)).tolist()]
-            for mini in ordered.split(local_mini):
-                counts = torch.stack([mini.batch['response_mask'].sum(), mini.batch['sapo_turn_mask'].sum()]).double()
+            for mini in iter_trajectory_batches(ordered, local_mini):
+                counts = torch.stack([mini.batch['response_mask'].sum(), mini.batch['sapo_turn_mask'].sum()]).to(device=device, dtype=torch.float64)
                 if dist.is_initialized():
                     dist.all_reduce(counts)
                 if torch.any(counts <= 0):
                     raise ValueError('SAPO minibatch contains no valid actions/turns')
                 token_denom, turn_denom = counts
                 self.actor_optimizer.zero_grad(set_to_none=True)
-                for micro in mini.split(int(self.config.ppo_micro_batch_size_per_gpu)):
+                for micro in iter_trajectory_batches(mini, int(self.config.ppo_micro_batch_size_per_gpu)):
+                    micro = micro.to(device)
                     b = micro.batch
                     logp, entropy, v, q = self._forward_sapo(micro, temperature)
                     action_mask, turn_mask = b['response_mask'].bool(), b['sapo_turn_mask'].bool()

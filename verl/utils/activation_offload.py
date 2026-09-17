@@ -534,7 +534,7 @@ def enable_activation_offloading(model, strategy, enable_ckpt=False):
                     wrapped_module = child._fsdp_wrapped_module
                 # In some cases, torch.nn.Embedding is wrapped with FSDP alone. However, the activation
                 # size of torch.nn.Embedding is small, so it's not necessary to offload it.
-                if not isinstance(wrapped_module, torch.nn.Embedding):
+                if not isinstance(wrapped_module, torch.nn.Embedding) and not getattr(wrapped_module, '_sapo_fp32_readout', False):
                     layers.append(child)
 
     get_layers(model)

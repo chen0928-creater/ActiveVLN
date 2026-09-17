@@ -2173,7 +2173,8 @@ class RayPPOTrainer:
             sapo_state = {'global_step': self.global_steps,
                           'sapo': OmegaConf.to_container(self.config.sapo, resolve=True),
                           'ra_sapo': OmegaConf.to_container(self.config.ra_sapo, resolve=True),
-                          'interactions': getattr(self, 'sapo_interactions', {})}
+                          'interactions': getattr(self, 'sapo_interactions', {}),
+                          'critic_readiness': getattr(self, 'sapo_critic_readiness', None)}
             with open(os.path.join(local_global_step_folder, 'sapo_state.json'), 'w') as handle:
                 json.dump(sapo_state, handle, indent=2)
 
@@ -2368,6 +2369,7 @@ class RayPPOTrainer:
             if sapo_state['global_step'] != self.global_steps:
                 raise ValueError('SAPO checkpoint step mismatch')
             self.sapo_interactions = sapo_state['interactions']
+            self.sapo_critic_readiness = sapo_state.get('critic_readiness')
 
         if self.residual_credit_enabled:
             credit_path = os.path.join(global_step_folder, "residual_credit_stats.pt")
@@ -3233,7 +3235,15 @@ class RayPPOTrainer:
                                 os.fsync(handle.fileno())
                         elif self.config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
                             from verl.trainer.ppo.sapo import prepare_sapo_batch
-                            sapo_metrics, sapo_evidence = prepare_sapo_batch(batch, self.config.sapo, self.global_steps)
+                            sapo_cfg = OmegaConf.to_container(self.config.sapo, resolve=True)
+                            if sapo_cfg.get('critic_readiness_enabled', False):
+                                from verl.trainer.ppo.sapo import critic_readiness_gate, update_critic_readiness
+                                previous = getattr(self, 'sapo_critic_readiness', None)
+                                sapo_cfg['_critic_readiness_gate'] = critic_readiness_gate(previous, sapo_cfg['critic_required_skill'])
+                            sapo_metrics, sapo_evidence = prepare_sapo_batch(batch, sapo_cfg, self.global_steps)
+                            if sapo_cfg.get('critic_readiness_enabled', False):
+                                self.sapo_critic_readiness = update_critic_readiness(previous, sapo_evidence, sapo_cfg['critic_readiness_decay'])
+                                sapo_metrics['sapo/critic_readiness_gate_next'] = critic_readiness_gate(self.sapo_critic_readiness, sapo_cfg['critic_required_skill'])
                             metrics.update(sapo_metrics)
                             self.sapo_interactions = getattr(self, 'sapo_interactions', {'env_episodes': 0, 'env_turns': 0, 'env_actions': 0})
                             self.sapo_interactions['env_episodes'] += len(batch)
@@ -4407,6 +4417,13 @@ class RayPPOTrainer:
                             logger.log(data=dict(examples=text_list), step=self.global_steps, backend="swanlab")
                             
                 # TODO: make a canonical logger that supports various backend
+                if self.config.algorithm.adv_estimator == AdvantageEstimator.SAPO:
+                    update_path = os.path.join(self.config.trainer.default_local_dir, 'sapo_updates.jsonl')
+                    with open(update_path, 'a') as handle:
+                        handle.write(json.dumps({'step': int(self.global_steps), 'metrics': {
+                            key: float(value) for key, value in metrics.items()
+                            if key.startswith(('sapo/', 'actor/', 'interactions/', 'timing_s/'))
+                        }}, allow_nan=False) + '\n')
                 logger.log(data=metrics, step=self.global_steps, batch=batch, tokenizer=self.tokenizer)
 
                 progress_bar.update(1)

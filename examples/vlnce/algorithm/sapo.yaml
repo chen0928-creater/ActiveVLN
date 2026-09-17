@@ -19,6 +19,9 @@ actor_rollout_ref:
     ppo_epochs: 1
     use_dynamic_bsz: false
   rollout:
+    # V0 is required for the explicit value-token logits processor. Its non-chunked
+    # prefill scheduler requires a token budget >= the existing 32768 context.
+    max_num_batched_tokens: 32768
     n: 1
     log_prob_use_dynamic_bsz: false
     agent:

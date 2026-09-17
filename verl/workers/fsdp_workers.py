@@ -406,6 +406,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "reshard_after_forward": fsdp_config.reshard_after_forward,
             }
             full_state = actor_module.state_dict()
+            # Only the learned actor needs V/Q precision. The frozen reference
+            # contributes policy KL only and retains its tested CPU-offload layout.
+            sapo_precision = role == 'actor' and bool(self.config.actor.get('sapo', {}).get('fp32_value_contrast', False))
+            if sapo_precision:
+                from torch.distributed._composable.fsdp import fully_shard
+                from verl.workers.actor.sapo_precision import install_precision_head
+                if role == 'actor' and torch_dtype != torch.float32:
+                    raise ValueError('FP32 SAPO requires FP32 actor master weights')
+                head = install_precision_head(actor_module)
+                # Exclude the head from the root's BF16 parameter cast. Keeping
+                # this child unsharded until backward matches old root behavior.
+                precision_group = [actor_module.get_input_embeddings(), head] if actor_module.config.tie_word_embeddings else head
+                fully_shard(precision_group, **{**fsdp_kwargs,
+                    'mp_policy': MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32,
+                                                      cast_forward_inputs=False),
+                    'reshard_after_forward': False})
             apply_fsdp2(actor_module, fsdp_kwargs, fsdp_config)
             fsdp2_load_full_state_dict(actor_module, full_state, fsdp_mesh, cpu_offload)
             actor_module_fsdp = actor_module
