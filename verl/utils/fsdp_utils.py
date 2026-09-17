@@ -163,6 +163,11 @@ def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
 
 @torch.no_grad()
 def offload_fsdp2_model_to_cpu(model, empty_cache: bool = True):
+    if getattr(model, '_sapo_safe_fsdp2_transfer', False):
+        _sapo_move_fsdp2_model(model, torch.device('cpu'))
+        if empty_cache:
+            get_torch_device().empty_cache()
+        return
     for param in model.parameters():
         param.data = param.data.to(torch.device("cpu"), non_blocking=True)
     if empty_cache:
@@ -192,8 +197,31 @@ def load_fsdp_model_to_gpu(model: FSDP):
 @torch.no_grad()
 def load_fsdp2_model_to_gpu(model):
     device = get_device_id()
+    if getattr(model, '_sapo_safe_fsdp2_transfer', False):
+        _sapo_move_fsdp2_model(model, device)
+        return
     for param in model.parameters():
         param.data = param.data.to(device, non_blocking=True)
+
+
+@torch.no_grad()
+def _sapo_move_fsdp2_model(model, device):
+    """Reshard BEFORE moving, and let FSDPModule._apply refresh its views.
+
+    An eval/no-grad forward can leave nested reshard_after_forward=False groups
+    unsharded. Replacing their .data disconnects the forward view from the shard
+    that the optimizer updates. Keep the legacy path unchanged outside this opt-in.
+    """
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+    before = tuple(id(p) for p in model.parameters())
+    model.to(device=device, non_blocking=False)
+    if tuple(id(p) for p in model.parameters()) != before:
+        raise RuntimeError('SAPO transfer replaced optimizer Parameter identities')
+    if model.config.tie_word_embeddings:
+        if model.get_input_embeddings().weight is not model.get_output_embeddings().weight:
+            raise RuntimeError('SAPO transfer broke tied embedding/head identity')
 
 
 @torch.no_grad()

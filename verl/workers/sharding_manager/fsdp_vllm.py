@@ -208,6 +208,20 @@ class FSDPVLLMShardingManager(BaseShardingManager):
 
             # update model params
             self.update_params(params, peft_config=peft_config)
+            if getattr(self.module, '_sapo_safe_fsdp2_transfer', False):
+                import torch
+                head = self.module.get_output_embeddings()
+                language = self.model_runner.model.language_model
+                for destination in (language.lm_head, language.model.embed_tokens):
+                    indices = destination.shard_indices
+                    for i, token in enumerate(head._sapo_probe_ids):
+                        if indices.org_vocab_start_index <= token < indices.org_vocab_end_index:
+                            actual = destination.weight.detach()[token-indices.org_vocab_start_index]
+                            expected = head._sapo_expected_rows[i].to(device=actual.device, dtype=actual.dtype)
+                            if not torch.equal(actual, expected):
+                                raise RuntimeError('SAPO vLLM synchronization mismatch in embedding/output probe rows')
+                self.module._sapo_rollout_version = getattr(self.module, '_sapo_weight_version', 0)
+                print(f'SAPO_SYNC_PASS version={self.module._sapo_rollout_version} tp_rank={self.tp_rank}', flush=True)
             log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
             del params
             if self.offload_param:

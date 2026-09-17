@@ -26,16 +26,32 @@ IDS = HOME / 'eval_results/activevln_completion_aligned_v15_official_rl350_seed2
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--phase', choices=['smoke', 'train-eval'], required=True)
+    p.add_argument('--phase', choices=['smoke', 'train-eval', 'critic-probe', 'critic-target-probe', 'critic-cvt-probe'], required=True)
     p.add_argument('--run-dir', type=Path, required=True)
     p.add_argument('--smoke-proof', type=Path)
     p.add_argument('--config-name', default='ra_sapo')
     p.add_argument('--steps', type=int, default=100)
+    p.add_argument('--smoke-steps', type=int, default=2)
     p.add_argument('--save-steps', default='100')
     p.add_argument('--server-port', type=int, default=5013)
     p.add_argument('--vllm-port', type=int, default=8013)
     p.add_argument('--proxy-port', type=int, default=8014)
     args = p.parse_args()
+    target_probe = args.phase == 'critic-target-probe'
+    cvt_probe = args.phase == 'critic-cvt-probe'
+    fresh_probe = target_probe or cvt_probe
+    probe_helper = 'tools/sapo_cvt_probe.py' if cvt_probe else 'tools/sapo_target_probe.py'
+    frozen_probe = args.phase in ('critic-probe', 'critic-target-probe', 'critic-cvt-probe')
+    if cvt_probe != (args.config_name == 'ra_sapo_critic_cvt_probe'):
+        raise ValueError('CVT probe phase/config must be selected together')
+    if target_probe != (args.config_name == 'ra_sapo_critic_target_probe'):
+        raise ValueError('Target probe phase/config must be selected together')
+    if fresh_probe and args.steps != 64:
+        raise ValueError('Target probe budget is exactly64 batches/512 training episodes')
+    if (args.phase == 'critic-probe') != (args.config_name == 'ra_sapo_critic_probe'):
+        raise ValueError('critic-probe phase and ra_sapo_critic_probe config must be selected together')
+    if args.phase == 'critic-probe' and not 2 <= args.steps <= 16:
+        raise ValueError('Frozen critic diagnostic is bounded to2..16 batches')
     save_steps = [int(s) for s in args.save_steps.split(',')]
     if args.steps <= 0 or sorted(set(save_steps)) != save_steps or save_steps[-1] != args.steps or save_steps[0] <= 0:
         raise ValueError('Use increasing positive save steps ending at the training budget')
@@ -58,6 +74,13 @@ def main():
     for port in (args.server_port, args.vllm_port, args.proxy_port):
         with socket.socket() as sock: sock.bind(('127.0.0.1', port))
     subprocess.run(['nvidia-smi'], check=True)
+    if frozen_probe:
+        usage = subprocess.check_output(['nvidia-smi', '--query-gpu=index,memory.used',
+                                         '--format=csv,noheader,nounits'], text=True)
+        for line in usage.splitlines():
+            index, memory = [x.strip() for x in line.split(',')]
+            if index in gpu_ids and int(memory) > 0:
+                raise RuntimeError(f'Assigned GPU{index} is occupied; do not affect other experiments')
     subprocess.run(['df', '-h', '/userdata', '/dev/shm'], check=True)
     if psutil.disk_usage('/userdata').free < 90 * 1024**3:
         raise RuntimeError('Need >=90GiB free for full state and HF export; no auto-deletion')
@@ -156,18 +179,33 @@ def main():
         raise KeyboardInterrupt(f'Controller interrupted by signal {signum}; clean up owned children')
     signal.signal(signal.SIGTERM, interrupted)
     try:
+        training_parquet = HOME / 'data/activevln_training/r2r_4000_train.parquet'
+        if fresh_probe:
+            state('preparing_fresh_training_subset')
+            subprocess.run([TRAIN, probe_helper, '--phase', 'prepare', '--run-dir', str(run)],
+                           env={**env, 'CUDA_VISIBLE_DEVICES': ''}, check=True)
+            training_parquet = run / 'train512.parquet'
+            state('target_math_smoke')
+            smoke_command = [TRAIN, probe_helper, '--phase', 'smoke', '--run-dir', str(run)]
+            if cvt_probe:
+                smoke_command += ['--source', str(HOME/'logs/activevln_sapo/sapo_target512_0123_20260917')]
+            subprocess.run(smoke_command,
+                           env={**env, 'CUDA_VISIBLE_DEVICES': ''}, check=True, timeout=180)
         state('starting_habitat', allowed_gpus=assigned, model_init='official_rl350_model_only', seed=2026)
         server = spawn('habitat_train', ['bash', 'examples/vlnce/start_server_h800.sh'], habitat_gpus,
                        {'SERVER_PORT': str(args.server_port), 'SERVER_GPU_PLAN': '8,8'})
         wait_url(f'http://127.0.0.1:{args.server_port}/health', server)
-        subprocess.run([TRAIN, 'tools/rbs/check_vlnce_server_coverage.py', '--server-url',
+        coverage = [TRAIN, 'tools/rbs/check_vlnce_server_coverage.py', '--server-url',
                         f'http://127.0.0.1:{args.server_port}', '--parquet',
-                        str(HOME / 'data/activevln_training/r2r_4000_train.parquet'), '--parquet',
-                        str(HOME / 'data/activevln_training/r2r_val_unseen_stratified613_seed5552.parquet')],
-                       env={**env, 'CUDA_VISIBLE_DEVICES': ''}, check=True)
-        steps = 2 if args.phase == 'smoke' else args.steps
-        checkpoint_steps = [2] if args.phase == 'smoke' else save_steps
-        batch = 2 if args.phase == 'smoke' else 8
+                        str(training_parquet)]
+        if not frozen_probe:
+            coverage += ['--parquet', str(HOME / 'data/activevln_training/r2r_val_unseen_stratified613_seed5552.parquet')]
+        subprocess.run(coverage, env={**env, 'CUDA_VISIBLE_DEVICES': ''}, check=True)
+        steps = args.smoke_steps if args.phase == 'smoke' else args.steps
+        if not 2 <= steps <= args.steps:
+            raise ValueError('Smoke/run length must be between2 and total steps')
+        checkpoint_steps = [steps] if args.phase == 'smoke' else save_steps
+        batch = 8 if args.config_name == 'ra_sapo_lifecycle' or args.phase != 'smoke' else 2
         overrides = [f'trainer.experiment_name={run.name}', f'trainer.default_local_dir={run}/checkpoints',
                      f'trainer.total_training_steps={args.steps}', f'trainer.run_until_step={steps}',
                      'trainer.save_freq=-1', f'trainer.checkpoint_save_steps={str(checkpoint_steps).replace(" ", "")}',
@@ -180,15 +218,55 @@ def main():
                      'ray_init.num_cpus=8', 'ray_init.include_dashboard=false',
                      'hydra.run.dir=' + str(run / 'hydra')]
         if args.phase == 'smoke': overrides += ['ra_sapo.warmup_steps=1', 'ra_sapo.ramp_steps=1']
+        if fresh_probe:
+            overrides += [f'data.train_files=[{training_parquet}]', 'data.shuffle=false']
         with initialize_config_dir(version_base=None, config_dir=str(ROOT / 'examples/vlnce')):
             cfg = compose(config_name=args.config_name, overrides=overrides)
         from verl.trainer.ppo.sapo_config import validate_sapo_config
         validate_sapo_config(cfg)
+        if cfg.sapo.get('integrity_checks', False):
+            if args.phase == 'smoke' and steps < 10:
+                raise ValueError('Lifecycle gate requires at least10 real optimizer steps')
+            if args.phase == 'train-eval' and not proof.get('lifecycle_verified', False):
+                raise ValueError('Formal lifecycle experiment requires fresh-process reload proof')
         OmegaConf.save(cfg, run / 'resolved_config.yaml', resolve=True)
         train = spawn('train', [TRAIN, '-m', 'verl.trainer.main_ppo', '--config-path', str(ROOT / 'examples/vlnce'),
                                 '--config-name', args.config_name, *overrides], model_gpus)
-        state('smoke_training' if steps == 2 else 'training', local_steps=steps, training_pid=train.pid)
-        wait_job(train, 6 * 3600 if steps == 2 else 72 * 3600)
+        state('frozen_critic_collection' if frozen_probe else
+              ('smoke_training' if args.phase == 'smoke' else 'training'), local_steps=steps, training_pid=train.pid)
+        wait_job(train, 6 * 3600 if args.phase == 'smoke' or frozen_probe else 72 * 3600)
+        if frozen_probe:
+            updates = [json.loads(s) for s in (run / 'checkpoints/sapo_updates.jsonl').read_text().splitlines()]
+            if len(updates) != steps or any(u['metrics']['sapo/integrity_weight_version'] != 0
+                                           or u['metrics']['sapo/critic_probe_only'] != 1 for u in updates):
+                raise RuntimeError('Frozen probe incomplete or policy changed')
+            stop(server)
+            stop(train)
+            state('fitting_frozen_critic', collected_episodes=8*steps)
+            if cvt_probe:
+                analysis = spawn('cvt_analysis', [TRAIN, probe_helper, '--phase', 'fit',
+                    '--run-dir', str(run), '--device', 'cuda'], gpu_ids[2])
+                wait_job(analysis, 3600)
+                report = json.loads((run/'cvt_fits/report.json').read_text())
+                state('critic_cvt_probe_complete', episodes=512, promising_arms=report['promising_arms'],
+                      policy_optimizer_steps=0, automatic_formal_training=False)
+                return
+            if target_probe:
+                analysis = spawn('target_analysis', [TRAIN, 'tools/sapo_target_probe.py',
+                    '--phase', 'fit', '--run-dir', str(run)], '')
+                wait_job(analysis, 1800)
+                report = json.loads((run / 'target_probe_report.json').read_text())
+                state('critic_target_probe_complete', result=report['status'], episodes=512,
+                      promising_arms=report['promising_arms'], policy_optimizer_steps=0,
+                      automatic_formal_training=False)
+                return
+            analysis = spawn('critic_analysis', [TRAIN, 'tools/analyze_sapo_critic_probe.py',
+                '--run-dir', str(run), '--expected-batches', str(steps)], '')
+            wait_job(analysis, 1800)
+            report = json.loads((run / 'critic_probe_report.json').read_text())
+            state('critic_probe_complete', result=report['status'], episodes=report['episodes'],
+                  policy_optimizer_steps=0, automatic_formal_training=False)
+            return
         ckpt = run / f'checkpoints/global_step_{steps}'
         for required in ('sapo_state.json', 'data.pt', 'actor/huggingface/config.json'):
             if not (ckpt / required).is_file(): raise RuntimeError(f'Missing checkpoint file: {required}')
@@ -207,6 +285,23 @@ def main():
             raise RuntimeError('Optimizer state missing from checkpoint')
         stop(server)
         if args.phase == 'smoke':
+            lifecycle_verified = False
+            if cfg.sapo.get('integrity_checks', False):
+                values = updates[-1]['metrics']
+                if values['sapo/probe_positive_return'] <= 0:
+                    raise RuntimeError('No positive-return fixed probe to validate learning')
+                if values['sapo/probe_v_mse_improvement'] <= 1e-4 or values['sapo/probe_v_max_change'] <= 1e-4:
+                    raise RuntimeError('Fixed real RGB probe did not learn V; do not launch formal run')
+                if values['sapo/probe_q_max_change'] <= 1e-4:
+                    raise RuntimeError('Fixed probe Q did not change across updates')
+                reload_job = spawn('reload_probe', [TRAIN, '-m', 'torch.distributed.run', '--standalone',
+                    '--nproc_per_node=2', 'tools/check_sapo_checkpoint_probe.py', '--run-dir', str(run),
+                    '--step', str(steps)], model_gpus)
+                wait_job(reload_job, 1800)
+                for rank in range(2):
+                    if json.loads((run / f'reload_probe_rank{rank}.json').read_text()).get('passed') is not True:
+                        raise RuntimeError('Fresh-process checkpoint probe failed')
+                lifecycle_verified = True
             if cfg.sapo.get('fp32_value_contrast', False):
                 for line in lines:
                     if line['metrics']['sapo/v_exact_zero_fraction'] > .95 or line['metrics']['sapo/q_exact_zero_fraction'] > .95:
@@ -223,6 +318,7 @@ def main():
                 if change <= 1e-8: raise RuntimeError('Value output rows did not update')
                 (run / 'value_precision_check.json').write_text(json.dumps({'max_contrast_parameter_change': change}))
             proof = {'passed': True, 'steps': steps, 'checkpoint': str(ckpt), 'config_name': args.config_name,
+                     'lifecycle_verified': lifecycle_verified,
                      'fixed_lambda_step': 1, 'adaptive_lambda_step': 2, 'source_sha256': manifest,
                      'interactions': lines[-1]['interactions'],
                      'verified_optimizer_updates': len(updates), 'last_update': updates[-1]['metrics']}

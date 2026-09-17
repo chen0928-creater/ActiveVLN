@@ -1,0 +1,13 @@
+server:
+  host: 0.0.0.0
+  port: 5001
+  debug: false
+
+vlnce:
+  gpus: [0,0]
+  r2r_gpu_plan: [0,0]
+  rxr_gpu_plan: [0,0]
+  r2r_splits: [train, val_unseen]
+  rxr_splits: [train]
+  save_video_dir: videos
+

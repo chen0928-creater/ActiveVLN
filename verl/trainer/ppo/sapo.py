@@ -235,6 +235,7 @@ def prepare_sapo_batch(data, cfg, global_step):
     b['returns'] = broadcast_turns(result['v_target'], b['sapo_action_start'],
                                   b['sapo_action_end'], mask, action_mask, prompt_length)
     b['sapo_v_target'], b['sapo_q_target'] = result['v_target'], result['q_target']
+    b['sapo_mc_return'] = result['mc_return']
     # Assert the existing reward manager has not transformed the environment rewards.
     if not torch.allclose(b['token_level_rewards'].sum(-1), (b['sapo_rewards'] * mask).sum(-1), atol=1e-5):
         raise ValueError('SAPO reward mismatch: rewards must remain the existing environment rewards')

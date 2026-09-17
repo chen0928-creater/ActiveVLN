@@ -1,0 +1,26 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: sapo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
+
+sapo:
+  value_readout_type: selected_head
+  fp32_value_contrast: true
+  integrity_checks: true
+  integrity_probe_interval: 10
+  critic_readiness_enabled: false
+  selected_critic_checkpoint: null
+  selected_critic_sha256: null
+
+# Fixed lambda0.95 isolates transferring a predictive critic into PPO.
+# No JS-based lambda gate until reliability itself has been validated.
+trainer:
+  total_training_steps: 100
+  run_until_step: 100
+  save_steps: [100]
+  checkpoint_save_steps: [100]
+  max_actor_ckpt_to_keep: 1

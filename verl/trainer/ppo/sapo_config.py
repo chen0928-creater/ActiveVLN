@@ -48,3 +48,13 @@ def validate_sapo_config(config):
     expected = 'reliability_adaptive' if config.ra_sapo.enabled else 'fixed_sapo'
     if config.sapo.advantage_mode != expected:
         raise ValueError('RA enabled flag and advantage_mode disagree')
+    if config.sapo.get('integrity_checks', False):
+        if not config.sapo.get('fp32_value_contrast', False) or config.actor_rollout_ref.actor.strategy != 'fsdp2':
+            raise ValueError('Lifecycle guard requires FP32 SAPO/FSDP2')
+    if config.sapo.get('critic_probe_only', False):
+        if not config.sapo.get('integrity_checks', False):
+            raise ValueError('Frozen critic probe requires lifecycle checks')
+        if config.trainer.test_freq > 0 or config.trainer.val_before_train:
+            raise ValueError('Frozen critic probe must not evaluate validation episodes')
+        if config.trainer.resume_mode != 'disable':
+            raise ValueError('Frozen critic probe starts from model-only initialization')

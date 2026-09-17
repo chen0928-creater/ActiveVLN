@@ -76,6 +76,19 @@ class TestPrecision(unittest.TestCase):
             contrast_readout(torch.ones(1, 4, 4), torch.ones(8, 4, dtype=torch.bfloat16),
                              torch.tensor([[2]]), torch.tensor([[3]]), torch.tensor([[True]]), self.cfg)
 
+    def test_forward_rejects_stale_rows_until_explicit_refresh(self):
+        from verl.workers.actor.sapo_precision import refresh_expected_rows
+        model = Tiny()
+        head = install_precision_head(model)
+        refresh_expected_rows(model, self.cfg)
+        head(torch.ones(1, 4, 4))
+        with torch.no_grad(): head.weight[6].add_(.01)
+        with self.assertRaisesRegex(RuntimeError, 'STALE FORWARD'):
+            head(torch.ones(1, 4, 4))
+        refresh_expected_rows(model, self.cfg)
+        head(torch.ones(1, 4, 4))
+        self.assertEqual(head._sapo_forward_checks, 2)
+
     def test_consistent_zero_critics_are_not_trusted(self):
         from verl.trainer.ppo.sapo import update_critic_readiness, critic_readiness_gate, compute_adaptive_lambda
         zeros = [{'v_old': 0., 'q_old': 0., 'mc_return': 5.}]

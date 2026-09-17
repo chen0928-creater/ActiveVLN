@@ -415,6 +415,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 if role == 'actor' and torch_dtype != torch.float32:
                     raise ValueError('FP32 SAPO requires FP32 actor master weights')
                 head = install_precision_head(actor_module)
+                actor_module._sapo_safe_fsdp2_transfer = bool(self.config.actor.sapo.get('integrity_checks', False))
                 # Exclude the head from the root's BF16 parameter cast. Keeping
                 # this child unsharded until backward matches old root behavior.
                 precision_group = [actor_module.get_input_embeddings(), head] if actor_module.config.tie_word_embeddings else head
@@ -424,6 +425,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     'reshard_after_forward': False})
             apply_fsdp2(actor_module, fsdp_kwargs, fsdp_config)
             fsdp2_load_full_state_dict(actor_module, full_state, fsdp_mesh, cpu_offload)
+            if getattr(actor_module, '_sapo_safe_fsdp2_transfer', False):
+                from verl.workers.actor.sapo_precision import refresh_expected_rows
+                refresh_expected_rows(actor_module, self.config.actor.sapo)
             actor_module_fsdp = actor_module
         else:
             raise NotImplementedError(f"not implement {fsdp_strategy}")
@@ -740,7 +744,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             lr = self.actor_lr_scheduler.get_last_lr()[0]
             metrics["actor/lr"] = lr
-            self.actor_lr_scheduler.step()
+            if not self.config.actor.get('sapo', {}).get('critic_probe_only', False):
+                self.actor_lr_scheduler.step()
             if resume_lr is not None:
                 assert_constant_lr(self.actor_optimizer, self.actor_lr_scheduler, resume_lr)
                 # Console rounds ordinary LR to zero; this reports 0.200 for 2e-7.
@@ -898,6 +903,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
+        if self.config.actor.get('sapo', {}).get('integrity_checks', False):
+            self.actor.save_integrity_probe(local_path, global_step)
         dist.barrier()
 
         if self._is_lora and hasattr(getattr(self, "actor_module", self.actor_module_fsdp), "peft_config"):
@@ -947,6 +954,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if self.config.actor.get('sapo', {}).get('integrity_checks', False):
+            from verl.workers.actor.sapo_precision import refresh_expected_rows
+            refresh_expected_rows(self.actor_module_fsdp, self.config.actor.sapo)
 
         if self._is_actor and self.config.actor.optim.get("resume_lr", None) is not None:
             audit = override_resumed_constant_lr(

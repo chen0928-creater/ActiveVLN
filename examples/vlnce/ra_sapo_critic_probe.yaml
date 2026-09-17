@@ -1,0 +1,33 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: ra_sapo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
+
+data:
+  shuffle: true
+  # No benchmark rows are loaded by this diagnostic (validation is disabled).
+  val_files: ${data.train_files}
+
+sapo:
+  fp32_value_contrast: true
+  integrity_checks: true
+  integrity_probe_interval: 10
+  critic_probe_only: true
+  critic_probe_dir: ${trainer.default_local_dir}/critic_features
+  critic_readiness_enabled: false
+
+ra_sapo:
+  lambda_min: 0.95
+  lambda_max: 1.0
+  warmup_steps: 10
+  ramp_steps: 10
+
+trainer:
+  total_training_steps: 16
+  run_until_step: 16
+  save_steps: []
+  checkpoint_save_steps: []

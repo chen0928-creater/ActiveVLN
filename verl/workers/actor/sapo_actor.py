@@ -1,5 +1,7 @@
 """Opt-in shared-backbone SAPO actor; existing PPO actor remains unchanged."""
 import math
+import copy
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -44,6 +46,8 @@ class SAPOActor(DataParallelPPOActor):
         precision = self.actor_optimizer is not None and bool(self.sapo.get('fp32_value_contrast', False))
         if precision:
             head = self.actor_module.get_output_embeddings()
+            if self.actor_module.config.tie_word_embeddings and self.actor_module.get_input_embeddings().weight is not head.weight:
+                raise RuntimeError('SAPO forward has untied embedding/head parameters')
             head._sapo_readout_context = (micro['sapo_action_start'], micro['sapo_action_end'],
                                           micro['sapo_turn_mask'].bool(), self.sapo)
         try:
@@ -82,6 +86,10 @@ class SAPOActor(DataParallelPPOActor):
 
     @torch.no_grad()
     def compute_sapo_log_prob(self, data, calculate_entropy=True):
+        if self.actor_optimizer is not None and self.sapo.get('integrity_checks', False):
+            model = self.actor_module
+            if getattr(model, '_sapo_rollout_version', -1) != getattr(model, '_sapo_weight_version', 0):
+                raise RuntimeError('SAPO rollout/old-policy weight version mismatch')
         self.actor_module.eval()
         outputs = [[], [], [], []]
         for micro in iter_trajectory_batches(data, int(data.meta_info['micro_batch_size'])):
@@ -97,6 +105,9 @@ class SAPOActor(DataParallelPPOActor):
         return result['old_log_probs'], result['entropys'] if calculate_entropy else None
 
     def update_policy(self, data):
+        if self.sapo.get('critic_probe_only', False):
+            from verl.workers.actor.sapo_critic_probe import collect_frozen_features
+            return collect_frozen_features(self, data)
         self.actor_module.train()
         cfg = self.sapo
         temperature = float(data.meta_info['temperature'])
@@ -107,6 +118,12 @@ class SAPOActor(DataParallelPPOActor):
         # The FSDP worker deliberately sends CPU data, after loading actor params
         # onto its GPU. Transfer one microbatch at a time, like the parent actor.
         device = next(self.actor_module.parameters()).device
+        integrity = bool(cfg.get('integrity_checks', False))
+        if integrity and not hasattr(self, '_integrity_probe'):
+            # Fixed TRAINING trajectory, selected once; no evaluation data.
+            index = int(data.batch['sapo_mc_return'].sum(-1).argmax())
+            self._integrity_probe = copy.deepcopy(data[index:index+1].to('cpu'))
+            self._integrity_initial = self.evaluate_integrity_probe()
         totals = torch.zeros(13, dtype=torch.float64, device=device)
         ratio_samples, grad_norms = [], []
         for epoch in range(int(self.config.ppo_epochs)):
@@ -163,6 +180,10 @@ class SAPOActor(DataParallelPPOActor):
                                               v[turn_mask].sum(), q[turn_mask].sum()]).double()
                         ratio_samples.extend(ratio[action_mask].detach().float().cpu().tolist())
                 norm = self._optimizer_step()
+                if integrity:
+                    from verl.workers.actor.sapo_precision import refresh_expected_rows
+                    refresh_expected_rows(self.actor_module, cfg)
+                    self.actor_module._sapo_weight_version = getattr(self.actor_module, '_sapo_weight_version', 0) + 1
                 if not math.isfinite(float(norm)):
                     raise FloatingPointError('Nonfinite SAPO gradient norm')
                 grad_norms.append(float(norm))
@@ -191,4 +212,42 @@ class SAPOActor(DataParallelPPOActor):
         for quantile in [.1, .5, .9]:
             metrics[f'sapo/ratio_p{int(quantile * 100)}'] = float(torch.quantile(ratios, quantile))
         self.actor_optimizer.zero_grad(set_to_none=True)
+        if integrity:
+            version = self.actor_module._sapo_weight_version
+            metrics['sapo/integrity_weight_version'] = version
+            metrics['sapo/integrity_forward_checks'] = self.actor_module.get_output_embeddings()._sapo_forward_checks
+            if version <= 3 or version % int(cfg.integrity_probe_interval) == 0:
+                current = self.evaluate_integrity_probe()
+                self._integrity_last = current
+                mask = self._integrity_probe.batch['sapo_turn_mask'].bool()
+                target = self._integrity_probe.batch['sapo_mc_return']
+                zero_mse = target[mask].square().mean()
+                metrics['sapo/probe_positive_return'] = float(zero_mse > 0)
+                for name in ('v', 'q'):
+                    initial_mse = (self._integrity_initial[name][mask] - target[mask]).square().mean()
+                    mse = (current[name][mask] - target[mask]).square().mean()
+                    metrics[f'sapo/probe_{name}_mse_ratio'] = float(mse / (zero_mse + 1e-8))
+                    metrics[f'sapo/probe_{name}_mse_improvement'] = float((initial_mse-mse) / (zero_mse+1e-8))
+                    metrics[f'sapo/probe_{name}_max_change'] = float((current[name]-self._integrity_initial[name])[mask].abs().max())
+                    if (current[name][mask].abs() >= float(cfg.r_max)*.999).float().mean() > .5:
+                        raise RuntimeError('SAPO fixed probe value readout is mostly saturated')
         return metrics
+
+    @torch.no_grad()
+    def evaluate_integrity_probe(self):
+        training = self.actor_module.training
+        self.actor_module.eval()
+        data = copy.deepcopy(self._integrity_probe).to(next(self.actor_module.parameters()).device)
+        lp, entropy, v, q = self._forward_sapo(data, float(data.meta_info['temperature']))
+        result = {k: x.detach().cpu() for k, x in zip(('logp', 'entropy', 'v', 'q'), (lp, entropy, v, q))}
+        self.actor_module.train(training)
+        return result
+
+    def save_integrity_probe(self, local_path, global_step):
+        current = self.evaluate_integrity_probe()
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        torch.save({'data': self._integrity_probe, 'initial': self._integrity_initial,
+                    'expected': current, 'step': global_step,
+                    'head_rows': self.actor_module.get_output_embeddings()._sapo_expected_rows,
+                    'head_ids': self.actor_module.get_output_embeddings()._sapo_probe_ids},
+                   Path(local_path) / f'integrity_probe_rank{rank}.pt')

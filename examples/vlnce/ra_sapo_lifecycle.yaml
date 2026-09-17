@@ -1,0 +1,29 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: ra_sapo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
+
+sapo:
+  fp32_value_contrast: true
+  critic_readiness_enabled: true
+  critic_required_skill: 0.25
+  critic_readiness_decay: 0.95
+  integrity_checks: true
+  integrity_probe_interval: 10
+
+ra_sapo:
+  lambda_min: 0.95
+  lambda_max: 1.0
+  warmup_steps: 10
+  ramp_steps: 10
+
+trainer:
+  total_training_steps: 100
+  run_until_step: 100
+  save_steps: [100]
+  checkpoint_save_steps: [100]
+  max_actor_ckpt_to_keep: 1

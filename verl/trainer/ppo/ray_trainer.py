@@ -2095,6 +2095,9 @@ class RayPPOTrainer:
             )
 
     def _save_checkpoint(self, real_dataloader_state_dict=None):
+        if self.config.get('sapo', {}).get('critic_probe_only', False):
+            print('Frozen critic diagnostic: features saved per batch; no policy checkpoint.')
+            return
         from verl.utils.fs import local_mkdir_safe
 
         # path: given_path + `/global_step_{global_steps}` + `/actor`
