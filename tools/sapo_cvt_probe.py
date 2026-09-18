@@ -121,7 +121,8 @@ def evaluate(model, rows, constant, device):
     return predictions, distribution_metrics
 
 
-def fit_one(fit_rows, test_rows, delta, arm, seed, device='cpu', updates=UPDATES, warmup=100):
+def fit_one(fit_rows, test_rows, delta, arm, seed, device='cpu', updates=UPDATES, warmup=100,
+            model_factory=None):
     if arm not in ARMS:
         raise ValueError(arm)
     torch.manual_seed(seed)
@@ -133,7 +134,8 @@ def fit_one(fit_rows, test_rows, delta, arm, seed, device='cpu', updates=UPDATES
     # Equal trajectory weights, FIT ONLY; a small fixed pseudocount per atom.
     prior = (data['label'].sum(1)/data['mask'].sum(1)[:,None]).mean(0)+1e-4
     prior /= prior.sum()
-    model = make_model(arm, delta, scale, constant, prior).to(device)
+    factory = model_factory or make_model
+    model = factory(arm, delta, scale, constant, prior).to(device)
     initial = [p.detach().clone() for p in model.parameters()]
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
     data = {k:v.to(device) for k,v in data.items()}
@@ -185,14 +187,14 @@ def fit_one(fit_rows, test_rows, delta, arm, seed, device='cpu', updates=UPDATES
     if arm.startswith('cvt_'):
         # Masking by remaining budget alone is informative. Report a no-feature
         # time-conditioned FIT-prior baseline to avoid crediting it to learning.
-        prior_model = make_model(arm,delta,scale,constant,prior).to(device)
+        prior_model = factory(arm,delta,scale,constant,prior).to(device)
         clock_prior_predictions,_ = evaluate(prior_model,test_rows,constant,device)
     scores = {head:{subset:score_records(predictions,head,subset)[0]
                     for subset in ('all','nonterminal')} for head in ('v','q')}
     state = {k:v.detach().cpu() for k,v in model.state_dict().items()}
     checkpoint = dict(arm=arm,seed=seed,model=state,scale=scale,delta=delta,constant=constant,
                       prior=prior,specification=specification(),optimizer=optimizer.state_dict())
-    replica = make_model(arm,delta,scale,constant,prior).to(device)
+    replica = factory(arm,delta,scale,constant,prior).to(device)
     replica.load_state_dict(state)
     with torch.no_grad():
         for actual,expected in zip(replica(data['vh'][:2],data['qh'][:2]),model(data['vh'][:2],data['qh'][:2])):

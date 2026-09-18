@@ -1,0 +1,494 @@
+# Snapshot of the existing official baseline; only Hydra entrypoint searchpath removed.
+# ActiveVLN R2R GRPO baseline.
+#
+# Research hyperparameters follow the upstream train_vlnce_4gpus.yaml plus the
+# effective overrides in examples/vlnce/r2r.sh.  The smaller per-GPU micro
+# batches, FSDP size, and vLLM cache fraction are execution-only adaptations for
+# two H800 training workers while the Habitat server occupies GPUs 0 and 1.
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+debug: false
+vs_debug: false
+
+data:
+  train_batch_size: 8
+  val_batch_size: 8
+  dataloader_num_workers: 0
+  seed: 2026
+  validation_shuffle: false
+  max_prompt_length: 1024
+  max_response_length: 25480
+  shuffle: false
+  truncation: error
+  return_raw_chat: true
+  filter_overlong_prompts: true
+  # Disabled for the official baseline. The dual-frontier experiment enables
+  # this explicitly without changing model/optimizer/reward hyperparameters.
+  length_frontier:
+    enable: false
+    raw_gt_path: null
+    train_episodes_path: null
+    seed: ${data.seed}
+    expected_bin_counts: [813, 822, 799, 809, 757]
+    warmup_steps: 20
+    controller_period: 20
+    posterior_decay: 0.85
+    min_frontier_slots: 2
+    max_frontier_slots: 5
+    exploration_slots: 1
+    max_per_length_bin: 3
+    max_per_scene: 2
+    health_r_low: 0.47
+    health_r_high: 0.53
+    health_d_max: 0.10
+    b_tie_tolerance: 0.01
+    kl_tie_tolerance: 1.0e-8
+    a_drop_trigger: 0.08
+    posterior_direction_trigger: 0.80
+    direction_mc_samples: 512
+    sampling_mode: global_v1
+    # Adaptive progressive-v3 uses only normal episode-start groups. The
+    # central 80% bootstrap interval is 10th--90th percentile.
+    progressive_history_steps: 50
+    progressive_min_groups: 20
+    progressive_min_mixed_groups: 5
+    progressive_bootstrap_samples: 1000
+    progressive_ci_lower: 0.10
+    progressive_ci_upper: 0.90
+    progressive_promotion_windows: 2
+    progressive_rollback_windows: 3
+    progressive_cooldown_steps: 20
+    progressive_hard_slot_r_high: 0.50
+    progressive_hard_slot_r_low: 0.45
+    progressive_hard_slot_tail_margin: 0.03
+    progressive_hard_slot_windows: 2
+    # Progressive-v3.1 uses exact successful positive-advantage signal,
+    # globally probes harder bins, moves Main one bin at a time, and fixes two
+    # frontier roles. These thresholds are frozen before official500 eval.
+    progressive_probe_ratio: 0.80
+    progressive_probe_probability: 0.80
+    progressive_probe_score_threshold: 0.75
+    progressive_transition_lcb_ratio: 0.70
+    progressive_rollback_ratio: 0.70
+    progressive_rollback_probability: 0.20
+    # Constrained-v4 keeps one reference group per raw-length capability bin,
+    # then uses a conservative full-cost LCB to allocate at most two directed
+    # acquisition groups. Insufficient evidence always falls back to reference.
+    constrained_min_groups: 8
+    constrained_min_mixed_groups: 2
+    constrained_max_sim_cost_ratio: 1.50
+    constrained_max_token_cost_ratio: 1.50
+    constrained_min_sim_lcb: 0.0
+    constrained_min_token_lcb: 0.0
+    # Online AMR may replace at most one initial group, so reserve one of the
+    # two total intervention slots and allow at most one direct Frontier group.
+    constrained_reserved_amr_slots: 1
+    # V5 never uses absolute bucket signal as an intervention gate.  A direct
+    # bucket may displace one Uniform group only when both simulator- and
+    # token-normalized bootstrap uplift clear these conservative thresholds.
+    uplift_min_relative_gain: 0.05
+    uplift_deploy_probability: 0.80
+    # V10 opt-in controls.  Historical V6/V9 runs remain unchanged unless
+    # both are enabled explicitly by their named experiment launcher.
+    moving_structural_signal: false
+    moving_challenger_gate: false
+    # V11 opt-in: moving-boundary decisions use official task-success
+    # advantage only. Structural consolidation cannot promote its own data.
+    moving_task_primary_signal: false
+    # V15: zero-to-two deployment. Directed rows must beat same-bin Uniform
+    # under both simulator-action and sampled-token bootstrap LCBs.
+    moving_marginal_gate: false
+    # V16: choose at most two candidate length strata from the lagged
+    # capability-flow residual model.  Candidate selection never deploys an
+    # arm; the existing same-bin multi-cost uplift gate remains authoritative.
+    moving_residual_flow_gate: false
+    # Opt-in V16 fast-acquisition repair.  Cold residual candidates receive a
+    # fixed-G4 UCB lease; persistent slots still require conservative LCB
+    # evidence relative to the displaced Uniform mixture.
+    moving_optimistic_lease: false
+
+algorithm:
+  adv_estimator: grpo
+  kl_ctrl:
+    kl_coef: 0.0
+  # Opt-in BEACON-style dual-scale credit over ordered Habitat-verified VLN
+  # milestones.  The hard RMS ceiling is a safety guard, not a learned reward
+  # coefficient; with valid [0,1] milestone rewards lambda remains 1.
+  structural_milestone:
+    enable: false
+    # V13 opt-in: collect milestone diagnostics throughout training, but keep
+    # exact V6 task GRPO until recent Uniform/reference groups no longer show
+    # statistically reliable acquisition dominance. It then applies the
+    # proven V9 token-level structural credit in the same actor backward. No
+    # gradient snapshot, second pass, cosine gate, or projection is used.
+    adaptive_phase_enable: false
+    # V13 ablation: maturity_balance. V14 plateau controller:
+    # task_energy_deficit. Both use training reference groups only.
+    adaptive_phase_mode: maturity_balance
+    # Opt-in task-primary lifecycle semantics: K<=2 keeps pure task GRPO;
+    # K>=3 may refine Habitat action efficiency at success-discriminative
+    # milestones.  False preserves the historical V9/V10 objective exactly.
+    lifecycle_enable: false
+    # V15 keeps V9 segment credit only when local efficiency agrees with
+    # reaching the next ordered milestone, and adds an on-policy post-entry
+    # success/failure bridge without simulator resampling.
+    downstream_consistency_enable: false
+    terminal_bridge_enable: false
+    gamma: 0.95
+    lambda: 1.0
+    min_completers: 2
+    max_segment_rms: 1.0
+    max_relative_rms: 1.0
+  residual_credit:
+    enable: false
+    # Stateless current-G4 estimator. Alternative modes are explicit ablations.
+    mode: residual
+    shrinkage: true
+    # Opt-in only: existing RCR runs/checkpoints keep their stateless objective.
+    history_cap:
+      enable: false
+      capacity: 32
+      min_groups: 8
+      max_age_steps: 20
+      bootstrap_samples: 1000
+      lower_quantile: 0.1
+      seed: ${data.seed}
+  # V16 unified R->T->S model.  This block is mutually exclusive with legacy
+  # structural_milestone credit and never reads validation metrics.
+  risk_set_flow:
+    enable: false
+    lambda: 1.0
+    # Keep the initial high-signal task-GRPO phase bit-for-bit task-only while
+    # still collecting lagged capability-flow statistics for later steps.
+    warmup_steps: 0
+    # V15-tested causal decay inside the action span of each transition.
+    gamma: 0.95
+    max_absolute_rms: 1.0
+    max_relative_rms: 1.0
+    decay: 0.85
+    decay_period: 20
+    prior_information: 1.0
+    allow_bootstrap_on_missing_state: false
+  # PAC-GRPO is opt-in.  The formal baseline remains bit-for-bit unchanged
+  # unless both this block and actor.pac_anchor_loss are enabled.
+  pac_anchor:
+    enable: false
+    # route_token_cvar preserves the historical V6 behavior.  The V7 fork
+    # explicitly selects route_bottleneck, so old runs are not reinterpreted.
+    protection_mode: route_token_cvar
+    seed: ${data.seed}
+    capacity: 16
+    margin_nats: 0.02
+    dual_init: 0.05
+    dual_lr: 0.02
+    dual_max: 0.50
+    target_violation: 0.005
+    warmup_steps: 2
+    max_per_scene: 2
+    # Hard bound on a separate route-anchor forward. Longer successful routes
+    # remain diagnostics but cannot consume an unsafe actor-memory tail.
+    max_context_tokens: 3200
+    prefer_length_bins: [4, 3, 2, 1, 0]
+    # A same-step success is not historical evidence.  Delay eligibility and
+    # force bounded cross-bin checks so the guard measures retained behavior
+    # rather than repeatedly selecting the newest/easiest anchor.
+    min_anchor_age_steps: 5
+    max_bin_check_gap_steps: 5
+    bin_drift_ema_decay: 0.80
+    # V7 route-bottleneck options.  They are inert unless protection_mode is
+    # route_bottleneck and actor.pac_anchor_loss selects the same mode.
+    critical_chunks_per_route: 4
+    sentinel_period_steps: 10
+    retention_cooldown_steps: 10
+    retention_risk_threshold: 0.0
+    causal_min_sibling_votes: 2
+    online_capacity: 24
+  # Causal-RACT is opt-in and mutually exclusive with PAC/RBS/frontier.
+  # A scale window is frozen while it is used; its raw returns only set the
+  # next window's common prefix/CF normalization scale.
+  causal_ract:
+    enable: false
+    scale_window_steps: 20
+    min_reward_scale: 1.0
+    initial_reward_scale: 7.5
+    allow_bootstrap_on_missing_state: false
+
+actor_rollout_ref:
+  model:
+    attn_implementation: sdpa
+    use_remove_padding: false
+    use_liger: false
+    use_fused_kernels: false
+    enable_gradient_checkpointing: true
+    enable_activation_offload: false
+  actor:
+    use_torch_compile: false
+    optim:
+      lr: 1.0e-6
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+    use_kl_loss: false
+    kl_loss_coef: 0.0
+    kl_loss_type: low_var_kl
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    entropy_coeff: 0.0
+    pac_anchor_loss:
+      enable: false
+      protection_mode: route_token_cvar
+      tail_fraction: 0.20
+      # V7 computes the guard in a second sequential forward/backward after
+      # the main GRPO graph is released, snapshots only local FSDP shards on
+      # CPU, and applies an exact first-order safety projection on conflict.
+      gradient_mode: diagnostic
+      snapshot_device: cpu
+      apply_after_step: 0
+      critical_cvar_fraction: 0.50
+      # Zero preserves older runs. Route-Bottleneck V7 opts into a bounded
+      # positive safe-action gain only after closed-loop failure evidence.
+      closed_loop_max_gain_nats: 0.0
+      epsilon: 1.0e-12
+      min_retention_grad_norm: 1.0e-8
+      max_correction_ratio: 1.0
+      # Bounds active repair separately from the exact minimum projection.
+      max_dual_update_ratio: 1.0
+      per_block_every: 5
+    # Counterfactual Gradient Repair (CGR) first reconstructs the exact
+    # prefix gradient as g_total-g_cf, logs global/per-block conflict, then
+    # projects only the prefix component when it opposes the same-state CF
+    # direction.  It is opt-in and guarded against other auxiliary losses.
+    ract_gradient_repair:
+      enable: false
+      mode: diagnostic
+      # Exact local FSDP shards are retained on host between the two
+      # backwards, avoiding a model-sized extra allocation on each H800.
+      snapshot_device: cpu
+      apply_after_step: 6
+      epsilon: 1.0e-12
+      min_cf_grad_norm: 1.0e-8
+      max_correction_ratio: 1.0
+      per_block_every: 5
+    # Source-aware guard for Length Dual-Frontier. It reconstructs the exact
+    # original/coverage gradient and the directed Frontier/AMR contribution.
+    # On conflict, only the intervention component is projected; the reference
+    # component is never changed. Disabled in every existing experiment.
+    frontier_gradient_guard:
+      enable: false
+      mode: diagnostic
+      objective_mode: official
+      snapshot_device: cpu
+      start_step: 21
+      apply_after_step: 21
+      epsilon: 1.0e-12
+      min_reference_grad_norm: 1.0e-8
+      min_intervention_grad_norm: 1.0e-8
+      # In constrained mode this is a trust ratio: larger required repairs
+      # discard intervention and use the capability-reference update only.
+      max_correction_ratio: 0.10
+      per_block_every: 5
+    # Exact two-pass lifecycle guard.  The first pass is official task GRPO
+    # plus Route-CVaR; the second pass is structural-only. Historical project
+    # mode uses a strict primary half-space. Evidence-adaptive mode uses the
+    # global batch's effective task comparison information, restores strict
+    # protection on a real Route-CVaR violation, and bounds structural credit
+    # by the existing optimizer grad_clip rather than a vanishing task norm.
+    structural_gradient_guard:
+      enable: false
+      mode: project
+      snapshot_device: cpu
+      epsilon: 1.0e-12
+      min_primary_grad_norm: 1.0e-8
+      min_structural_grad_norm: 1.0e-8
+      max_structural_norm_ratio: 1.0
+      per_block_every: 5
+    ulysses_sequence_parallel_size: 1
+    strategy: fsdp2
+    checkpoint:
+      # Full state is required for an exact step-100 -> step-350 continuation.
+      save_contents: ['model', 'optimizer', 'extra', 'hf_model']
+      load_contents: ['model', 'optimizer', 'extra', 'hf_model']
+    fsdp_config:
+      fsdp_size: 2
+      param_offload: true
+      optimizer_offload: true
+  rollout:
+    seed: 2026
+    log_prob_micro_batch_size_per_gpu: 1
+    tensor_model_parallel_size: 1
+    name: vllm
+    disable_log_stats: false
+    n: 4
+    temperature: 1.2
+    max_num_batched_tokens: 24576
+    gpu_memory_utilization: 0.42
+    enforce_eager: false
+    free_cache_engine: true
+    enable_chunked_prefill: false
+    val_kwargs:
+      n: 1
+      do_sample: true
+      top_p: 0.8
+      temperature: 0.2
+    agent:
+      activate_agent: true
+      single_response_max_tokens: 512
+      tool_name_key: env_name
+      custom_stop: []
+      show_tqdm: true
+      vl_model_path: ${actor_rollout_ref.model.path}
+      base_url: "http://127.0.0.1:5001"
+      timeout: 1200
+      enable_warmup: false
+      max_pixels: 76800
+      min_pixels: 1024
+      save_as_video: false
+      unmask_gt_actions: false
+      enable_fallback: false
+      max_vllm_images: 200
+      max_vllm_videos: 0
+      max_turn_budget: 40
+      max_step_budget: 120
+      min_gen_actions: 2
+      gen_length_tolerance: 2.0
+      smooth_alpha: 2.0
+      max_actions_per_step: 3
+      action_sep: ","
+      prompt_format: no_think_no_tag
+      prob_from_scrath: 0.0
+      warmup_ratio: 0.0
+      enable_dynamic_sampling: true
+      max_sample_attempts: 2
+      # Roles listed here are committed before rollout and must keep their
+      # first fixed-G group even when it is homogeneous. The empty default
+      # preserves the historical official baseline exactly.
+      dynamic_sampling_fixed_g4_roles: []
+      random_drop: false
+      experiment_name: ${trainer.experiment_name}
+      causal_ract:
+        enable: false
+        seed: ${data.seed}
+        num_independent_roots: 3
+        num_same_state_siblings: 1
+        reachable_fraction: 0.5
+        max_prebranch_turns: 6
+      structural_milestone:
+        enable: false
+        independent_terminal_edges: false
+        resample_spacing_m: 0.25
+        turn_lookaround_m: 0.75
+        turn_threshold_deg: 35.0
+        post_turn_offset_m: 0.625
+        min_spacing_m: 1.5
+        max_spacing_m: 4.0
+        reach_radius_m: 1.0
+        goal_radius_m: 3.0
+      # Keep every non-official intervention off in the baseline.
+      recovery_sampling:
+        enable: false
+      rbs:
+        enable: false
+        collect_trace: false
+        fixed_step_budget: 60
+        fixed_turn_budget: 20
+        strict_replay_validation: true
+        require_success_group: true
+        # If enabled, all-zero reward groups are excluded symmetrically for
+        # normal and RBS retries so token-count normalization is fair.
+        mask_zero_success_groups: false
+        mining:
+          enable: false
+        online:
+          enable: false
+          target_fraction: 0.25
+          buffer_capacity: 256
+          buffer_ttl_steps: 50
+          warmup_steps: 0
+          min_progress_m: 1.0
+          min_regression_m: 0.5
+          min_steps_after_best: 6
+          success_distance: 3.0
+          max_best_distance: 6.0
+          near_best_tolerance_m: 0.5
+          max_prefix_actions: 30
+          counterfactual:
+            enable: false
+            min_progress_m: 1.0
+            success_distance: 3.0
+            near_best_tolerance_m: 0.5
+            distance_tie_tolerance_m: 0.5
+            min_remaining_actions: 20
+            min_remaining_turns: 8
+            maturation:
+              enable: false
+              state_dir: null
+              seed: ${data.seed}
+              buffer_capacity: 256
+              fresh_age_min: 2
+              fresh_age_max: 20
+              min_retry_cooldown: 3
+              recycled_absolute_ttl: 24
+              max_attempts: 2
+              recycled_slot_fraction_max: 0.25
+              max_amr_groups_per_step: 1
+              posterior_decay: 0.85
+              posterior_decay_period: 20
+              completion:
+                enable: false
+                state_dir: null
+                seed: ${data.seed}
+                buffer_capacity: 256
+                fresh_age_min: 1
+                fresh_age_max: 3
+                min_retry_cooldown: 3
+                recycled_absolute_ttl: 12
+                max_attempts: 2
+                recycled_slot_fraction_max: 0.25
+                posterior_decay: 0.85
+                posterior_decay_period: 20
+                goal_distance: 3.0
+                min_remaining_actions: 4
+                min_remaining_turns: 2
+      state_action_imitation:
+        enable: false
+      sgca:
+        use_clause_state: false
+      reward:
+        reward_type: weighted_success_ndtw
+        success_reward_base: 15.0
+        ndtw_reward_base: 0.0
+  ref:
+    log_prob_micro_batch_size_per_gpu: 1
+    strategy: fsdp2
+    fsdp_config:
+      fsdp_size: 2
+      param_offload: true
+
+critic:
+  strategy: fsdp2
+
+reward_model:
+  strategy: fsdp2
+
+trainer:
+  critic_warmup: 0
+  logger: ['console']
+  val_before_train: false
+  n_gpus_per_node: 2
+  nnodes: 1
+  save_freq: 50
+  test_freq: 50
+  total_epochs: 1
+  total_training_steps: 100
+  run_until_step: 100
+  resume_mode: disable
+  save_best_only: false
+  max_actor_ckpt_to_keep: 1
+  max_critic_ckpt_to_keep: 1
+
+ray_init:
+  num_cpus: 8
+  object_store_memory: 68719476736
+  include_dashboard: false

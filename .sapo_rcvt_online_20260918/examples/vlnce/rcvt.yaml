@@ -1,0 +1,44 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: sapo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
+
+# RCVT uses separate fresh outcome heads, not vocabulary row contrasts.
+sapo:
+  value_readout_type: rcvt
+  fp32_value_contrast: false
+  integrity_checks: true
+  integrity_probe_interval: 10
+  selected_critic_checkpoint: null
+  selected_critic_sha256: null
+  critic_readiness_enabled: false  # legacy zero-only readiness is disabled
+  advantage_mode: reliability_adaptive
+  rcvt: ${rcvt}
+
+ra_sapo:
+  enabled: true
+  lambda_min: 0.90
+  lambda_max: 0.98
+
+rcvt:
+  enabled: true
+  horizon: 40
+  reward_bins: 6
+  r_max: 15.0
+  gamma: 0.99
+  critic_width: 32
+  prior_success_mass: 0.01
+  outcome_coef: 1.0
+  transport_coef: 0.1
+  mean_coef: 0.25
+  critic_lr: 1.0e-4
+  critic_grad_clip: 1.0
+  readiness_ema: 0.95
+  readiness_min_batches: 10
+  readiness_full_skill: 0.20
+  js_tau: 0.25
+  backbone_grad_rho_max: 0.05

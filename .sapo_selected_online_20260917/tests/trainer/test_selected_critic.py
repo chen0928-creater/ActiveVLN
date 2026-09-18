@@ -44,6 +44,15 @@ def setup_actor(path,sha):
 
 
 class TestSelectedCritic(unittest.TestCase):
+    def test_training_jsonl_preserves_selected_critic_metrics(self):
+        # This persisted stream is the launch gate, not only console output.
+        import ast
+        source=Path(__file__).resolve().parents[2]/'verl/trainer/ppo/ray_trainer.py'
+        tree=ast.parse(source.read_text())
+        prefixes=[node.value for node in ast.walk(tree) if isinstance(node,ast.Constant)
+                  and node.value=='selected_critic/']
+        self.assertTrue(prefixes,'selected critic metrics must survive JSONL prefix filtering')
+
     def test_all_seven_actual_actor_update_and_serialized_reload(self):
         with tempfile.TemporaryDirectory(dir='/userdata/chenkq/tmp') as tmp:
             for arm in ARMS:

@@ -4425,7 +4425,7 @@ class RayPPOTrainer:
                     with open(update_path, 'a') as handle:
                         handle.write(json.dumps({'step': int(self.global_steps), 'metrics': {
                             key: float(value) for key, value in metrics.items()
-                            if key.startswith(('sapo/', 'actor/', 'interactions/', 'timing_s/'))
+                            if key.startswith(('sapo/', 'selected_critic/', 'actor/', 'interactions/', 'timing_s/'))
                         }}, allow_nan=False) + '\n')
                 logger.log(data=metrics, step=self.global_steps, batch=batch, tokenizer=self.tokenizer)
 
