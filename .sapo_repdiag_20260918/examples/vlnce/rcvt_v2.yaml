@@ -1,0 +1,41 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: sapo
+  - _self_
+hydra:
+  searchpath: [file://verl/trainer/config]
+sapo:
+  value_readout_type: rcvt
+  fp32_value_contrast: false
+  integrity_checks: true
+  integrity_probe_interval: 10
+  selected_critic_checkpoint: null
+  selected_critic_sha256: null
+  critic_readiness_enabled: false
+  advantage_mode: reliability_adaptive
+  rcvt: ${rcvt}
+ra_sapo:
+  enabled: true
+  lambda_min: .90
+  lambda_max: .98
+rcvt:
+  enabled: true
+  version: 2
+  horizon: 40
+  return_atoms: 51
+  r_max: 15.
+  gamma: .99
+  seed: 2026
+  critic_width: 32
+  return_ce_coef: 1.
+  mean_coef: 1.
+  transport_coef: .1
+  critic_lr: 1.0e-4
+  critic_grad_clip: 1.
+  head_updates_per_batch: 4
+  readiness_ema: .95
+  readiness_min_batches: 10
+  readiness_full_skill: .20
+  js_tau: .25
+  backbone_grad_rho_max: .02

@@ -1,0 +1,29 @@
+# @package _global_
+algorithm:
+  adv_estimator: sapo
+  use_kl_in_reward: false
+sapo:
+  enabled: true
+  advantage_mode: fixed_sapo
+ra_sapo:
+  enabled: false
+actor_rollout_ref:
+  actor:
+    # KL is measured against a frozen reference; beta=0 by default.
+    use_kl_loss: true
+    kl_loss_coef: ${sapo.beta_kl}
+    entropy_coeff: ${sapo.entropy_coef}
+    clip_ratio: ${sapo.policy_clip}
+    clip_ratio_low: ${sapo.policy_clip}
+    clip_ratio_high: ${sapo.policy_clip}
+    ppo_epochs: 1
+    use_dynamic_bsz: false
+  rollout:
+    # V0 is required for the explicit value-token logits processor. Its non-chunked
+    # prefill scheduler requires a token budget >= the existing 32768 context.
+    max_num_batched_tokens: 32768
+    n: 1
+    log_prob_use_dynamic_bsz: false
+    agent:
+      enable_dynamic_sampling: false
+      enable_fallback: false

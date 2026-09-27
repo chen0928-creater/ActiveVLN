@@ -1,0 +1,25 @@
+server:
+  host: 127.0.0.1
+  port: 5001
+  debug: false
+
+ray:
+  # Shared-server bounded Ray limits. Simulator actors request 0.5 CPU each;
+  # 24 Ray CPUs are enough for 32 simulators plus lightweight env actors while
+  # keeping the process count controlled on the shared H800 server.
+  num_cpus: 24
+  object_store_memory_gb: 32
+  include_dashboard: false
+
+vlnce:
+  # start_server_h800.sh overrides these with the authorized physical GPU IDs.
+  gpus: [0, 1]
+  # Official R2R screening uses train_batch_size=8 and rollout.n=4, i.e.
+  # 32 concurrent environments. Split them evenly over the two Habitat GPUs.
+  r2r_gpu_plan: [16, 16]
+  rxr_gpu_plan: [0, 0]
+  # A single simulator pool serves both training and validation, but episode
+  # lookup remains split-qualified to avoid numeric ID collisions.
+  r2r_splits: [train, val_unseen]
+  rxr_splits: [train]
+  save_video_dir: /userdata/chenkq/rae_vln/outputs/videos

@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - sapo
+  - _self_
+sapo:
+  advantage_mode: reliability_adaptive
+ra_sapo:
+  enabled: true

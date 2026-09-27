@@ -1,0 +1,13 @@
+TASK_CONFIG:
+  TASK:
+    MEASUREMENTS:
+      - DISTANCE_TO_GOAL
+      - SUCCESS
+      - SPL
+      - PATH_LENGTH
+      - ORACLE_SUCCESS
+      - STEPS_TAKEN
+  DATASET:
+    SPLIT: train
+EVAL:
+  SPLIT: train

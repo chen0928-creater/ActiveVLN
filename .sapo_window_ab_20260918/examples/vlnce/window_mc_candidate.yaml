@@ -1,0 +1,29 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: sapo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
+
+sapo:
+  value_readout_type: window_mc
+  fp32_value_contrast: false
+  integrity_checks: true
+  integrity_probe_interval: 1
+  critic_readiness_enabled: false
+  selected_critic_checkpoint: null
+  selected_critic_sha256: null
+  c_v: 0.0
+  c_q: 0.0
+  window_mc:
+    enabled: true
+    use_for_advantage: true
+
+trainer:
+  total_training_steps: 25
+  run_until_step: 25
+  save_steps: [25]
+  checkpoint_save_steps: [25]
+  max_actor_ckpt_to_keep: 1

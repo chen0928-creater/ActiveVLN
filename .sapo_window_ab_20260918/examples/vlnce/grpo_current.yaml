@@ -1,0 +1,8 @@
+defaults:
+  - sapo_base_snapshot
+  - sapo_common
+  - algorithm: grpo
+  - _self_
+
+hydra:
+  searchpath: [file://verl/trainer/config]
